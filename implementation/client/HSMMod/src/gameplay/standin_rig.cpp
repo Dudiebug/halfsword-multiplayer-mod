@@ -109,6 +109,8 @@ bool g_shieldSeat = true;                      // standin_shield_seat (receiver 
 bool g_seatPoints = true;                      // standin_seat_points (receiver only)
 bool g_twoHandSettle = true;                   // standin_two_hand_settle (receiver only)
 bool g_twoHandWelded = true;                   // standin_two_hand_welded (receiver only)
+bool g_animDump = true;                        // standin_anim_dump (logging only, owner and stand-in)
+bool g_sheathNone = true;                      // standin_sheath_none (receiver only)
 constexpr uint8_t kLimited = 1;               // ELinearConstraintMotion::LCM_Limited, EAngularConstraintMotion::ACM_Limited
 constexpr double kOffhandAngleDeg = 36.0;      // the game's MapRangeClamped(Soft Attach Dot 0.9, 0.5, 1, 180, 0), Willie_BP.cpp:18200
 constexpr uint8_t kFree = 0;                  // ELinearConstraintMotion::LCM_Free, EAngularConstraintMotion::ACM_Free
@@ -359,6 +361,10 @@ bool FighterRig::Bind(UObject* willie) {
     if (uint8_t* p = Field<uint8_t>(willie, "L_GripType_Current")) gripTypeOffset_[1] = int32_t(p - reinterpret_cast<uint8_t*>(willie));
     for (int i = 0; i < 5; ++i) gripFlag_[i] = TypedField(wc, kGripBoolFields[i], "BoolProperty");
     for (int i = 0; i < 3; ++i) animFlag_[i] = TypedField(wc, kAnimBoolFields[i], "BoolProperty");
+    // standin_sheath_none (#3282): the sheath each hand reaches for, which ABP_Willie poses the fingers from (hsm_grip.h
+    // kSheathSlotNone). A Blueprint enum variable: one byte.
+    if (uint8_t* p = Field<uint8_t>(willie, "R Sheath Slot Concrete")) sheathSlotOffset_[0] = int32_t(p - reinterpret_cast<uint8_t*>(willie));
+    if (uint8_t* p = Field<uint8_t>(willie, "L Sheath Slot Concrete")) sheathSlotOffset_[1] = int32_t(p - reinterpret_cast<uint8_t*>(willie));
     for (const char* f : kStandInZeroDoubleFields)
         if (FProperty* p = TypedField(wc, f, "DoubleProperty")) zeroDoubles_.push_back(PropertyOffset(p));
     for (const char* f : kStandInTrueBoolFields)
@@ -1161,6 +1167,21 @@ void FighterRig::ApplyGrip(const sync::GripState& g) {
     } else {
         applied.masterStroke = applied.twoHanded = applied.offSearching = false;
     }
+    // standin_sheath_none (#3282): the sheath each hand reaches for back to none, where the owner's own handlers leave it
+    // at rest (hsm_grip.h StandInSheathSlot). The stand-in runs none of them, so a slot it was left with posed its
+    // fingers for a reach. The first changes are logged with the value replaced.
+    for (int h = 0; h < 2; ++h) {
+        if (sheathSlotOffset_[h] < 0) continue;
+        uint8_t& slot = base[sheathSlotOffset_[h]];
+        const uint8_t want = sync::StandInSheathSlot(g_sheathNone, slot);
+        if (want == slot) continue;
+        if (sheathSlotLogged_[h] < kSheathSlotLogs) {
+            ++sheathSlotLogged_[h];
+            HSM_LOG("rig: %s sheath slot %s %u -> %u (standin_sheath_none), grips R %u L %u", ObjectName(willie_).c_str(),
+                    h ? "L" : "R", unsigned(slot), unsigned(want), unsigned(g.gripR), unsigned(g.gripL));
+        }
+        slot = want;
+    }
     UObject* const weaponR = FieldAt(weaponOffset_[0]);
     UObject* const weaponL = FieldAt(weaponOffset_[1]);
     const bool wantOff = g.offhand && weaponR && (!weaponL || weaponL == weaponR);
@@ -1244,41 +1265,35 @@ void FighterRig::LogHands(const char* side, uint8_t gripR, uint8_t gripL) {
             handsLogged_.c_str());
 }
 
-// #3282: the fields LogHands reads stay at 0 on owners whose hand shows closed, so the one that closes it is elsewhere.
-// Every member of the Willie class (and its supers) whose name is about hands (sync::IsHandFieldName) and whose value here
-// differs from the class default is logged, on the owner and on its stand-in alike, at each grip change (every grip, not
-// only shields) and again once the hand has settled (sync::HandDump). The two machines' lines for one fighter then name
-// the field the stand-in lacks. An object member logs the object's name, or "none". No field name is written here.
-void FighterRig::LogHandProps(const char* side, uint8_t gripR, uint8_t gripL) {
-    if (!willie_) return;
-    const UClass* cls = ClassOf(willie_);
-    const UObject* cdo = cls ? DefaultObject(cls) : nullptr;
-    if (!cdo) return;
-    const int32_t clsIndex = ObjectIndex(reinterpret_cast<const UObject*>(cls));
-    if (cls != handPropsClass_ || clsIndex != handPropsClassIndex_) {
-        handPropsClass_ = cls;
-        handPropsClassIndex_ = clsIndex;
-        handProps_.clear();
-        for (const UClass* c = cls; c; c = SuperOf(c))
-            for (FProperty* p : StructProperties(c)) {
-                if (PropertyArrayDim(p) != 1 || !sync::IsHandFieldName(PropertyName(p))) continue;
-                const std::string type = PropertyType(p);
-                const int32_t size = PropertySize(p);
-                char kind = 0;
-                if (type == "BoolProperty") kind = 'b';
-                else if (type == "DoubleProperty" && size == 8) kind = 'd';
-                else if (type == "FloatProperty" && size == 4) kind = 'f';
-                else if (type == "IntProperty" && size == 4) kind = 'i';
-                else if ((type == "ByteProperty" || type == "EnumProperty") && size == 1) kind = 'y';
-                else if (type == "ObjectProperty" && size == int32_t(sizeof(void*))) kind = 'o';
-                if (kind) handProps_.push_back({p, kind});
-            }
-    }
-    const auto* here = reinterpret_cast<const uint8_t*>(willie_);
+// The scalar members of cls (and its supers) LogHandProps and LogAnimVars read. Willie (anim false): every class up the
+// chain, hand-named members only. Anim instance (anim true): only the Blueprint classes (ABP_Willie_C and any Blueprint
+// parent, sync::IsBlueprintClassName), every member: the input that closes the hand need not be named after hands.
+void FighterRig::ListProps(const UClass* cls, bool anim, std::vector<HandProp>& out) {
+    out.clear();
+    for (const UClass* c = cls; c && (!anim || sync::IsBlueprintClassName(ObjectName(reinterpret_cast<const UObject*>(c))));
+         c = SuperOf(c))
+        for (FProperty* p : StructProperties(c)) {
+            if (PropertyArrayDim(p) != 1 || (!anim && !sync::IsHandFieldName(PropertyName(p)))) continue;
+            const std::string type = PropertyType(p);
+            const int32_t size = PropertySize(p);
+            char kind = 0;
+            if (type == "BoolProperty") kind = 'b';
+            else if (type == "DoubleProperty" && size == 8) kind = 'd';
+            else if (type == "FloatProperty" && size == 4) kind = 'f';
+            else if (type == "IntProperty" && size == 4) kind = 'i';
+            else if ((type == "ByteProperty" || type == "EnumProperty") && size == 1) kind = 'y';
+            else if (type == "ObjectProperty" && size == int32_t(sizeof(void*))) kind = 'o';
+            if (kind) out.push_back({p, kind});
+        }
+}
+
+// The members of props whose value on obj differs from cdo's, as "name=value" joined into lines of about 1500 chars.
+std::vector<std::string> FighterRig::DiffProps(const UObject* obj, const UObject* cdo, const std::vector<HandProp>& props,
+                                               int& differ) {
+    const auto* here = reinterpret_cast<const uint8_t*>(obj);
     const auto* def = reinterpret_cast<const uint8_t*>(cdo);
     std::vector<std::string> parts(1);
-    int differ = 0;
-    for (const HandProp& h : handProps_) {
+    for (const HandProp& h : props) {
         const int32_t off = PropertyOffset(h.prop);
         char v[160];
         switch (h.kind) {
@@ -1332,11 +1347,63 @@ void FighterRig::LogHandProps(const char* side, uint8_t gripR, uint8_t gripL) {
         if (!parts.back().empty()) parts.back() += ", ";
         parts.back() += item;
     }
+    return parts;
+}
+
+// #3282: the fields LogHands reads stay at 0 on owners whose hand shows closed, so the one that closes it is elsewhere.
+// Every member of the Willie class (and its supers) whose name is about hands (sync::IsHandFieldName) and whose value here
+// differs from the class default is logged, on the owner and on its stand-in alike, at each grip change (every grip, not
+// only shields) and again once the hand has settled (sync::HandDump). The two machines' lines for one fighter then name
+// the field the stand-in lacks. An object member logs the object's name, or "none". No field name is written here.
+void FighterRig::LogHandProps(const char* side, uint8_t gripR, uint8_t gripL) {
+    if (!willie_) return;
+    const UClass* cls = ClassOf(willie_);
+    const UObject* cdo = cls ? DefaultObject(cls) : nullptr;
+    if (!cdo) return;
+    const int32_t clsIndex = ObjectIndex(reinterpret_cast<const UObject*>(cls));
+    if (cls != handPropsClass_ || clsIndex != handPropsClassIndex_) {
+        handPropsClass_ = cls;
+        handPropsClassIndex_ = clsIndex;
+        ListProps(cls, false, handProps_);
+    }
+    int differ = 0;
+    const std::vector<std::string> parts = DiffProps(willie_, cdo, handProps_, differ);
     const std::string name = ObjectName(willie_);
     for (size_t i = 0; i < parts.size(); ++i)
         HSM_LOG("rig: %s %s hand fields, grips R %u L %u (%d of %zu off the default, line %zu of %zu, dump %d): %s", name.c_str(),
                 side, unsigned(gripR), unsigned(gripL), differ, handProps_.size(), i + 1, parts.size(), handDump_.Count(),
                 parts[i].empty() ? "none" : parts[i].c_str());
+    if (g_animDump && (sync::ShieldHandGrip(gripR) || sync::ShieldHandGrip(gripL))) LogAnimVars(side, gripR, gripL);
+}
+
+// #3282, standin_anim_dump: the Willie fields that differ between an owner and its stand-in are ones ABP_Willie never
+// reads, and the finger pose is wired in the anim graph, which the decompile does not hold. So while a hand holds a
+// shield or lantern grip (sync::ShieldHandGrip), the Blueprint variables of the mesh's anim instance (ABP_Willie_C's
+// own: the values the graph reads) that differ from its class default are logged with each hand-field dump, on the
+// owner and on its stand-in alike. The two machines' lines for one fighter then name the anim variable the stand-in
+// lacks. Logging only: nothing is written.
+void FighterRig::LogAnimVars(const char* side, uint8_t gripR, uint8_t gripL) {
+    UObject* mesh = willie_ ? ObjField(willie_, "Mesh") : nullptr;
+    UObject* inst = mesh ? ObjField(mesh, "AnimScriptInstance") : nullptr;
+    const UClass* cls = inst ? ClassOf(inst) : nullptr;
+    const UObject* cdo = cls ? DefaultObject(cls) : nullptr;
+    if (!cdo) {
+        HSM_LOG("rig: %s %s anim vars: no anim instance", ObjectName(willie_).c_str(), side);
+        return;
+    }
+    const int32_t clsIndex = ObjectIndex(reinterpret_cast<const UObject*>(cls));
+    if (cls != animPropsClass_ || clsIndex != animPropsClassIndex_) {
+        animPropsClass_ = cls;
+        animPropsClassIndex_ = clsIndex;
+        ListProps(cls, true, animProps_);
+    }
+    int differ = 0;
+    const std::vector<std::string> parts = DiffProps(inst, cdo, animProps_, differ);
+    const std::string name = ObjectName(willie_), clsName = ObjectName(reinterpret_cast<const UObject*>(cls));
+    for (size_t i = 0; i < parts.size(); ++i)
+        HSM_LOG("rig: %s %s anim vars (%s), grips R %u L %u (%d of %zu off the default, line %zu of %zu, dump %d): %s",
+                name.c_str(), side, clsName.c_str(), unsigned(gripR), unsigned(gripL), differ, animProps_.size(), i + 1,
+                parts.size(), handDump_.Count(), parts[i].empty() ? "none" : parts[i].c_str());
 }
 
 // The polearm hand switch (X: Willie_BP Polearm Hands Switch, :16393) slides the hands along the shaft by moving the grip
@@ -2010,5 +2077,7 @@ void SetStandInShieldSeat(bool on) { g_shieldSeat = on; }
 void SetStandInSeatPoints(bool on) { g_seatPoints = on; }
 void SetStandInTwoHandSettle(bool on) { g_twoHandSettle = on; }
 void SetStandInTwoHandWelded(bool on) { g_twoHandWelded = on; }
+void SetStandInAnimDump(bool on) { g_animDump = on; }
+void SetStandInSheathNone(bool on) { g_sheathNone = on; }
 
 }  // namespace hsm::game

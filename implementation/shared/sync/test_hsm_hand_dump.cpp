@@ -58,8 +58,16 @@ static void TestSchedule() {
     CHECK(HandDump::kGapMs == 2000 && HandDump::kLaterMs == 2000 && HandDump::kMax == 200);
 }
 
+static void TestBlueprintClass() {
+    CHECK(IsBlueprintClassName("ABP_Willie_C") && IsBlueprintClassName("Willie_BP_C") && IsBlueprintClassName("X_C"));
+    CHECK(!IsBlueprintClassName("AnimInstance") && !IsBlueprintClassName("Object") && !IsBlueprintClassName(""));
+    CHECK(!IsBlueprintClassName("_C") && !IsBlueprintClassName("C") && !IsBlueprintClassName("ABP_Willie_c"));
+    CHECK(!IsBlueprintClassName("ABP_C_Willie") && !IsBlueprintClassName("Willie_BP_C2") && !IsBlueprintClassName("WillieC"));
+}
+
 int main() {
     TestNames();
+    TestBlueprintClass();
     TestSchedule();
     if (g_fail) { std::printf("test_hsm_hand_dump: %d failures\n", g_fail); return 1; }
     std::printf("test_hsm_hand_dump: ok\n");

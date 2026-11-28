@@ -68,6 +68,10 @@ constexpr char kDefaultIni[] =
     "standin_two_hand_settle=1\n"
     "; 1: another player's sword, axe or mace held in two hands follows their hands like a polearm does; 0: as in 0.8.2\n"
     "standin_two_hand_welded=1\n"
+    "; 1: while a fighter holds a shield, your log lists its hand animation's values (for a bug report); 0: not logged\n"
+    "standin_anim_dump=1\n"
+    "; 1: another player's hand closes on a shield, buckler or weapon as on their screen; 0: as in 0.8.3-beta1\n"
+    "standin_sheath_none=1\n"
     "; 1: the host starts a match even when another player runs a different mod build (testing only)\n"
     "allow_build_mismatch=0\n"
     "; 1: every player is built like a fighter of the lobby's tier (same body mass and grip strength), whatever their own\n"
@@ -482,6 +486,10 @@ Config LoadConfig() {
     HSM_LOG("config: standin_two_hand_settle=%d", c.standInTwoHandSettle ? 1 : 0);
     c.standInTwoHandWelded = ReadString(ini, L"standin_two_hand_welded", "1") != "0";
     HSM_LOG("config: standin_two_hand_welded=%d", c.standInTwoHandWelded ? 1 : 0);
+    c.standInAnimDump = ReadString(ini, L"standin_anim_dump", "1") != "0";
+    HSM_LOG("config: standin_anim_dump=%d", c.standInAnimDump ? 1 : 0);
+    c.standInSheathNone = ReadString(ini, L"standin_sheath_none", "1") != "0";
+    HSM_LOG("config: standin_sheath_none=%d", c.standInSheathNone ? 1 : 0);
     c.allowBuildMismatch = ReadString(ini, L"allow_build_mismatch", "0") == "1";
     c.gameCheckTest = ReadString(ini, L"game_check_test", "0") == "1";
     c.forceUnknownBuild = Clamp(std::atoi(ReadString(ini, L"force_unknown_build", "0").c_str()), 0, 2);

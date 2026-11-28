@@ -237,6 +237,12 @@ struct Config {
     // and the plain ModularWeaponBP_C, whose parts the game welds (hsm_two_hand_pose.h TwoHandWeaponAccepted). 0: only the
     // listed polearms, as in 0.8.2. Receiver only.
     bool standInTwoHandWelded = true;
+    // true: while a hand holds a shield or lantern grip, the rig logs the anim instance's Blueprint variables off their
+    // default with each hand-field dump (#3282; standin_rig.cpp LogAnimVars). Logging only. Per machine.
+    bool standInAnimDump = true;
+    // true: a stand-in's R/L Sheath Slot Concrete is held at 11 (none), the owner's value at rest, so ABP_Willie does not
+    // pose its fingers for a reach to a sheath it never finishes (#3282; hsm_grip.h StandInSheathSlot). Receiver only.
+    bool standInSheathNone = true;
     // true: the host starts a match even while another player runs a different mod build (testing only).
     bool allowBuildMismatch = false;
     // force_unknown_build (testing only, not in the default file): 1 starts as if this HSMMod did not know the game exe,

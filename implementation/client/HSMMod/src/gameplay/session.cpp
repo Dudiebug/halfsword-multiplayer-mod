@@ -11576,6 +11576,8 @@ bool StartMod(const Config& cfg) {
     game::SetStandInSeatPoints(cfg.standInSeatPoints);
     game::SetStandInTwoHandSettle(cfg.standInTwoHandSettle);
     game::SetStandInTwoHandWelded(cfg.standInTwoHandWelded);
+    game::SetStandInAnimDump(cfg.standInAnimDump);
+    game::SetStandInSheathNone(cfg.standInSheathNone);
     game::SetStandInScabbardFix(cfg.scabbardFix);
     game::SetStandInPartsOff(cfg.standInPartsOff);
     game::SetFighterBoxFix(cfg.standInBoxFix);

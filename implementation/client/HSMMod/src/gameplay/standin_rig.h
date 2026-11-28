@@ -93,6 +93,7 @@ public:
     void ApplySwitch(bool on, ue::UObject* weaponR);   // the polearm hand switch's joint positions
     void LogHands(const char* side, uint8_t gripR, uint8_t gripL);   // #3282: a shield hand's pose fields (sync::ShieldHandGrip)
     void LogHandProps(const char* side, uint8_t gripR, uint8_t gripL);   // #3282: every hand-named field off its default
+    void LogAnimVars(const char* side, uint8_t gripR, uint8_t gripL);    // #3282: the anim instance's variables off their default
     bool ApplySeat(const sync::GripState& g, ue::UObject* weaponR);   // the right hand's seat on the weapon (hsm_grip.h)
     // Stand-in: when this weapon has sat in the right hand differently from the owner's for a while (hsm_held.h), the joint
     // is made again at the owner's seat, read from the target pose's hand_r and weapon. Call after ApplyGrip.
@@ -232,6 +233,9 @@ private:
     int32_t gripTypeOffset_[2] = {-1, -1};                   // "R_GripType_Current" / "L_GripType_Current" (ByteProperty)
     ue::FProperty* gripFlag_[5] = {};                        // offhand, alt, mordhau, switched, reverse (BoolProperty)
     ue::FProperty* animFlag_[3] = {};                        // master stroke, two-handed, off hand searching (BoolProperty)
+    int32_t sheathSlotOffset_[2] = {-1, -1};                 // "R/L Sheath Slot Concrete" (ByteProperty), standin_sheath_none
+    int sheathSlotLogged_[2] = {0, 0};                       // its changes logged (at most kSheathSlotLogs per hand)
+    static constexpr int kSheathSlotLogs = 4;
     sync::GripState gripStateLogged_{};                      // the grip state ApplyGrip last logged
     bool gripStateKnown_ = false;
     int ownToggles_ = -1;                                    // the owner's grip toggles last logged when sending (-1 none)
@@ -246,6 +250,13 @@ private:
     const ue::UClass* handPropsClass_ = nullptr;
     int32_t handPropsClassIndex_ = -1;
     std::vector<HandProp> handProps_;
+    // LogAnimVars: the Blueprint variables of the mesh's anim instance class, listed once per class.
+    const ue::UClass* animPropsClass_ = nullptr;
+    int32_t animPropsClassIndex_ = -1;
+    std::vector<HandProp> animProps_;
+    static void ListProps(const ue::UClass* cls, bool anim, std::vector<HandProp>& out);
+    static std::vector<std::string> DiffProps(const ue::UObject* obj, const ue::UObject* cdo, const std::vector<HandProp>& props,
+                                              int& differ);
     ue::UObject* offJoint_ = nullptr;                        // the off hand's joint Attach L Hand To Offhand Position made
     bool offTornLogged_ = false;                             // "left hand torn off" was logged for this stretch
     double offTryMs_ = -1e18;                                // its last attempt (kOffhandRetryMs apart)
@@ -320,5 +331,11 @@ void SetStandInTwoHandSettle(bool on);
 // standin_two_hand_welded: the two-hand pose carries any multipart weapon without a chain (swords, axes, maces), not only
 // the listed polearms (hsm_two_hand_pose.h TwoHandWeaponAccepted); 0 as in 0.8.2.
 void SetStandInTwoHandWelded(bool on);
+// standin_anim_dump: while a hand holds a shield or lantern grip, each hand-field dump also logs the anim instance's
+// Blueprint variables off their default (#3282; logging only); 0: not logged.
+void SetStandInAnimDump(bool on);
+// standin_sheath_none: a stand-in's sheath slots (R/L Sheath Slot Concrete) are held at none, as the owner's are at rest
+// (#3282, hsm_grip.h StandInSheathSlot); 0: they keep their value, as in 0.8.3-beta1. Set once at start.
+void SetStandInSheathNone(bool on);
 
 }  // namespace hsm::game

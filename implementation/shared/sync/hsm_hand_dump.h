@@ -25,6 +25,12 @@ inline bool IsHandFieldName(std::string_view name) {
     return false;
 }
 
+// A class a Blueprint generated ("ABP_Willie_C", "Willie_BP_C"): its members are the Blueprint's own variables. The anim
+// dump (standin_rig.cpp LogAnimVars) lists these and stops at the engine's AnimInstance.
+inline bool IsBlueprintClassName(std::string_view name) {
+    return name.size() > 2 && name.substr(name.size() - 2) == "_C";
+}
+
 // When a fighter's hand fields are dumped: at a grip change (unless a dump ran less than kGapMs ago) and once more
 // kLaterMs after the latest change, when the hand has settled; never two within kGapMs, and at most kMax in all.
 class HandDump {

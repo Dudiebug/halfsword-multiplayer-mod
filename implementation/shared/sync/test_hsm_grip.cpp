@@ -207,6 +207,16 @@ static void TestShieldHandGrip() {
     for (int g = 0; g <= 255; ++g) CHECK(ShieldHandGrip(uint8_t(g)) == (g >= 5 && g <= 9));
 }
 
+// #3282: on, a stand-in's sheath slot is always 11 ("N/A", Enum_SheathSlot_Concrete's last value), whatever it held;
+// off, it keeps its value.
+static void TestStandInSheathSlot() {
+    CHECK(kSheathSlotNone == 11);
+    for (int v = 0; v <= 255; ++v) {
+        CHECK(StandInSheathSlot(true, uint8_t(v)) == 11);
+        CHECK(StandInSheathSlot(false, uint8_t(v)) == v);
+    }
+}
+
 int main() {
     TestHolderNeverGetsZeroFromThePose();
     TestNonZeroPoseGripIsAppliedUnchanged();
@@ -220,6 +230,7 @@ int main() {
     TestMasterSeat();
     TestSeatForBuild();
     TestShieldHandGrip();
+    TestStandInSheathSlot();
     if (g_fail) std::printf("%d CHECK(S) FAILED\n", g_fail);
     else std::printf("all tests passed\n");
     return g_fail != 0;

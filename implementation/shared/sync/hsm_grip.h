@@ -104,6 +104,17 @@ constexpr GripSeat MasterSeatFor(uint8_t gripR, uint8_t weaponDefault, bool swit
 // build 26568321 added two left-hand layers for 5 to 8), so the rig logs those fields while one is held (#3282).
 constexpr bool ShieldHandGrip(uint8_t grip) { return grip >= 5 && grip <= 9; }
 
+// The sheath a hand is reaching for (Willie_BP "R/L Sheath Slot Concrete", Enum_SheathSlot_Concrete): 0-10 a scabbard,
+// belt, shoulder or back slot, 11 "N/A". The owner's draw, sheathe, grab and pick-up handlers (Check Scabbard Unsheath
+// State, Set Up Left Hand Weapon, Grab Left, Pick Up Left Event, ReceiveTick) put it back to 11 once a reach is over; a
+// stand-in runs none of them, so it keeps whatever it last held. ABP_Willie poses the hands from it: a held item's hand
+// layer is weighted 0.1 instead of 0.25 while the slot names a scabbard (ABP_Willie.cpp:2071 left, :2350 right), and the
+// reach branches switch on it (:1989-:2279). Fingers have no physics bodies, so that pose is all they get (#3282).
+constexpr uint8_t kSheathSlotNone = 11;
+// standin_sheath_none: the value a stand-in's sheath slot is held at. On: 11, the owner's value at rest (the stand-in's arms
+// follow the stream, so only the fingers saw the reach). Off: the value it has, as in 0.8.3-beta1.
+constexpr uint8_t StandInSheathSlot(bool on, uint8_t current) { return on ? kSheathSlotNone : current; }
+
 // The owner's toggles that make the game re-seat its weapon: alt grip, mordhau, reverse grip. A new joint starts at 0
 // (the game makes it at the weapon's default seat).
 constexpr uint8_t SeatKey(bool alt, bool mordhau, bool reverse) {
