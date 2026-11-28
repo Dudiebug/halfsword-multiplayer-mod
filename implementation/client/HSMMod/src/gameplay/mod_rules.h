@@ -35,6 +35,9 @@ bool TurnOffForNextGame(const std::vector<std::string>& mods, const std::vector<
 // (HseStartOffIni). Plain Win32 (loader lock, no log yet). A pak that can't be renamed, or a file that can't be
 // written, leaves the mod as it is: the host then refuses it in plain words, no second restart.
 void ApplySwitchEarly();
+// This game starts with some mods off for a lobby (the game before turned them off for it). DllMain-safe; true until
+// Configure (ModsTxtAtStart) takes the state over.
+bool ModsOffAtStart();
 // The other way (session/hsm_mod_switch.h PlanBack): this game has mods off for a lobby, and the next one has them all
 // back. This game's exit puts them back as always; the switch file makes the next game wait for that, and lock HS
 // Enhancer again when lockHse. False: not written, or this game already set mods off for the next one.

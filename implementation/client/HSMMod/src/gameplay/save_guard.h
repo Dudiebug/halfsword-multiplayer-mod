@@ -24,6 +24,16 @@ namespace hsm::game {
 // else, even with role=off. Win32 only (resolves %LOCALAPPDATA%\HalfSwordUE5\Saved\SaveGames itself).
 void SweepAtStartup();
 
+// A game with some mods off is a sandbox for the player's saves (session/hsm_save_sandbox.h). SaveSandboxEarly: DllMain,
+// after ApplySwitchEarly and before the engine runs: waits for the game that restarted this one (-hsmwaitfor), puts back
+// saves left pending by a game with mods off that did not close, then copies the saves to a dated folder in
+// Saved\HSMMP_SaveBackups (save_backup=1, or always for a game with mods off: mods_off_save_restore=1, marked pending).
+// SaveSandboxAtExit: DllMain at a process exit: the pending copies go back over the slots. Both Win32 only, no log;
+// SaveSandboxLog (the worker thread, once the log is open) writes what the start did.
+void SaveSandboxEarly();
+void SaveSandboxAtExit();
+void SaveSandboxLog();
+
 class SaveGuard {
 public:
     // Every tick. joined: in a session (lobby joined or hosting); matchLevel: this machine is in a session fight level (the

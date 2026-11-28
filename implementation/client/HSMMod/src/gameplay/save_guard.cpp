@@ -1,8 +1,12 @@
 #include "gameplay/save_guard.h"
 #include <windows.h>
+#include "gameplay/mod_rules.h"
 #include "gameplay/travel.h"
 #include "log.h"
+#include "paths.h"
+#include "session/hsm_cmdline.h"
 #include "session/hsm_gvas.h"
+#include "session/hsm_save_sandbox.h"
 #include "ue/script_hook.h"
 #include <algorithm>
 #include <atomic>
@@ -493,6 +497,253 @@ bool SaveGuard::SaveCareer(Adapter& adapter, const char* why) {
     else HSM_LOG("career: NOT saved (%s): %s", why, !called ? "Save Game could not be called" : !read ? "the game wrote no save" : !good ? bad.c_str() : "the file could not be written");
     if (!back) HSM_LOG("career: putting your own save back in its slot FAILED; the backup still holds it and goes back when the session ends");
     return kept;
+}
+
+// ---- The player's saves around a game with some mods off (session/hsm_save_sandbox.h) ------------------------------
+// SaveSandboxEarly runs in DllMain before the engine starts and SaveSandboxAtExit at a process exit: Win32 file calls,
+// no log. SaveSandboxLog writes what the start did once the log is open.
+namespace {
+constexpr size_t kPathMax = MAX_PATH * 2;
+bool g_sbActive = false;              // this game's saves go back from g_sbFolder when it closes
+wchar_t g_sbSaves[kPathMax] = {};     // ...\Saved\SaveGames\ (with the backslash)
+wchar_t g_sbFolder[kPathMax] = {};    // the pending backup folder (with the backslash)
+wchar_t g_sbMarker[kPathMax] = {};    // ...\Saved\HSMMP_SaveBackups\pending.txt
+wchar_t g_sbStamp[kPathMax] = {};     // ...\Saved\HSMMP_SaveBackups\put-back.txt (read and logged at the next start)
+wchar_t g_sbSession[kPathMax] = {};   // this process's session backup (BackupName): the put-back supersedes it
+char g_sbStampText[64] = {};          // the pending folder's name, written into the stamp
+std::vector<std::string> g_sbLog;     // what the start did, for SaveSandboxLog
+
+bool Join(wchar_t* out, const wchar_t* a, const wchar_t* b, const wchar_t* c = L"") {
+    if (std::wcslen(a) + std::wcslen(b) + std::wcslen(c) + 1 > kPathMax) return false;
+    std::wcscpy(out, a);
+    std::wcscat(out, b);
+    std::wcscat(out, c);
+    return true;
+}
+
+bool IsFile(const WIN32_FIND_DATAW& fd) { return !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY); }
+
+// Every sandboxed save in `folder` goes back over its slot in `saves` (copied beside it, then moved over it); a sandboxed
+// save in `saves` that `folder` does not have (the game with mods off made it) moves into `folder` as "<name>.new",
+// never deleted. Stack buffers and Win32 only: it also runs at a process exit. False when a file could not be handled.
+bool PutBackFolder(const wchar_t* saves, const wchar_t* folder, int& put, int& made) {
+    put = made = 0;
+    bool ok = true;
+    wchar_t pattern[kPathMax], from[kPathMax], to[kPathMax], tmp[kPathMax];
+    WIN32_FIND_DATAW fd;
+    if (!Join(pattern, folder, L"*.sav")) return false;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!IsFile(fd) || !session::SandboxedName(fd.cFileName)) continue;
+            if (!Join(from, folder, fd.cFileName) || !Join(to, saves, fd.cFileName) || !Join(tmp, saves, fd.cFileName, L".hsmtmp")) { ok = false; continue; }
+            if (CopyFileW(from, tmp, FALSE) && MoveFileExW(tmp, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ++put;
+            else { DeleteFileW(tmp); ok = false; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (!Join(pattern, saves, L"*.sav")) return false;
+    h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!IsFile(fd) || !session::SandboxedName(fd.cFileName)) continue;
+            if (!Join(from, folder, fd.cFileName) || GetFileAttributesW(from) != INVALID_FILE_ATTRIBUTES) continue;   // backed up: put back above
+            if (!Join(from, saves, fd.cFileName) || !Join(to, folder, fd.cFileName, L".new")) { ok = false; continue; }
+            if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING)) ++made;
+            else ok = false;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return ok;
+}
+
+std::string ReadSmall(const std::wstring& path) {
+    std::vector<uint8_t> b;
+    bool exists = false;
+    if (!ReadAll(path, b, exists) || b.size() > 256) return {};
+    std::string s(b.begin(), b.end());
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+
+std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }   // backup folder names are ASCII
+std::string Narrow(const std::wstring& w) {
+    std::string s;
+    for (wchar_t c : w) s += c < 128 ? char(c) : '?';
+    return s;
+}
+
+std::vector<std::wstring> PlayerSaves(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"*.sav").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do { if (IsFile(fd) && session::IsPlayerSaveName(fd.cFileName)) out.push_back(fd.cFileName); } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<std::string> BackupFolders(const std::wstring& root) {
+    std::vector<std::string> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((root + L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (IsFile(fd)) continue;
+        const std::string n = Narrow(fd.cFileName);
+        if (session::IsBackupFolderName(n)) out.push_back(n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// The saves now are the ones in `folder`: the same player saves, byte for byte.
+bool SameAs(const std::wstring& saves, const std::vector<std::wstring>& names, const std::wstring& folder) {
+    if (PlayerSaves(folder) != names) return false;
+    for (const std::wstring& n : names) {
+        std::vector<uint8_t> a, b;
+        bool ea = false, eb = false;
+        if (!ReadAll(saves + n, a, ea) || !ReadAll(folder + n, b, eb) || !ea || !eb || a != b) return false;
+    }
+    return true;
+}
+
+void RemoveFolder(const std::wstring& folder) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((folder + L"*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do { if (IsFile(fd)) DeleteFileW((folder + fd.cFileName).c_str()); } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(folder.c_str());
+}
+
+// A restart for a lobby (-hsmwaitfor): the game before this one may still be writing its saves and putting them back.
+void WaitForRestartParent() {
+    const std::string cl = CommandLineUtf8();
+    if (CommandLineIgnoresHsmFlags(cl)) return;
+    if (const int parent = CmdArgInt(cl, "hsmwaitfor", 0, 1, 0x7fffffff))
+        if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, DWORD(parent))) { WaitForSingleObject(h, 30000); CloseHandle(h); }
+}
+
+// This game's exit puts its saves back from `folder` (and clears `marker`).
+bool ArmPutBack(const std::wstring& saves, const std::wstring& folder, const std::wstring& marker, const std::wstring& stamp, const std::string& name) {
+    if (name.size() >= sizeof g_sbStampText || !Join(g_sbSaves, saves.c_str(), L"") || !Join(g_sbFolder, folder.c_str(), L"") ||
+        !Join(g_sbMarker, marker.c_str(), L"") || !Join(g_sbStamp, stamp.c_str(), L"") ||
+        !Join(g_sbSession, saves.c_str(), BackupName(GetCurrentProcessId()).c_str()))
+        return false;
+    std::strcpy(g_sbStampText, name.c_str());
+    g_sbActive = true;
+    return true;
+}
+}  // namespace
+
+void SaveSandboxEarly() {
+    const std::wstring ini = ModFilePath(L"HSMMod.ini");
+    const bool backupOn = GetPrivateProfileIntW(L"mod", L"save_backup", 1, ini.c_str()) != 0;
+    const bool sandboxOn = GetPrivateProfileIntW(L"mod", L"mods_off_save_restore", 1, ini.c_str()) != 0;
+    wchar_t base[MAX_PATH];
+    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+    const std::wstring saved = std::wstring(base) + L"\\HalfSwordUE5\\Saved\\";
+    const std::wstring saves = saved + L"SaveGames\\", root = saved + L"HSMMP_SaveBackups\\";
+    const std::wstring marker = root + L"pending.txt", stamp = root + L"put-back.txt";
+    WaitForRestartParent();
+    char b[512];
+    if (const std::string done = ReadSmall(stamp); !done.empty()) {   // the last game with mods off closed and put them back
+        g_sbLog.push_back("save: the last game with some mods off put your saves back from HSMMP_SaveBackups\\" + done + " when it closed");
+        DeleteFileW(stamp.c_str());
+    }
+    const bool modsOff = modrules::ModsOffAtStart();   // after the wait: the game before set it
+    const std::string left = ReadSmall(marker);
+    const session::SandboxStart plan = session::DecideSandboxStart(!left.empty(), modsOff, backupOn, sandboxOn);
+    if (!backupOn && !plan.pending) g_sbLog.push_back("save: no backup of your saves at start (save_backup=0)");
+    if (modsOff && !sandboxOn) g_sbLog.push_back("save: some mods are off for this game, and your saves are NOT put back when it closes (mods_off_save_restore=0)");
+    // A session's backup left by a crash goes back first (SweepAtStartup; ModMain's call then finds nothing): what is
+    // put back and copied below must be the player's own save, not a session's.
+    if (plan.putBack || plan.pending) SweepAtStartup();
+    if (plan.putBack) {
+        const bool named = session::IsBackupFolderName(left);
+        const std::wstring folder = named ? root + Wide(left) + L"\\" : std::wstring();
+        int put = 0, made = 0;
+        const bool ok = named && PutBackFolder(saves.c_str(), folder.c_str(), put, made);
+        std::snprintf(b, sizeof b, "save: a game with some mods off did not close normally; %s HSMMP_SaveBackups\\%s (%d file(s) put back, %d it made moved there as .new)",
+                      !named ? "its note is unreadable, nothing put back from" : ok ? "your saves are put back from" : "putting your saves back FAILED from",
+                      left.c_str(), put, made);
+        g_sbLog.push_back(b);
+        if (!ok && named) {   // the copies stay pending: this game's exit tries again, else the next start
+            if (!ArmPutBack(saves, folder, marker, stamp, left)) g_sbLog.push_back("save: could not prepare the put-back for this game's exit; the next start tries again");
+            return;
+        }
+        DeleteFileW(marker.c_str());
+    }
+    if (!plan.snapshot) return;
+    const std::vector<std::wstring> names = PlayerSaves(saves);
+    if (names.empty()) {
+        if (plan.pending) g_sbLog.push_back("save: some mods are off for this game; you have no saves yet to keep");
+        return;
+    }
+    CreateDirectoryW(saved.c_str(), nullptr);
+    CreateDirectoryW(root.c_str(), nullptr);
+    std::vector<std::string> folders = BackupFolders(root);
+    if (!session::SnapshotNeeded(plan.pending, !folders.empty() && SameAs(saves, names, root + Wide(folders.back()) + L"\\"))) {
+        g_sbLog.push_back("save: your saves are unchanged since the backup in HSMMP_SaveBackups\\" + folders.back());
+        return;
+    }
+    SYSTEMTIME t;
+    GetSystemTime(&t);
+    std::string name;
+    for (unsigned n = 0; n < 100 && name.empty(); ++n) {
+        const std::string candidate = session::BackupFolderName(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, n);
+        if (CreateDirectoryW((root + Wide(candidate)).c_str(), nullptr)) name = candidate;
+        else if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+    }
+    if (name.empty()) {
+        g_sbLog.push_back("save: could not make a backup folder in " + Narrow(root) + (plan.pending ? "; your saves are NOT put back after this game with some mods off" : ""));
+        return;
+    }
+    const std::wstring folder = root + Wide(name) + L"\\";
+    size_t copied = 0;
+    for (const std::wstring& n : names) copied += CopyFileW((saves + n).c_str(), (folder + n).c_str(), FALSE) ? 1 : 0;
+    if (copied != names.size()) {   // a partial copy never goes back: the missing slot would be moved aside
+        std::snprintf(b, sizeof b, "save: the backup to HSMMP_SaveBackups\\%s copied %zu of %zu file(s)%s", name.c_str(), copied, names.size(),
+                      plan.pending ? "; with one missing, your saves are NOT put back after this game with some mods off" : "");
+        g_sbLog.push_back(b);
+        return;
+    }
+    std::snprintf(b, sizeof b, "save: %zu save file(s) copied to HSMMP_SaveBackups\\%s%s", copied, name.c_str(),
+                  plan.pending ? "; some mods are off for this game, so they are put back when it closes" : "");
+    g_sbLog.push_back(b);
+    if (plan.pending && !(WriteAll(marker, std::vector<uint8_t>(name.begin(), name.end())) && ArmPutBack(saves, folder, marker, stamp, name))) {
+        DeleteFileW(marker.c_str());
+        g_sbLog.push_back("save: could not note the backup to put back; your saves are NOT put back after this game with some mods off");
+    }
+    folders.push_back(name);
+    for (const std::string& gone : session::BackupsToRemove(folders, session::kKeepBackups, plan.pending ? name : std::string()))
+        RemoveFolder(root + Wide(gone) + L"\\");
+}
+
+void SaveSandboxAtExit() {
+    if (!g_sbActive) return;
+    g_sbActive = false;
+    int put = 0, made = 0;
+    if (!PutBackFolder(g_sbSaves, g_sbFolder, put, made)) return;   // the note stays: the next start tries again
+    // Closed in a session: its backup holds GameProgress as this game had it (maybe already saved without the modded
+    // items), and the next start's sweep would put it back over the save just put back.
+    DeleteFileW(g_sbSession);
+    DeleteFileW(g_sbMarker);
+    HANDLE h = CreateFileW(g_sbStamp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(h, g_sbStampText, DWORD(std::strlen(g_sbStampText)), &w, nullptr);
+    CloseHandle(h);
+}
+
+void SaveSandboxLog() {
+    for (const std::string& line : g_sbLog) HSM_LOG("%s", line.c_str());
+    g_sbLog.clear();
 }
 
 }  // namespace hsm::game

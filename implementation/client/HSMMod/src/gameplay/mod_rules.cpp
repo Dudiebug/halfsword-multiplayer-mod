@@ -604,6 +604,7 @@ void RestoreModsTxt() {
     if (g_modsKeep[0]) MoveFileExW(g_modsKeep, g_modsTxt, MOVEFILE_REPLACE_EXISTING);
     DeleteFileW(g_modsState);
 }
+bool ModsOffAtStart() { return ReadTextFile(ModsStatePath()) == "next"; }
 // DllMain: file calls only, and no log (it opens later; ModsTxtAtStart logs what was set aside).
 void ApplySwitchEarly() {
     const std::wstring path = SwitchFilePath();

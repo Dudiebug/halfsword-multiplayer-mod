@@ -26,6 +26,7 @@ DWORD WINAPI ModMain(void*) {
     HSM_LOG("HalfSwordMP loaded (protocol rev %u)", unsigned(kProtocolRevision));
     // The build string carries this DLL's hash (session/hsm_build.h); made here, off the game thread.
     HSM_LOG("build: %s%s", game::ModBuild().c_str(), OwnBinaryHash().empty() ? " (could not read my own DLL: no hash)" : "");
+    game::SaveSandboxLog();   // what DllMain did with the saves (copied, put back)
     Config cfg = LoadConfig();
     ue::UseLegacyHookRelay(cfg.hookRelayLegacy);   // before the first hook is made (StartMod, below)
     style::UseMenuLook(cfg.uiLook);
