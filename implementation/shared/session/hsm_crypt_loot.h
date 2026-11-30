@@ -212,7 +212,9 @@ private:
 };
 
 // The doors, gates and barricades of the run and their states. A state only goes forward (closed, open, gone): a late or repeated
-// message never closes a door again. The host numbers a door when it first sees the actor (Find, then Add); a client takes the
+// message never closes a door again. One exception, Lock: a gate first seen open that was never closed may close once. The game
+// locks a Shortcut or Treasury room's entrance gate in that room's BeginPlay, after the gate (part of the room before it) was
+// already in the book as open (#4416). The host numbers a door when it first sees the actor (Find, then Add); a client takes the
 // host's numbers (Receive).
 class DoorBook {
 public:
@@ -234,6 +236,7 @@ public:
         CryptDoorMsg m;
         m.seq = uint16_t(all_.size() + 1); m.kind = kind; m.x = x; m.y = y; m.z = z; m.yaw = yaw; m.state = state;
         all_.push_back(m);
+        closed_.push_back(state == kDoorClosed);
         out = m;
         return true;
     }
@@ -245,25 +248,38 @@ public:
         d.state = state;
         return true;
     }
+    // Host: the game locked a gate that was in the book as open. True once per gate, only for a gate never closed before (a gate
+    // a key opened stays open).
+    bool Lock(uint16_t seq) {
+        if (seq == 0 || seq > all_.size()) return false;
+        CryptDoorMsg& d = all_[seq - 1];
+        if (d.kind != kDoorGate || d.state != kDoorOpen || closed_[seq - 1]) return false;
+        d.state = kDoorClosed;
+        closed_[seq - 1] = true;
+        return true;
+    }
     // A client takes the host's door (its seq must be the next one or a known one; the host sends them in order, and a joiner gets all).
     Got Receive(const CryptDoorMsg& m) {
         if (m.seq == 0 || m.seq > kMaxDoors) return Got::Bad;
         if (m.seq > all_.size()) {
             if (m.seq != all_.size() + 1) return Got::Bad;
             all_.push_back(m);
+            closed_.push_back(m.state == kDoorClosed);
             return Got::New;
         }
         CryptDoorMsg& d = all_[m.seq - 1];
         if (d.kind != m.kind) return Got::Bad;
+        if (m.state == kDoorClosed && Lock(m.seq)) return Got::Advanced;   // the host's late lock of a gate
         return Advance(m.seq, m.state) ? Got::Advanced : Got::Repeat;
     }
     const CryptDoorMsg* Get(uint16_t seq) const { return seq == 0 || seq > all_.size() ? nullptr : &all_[seq - 1]; }
     const std::vector<CryptDoorMsg>& All() const { return all_; }
     size_t Count() const { return all_.size(); }
-    void Clear() { all_.clear(); }
+    void Clear() { all_.clear(); closed_.clear(); }
 
 private:
     std::vector<CryptDoorMsg> all_;
+    std::vector<bool> closed_;   // per door: it has been closed (so Lock never closes it again)
 };
 
 }  // namespace hsm::crypt

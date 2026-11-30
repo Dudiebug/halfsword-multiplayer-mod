@@ -11655,8 +11655,10 @@ bool StartMod(const Config& cfg) {
     game::hands::g_weaponPropId = cfg.weaponPropId;
     game::hands::g_weaponPickGuard = cfg.weaponPickGuard;   // [mod] weapon_pick_guard
     game::cryptscoop::SetHostSpawns(cfg.cryptsHostSpawns);   // the host fills each room for whichever player walks in
+    game::cryptscoop::SetSpawnsLikeGame(cfg.cryptsSpawnsLikeGame);
     game::cryptslayout::InstallRule();   // shared Crypts maps: the dungeon off while a layout is armed
     game::cryptsloot::InstallRule();     // the shared Crypts' loot: the host reads its loot points' products, a client rolls none
+    game::cryptsloot::SetLockedGates(cfg.cryptsLockedGates);   // [mod] crypts_locked_gates
     game::cryptslayout::SetNameForm(cfg.cryptsLayoutNames);
     if (!InstallProcessEventHook()) return false;
     HSM_LOG("session: started (%s)", RoleName(cfg.role));

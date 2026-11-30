@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -59,6 +60,7 @@ struct Persist {
     std::unordered_map<UFunction*, int32_t> otherActorOffset;
     bool ruleInstalled = false;
     bool hostSpawns = true;
+    bool likeGame = true;         // crypts_spawns_like_game: the game's point set and rolls per room, and a boss arena's boss guaranteed
 };
 Persist p;
 
@@ -81,7 +83,9 @@ struct State {
     size_t rooms0Logged = 0;
     int pruned = 0;               // entries taken out of the director's Spawned Willies
     int boxMissingLogs = 0;       // a room box not read yet (Poll reads it again): the first few logged, then counted
-    std::unordered_map<const UObject*, bool> rolled;   // each spawner point's Spawn Chance roll, made once (as the game's one pass)
+    std::unordered_map<const UObject*, bool> rolled;   // crypts_spawns_like_game=0: each point's roll, made once for the run
+    std::map<std::pair<uint16_t, const UObject*>, bool> roomRolled;   // each (room, point) roll: every room rolls its points, as the game
+    int reinforcements = 0;       // the director's reinforcement timer firing on the host
     int spawnedTotal = 0;
 };
 State g;
@@ -371,7 +375,8 @@ void SpawnRoom(Room& r, const Env& env, uint32_t now) {
     std::vector<UObject*> all;
     if (list && list->data && list->num > 0 && list->num <= 4096)
         for (int32_t i = 0; i < list->num; ++i) if (UObject* s = list->data[i]; s && !IsGarbage(s)) all.push_back(s);
-    // The room's points: those in its boxes; failing that the game's own filter, every point in the room's front half.
+    // The room's points: those in its boxes, and (crypts_spawns_like_game) every point in its front half, the game's own filter;
+    // without the toggle the front half only when no point is in its boxes.
     std::vector<UObject*> mine;
     std::vector<Point3> pts;
     std::vector<FVector> at;
@@ -384,12 +389,14 @@ void SpawnRoom(Room& r, const Env& env, uint32_t now) {
         if (in) { mine.push_back(all[i]); pts.push_back(q); at.push_back(where[i]); }
     }
     const char* how = "in its boxes";
-    if (mine.empty()) {
-        how = "in its front half (none in its boxes)";
+    const size_t inBoxes = mine.size();
+    if (mine.empty() || p.likeGame) {
+        how = mine.empty() ? "in its front half (none in its boxes)" : "in its boxes or its front half";
         const FVector ra = ActorAt(r.obj);
         Call rr(r.obj, "K2_GetActorRotation");
         const double yaw = rr.invoke() ? rr.get<FRotator>("ReturnValue").yaw : 0.0;
         for (size_t i = 0; i < all.size(); ++i) {
+            if (std::find(mine.begin(), mine.begin() + inBoxes, all[i]) != mine.begin() + inBoxes) continue;
             const Point3 q{where[i].x, where[i].y, where[i].z};
             if (crypt::InFront({ra.x, ra.y, ra.z}, yaw, q)) { mine.push_back(all[i]); pts.push_back(q); at.push_back(where[i]); }
         }
@@ -398,6 +405,12 @@ void SpawnRoom(Room& r, const Env& env, uint32_t now) {
     const double chance = chanceF && std::isfinite(*chanceF) ? std::clamp(double(*chanceF), 0.0, 1.0) : 0.5;
     std::vector<bool> passed;
     for (UObject* s : mine) {
+        if (p.likeGame) {   // the same roll on this room's retries; another room rolls the point again
+            auto it = g.roomRolled.find({r.seq, s});
+            if (it == g.roomRolled.end()) it = g.roomRolled.emplace(std::make_pair(r.seq, static_cast<const UObject*>(s)), std::bernoulli_distribution(chance)(Rng())).first;
+            passed.push_back(it->second);
+            continue;
+        }
         auto it = g.rolled.find(s);
         if (it == g.rolled.end()) it = g.rolled.emplace(s, std::bernoulli_distribution(chance)(Rng())).first;
         passed.push_back(it->second);
@@ -417,8 +430,9 @@ void SpawnRoom(Room& r, const Env& env, uint32_t now) {
     auto bossDue = [&] { return bossArena && bossField && (!*bossField || IsGarbage(*bossField)); };
     const bool bossFirst = bossDue();
     const int living = std::max(0, SpawnedWillies());
-    const crypt::SpawnPlan plan = crypt::PlanSpawns(pts, passed, ppos, living, sees, crypt::kSpawnClearCm,
-                                                    bossFirst ? std::max(crypt::kDirectorCap, living + 1) : crypt::kDirectorCap);   // the boss is past the cap
+    const int cap = bossFirst ? std::max(crypt::kDirectorCap, living + 1) : crypt::kDirectorCap;   // the boss is past the cap
+    const crypt::SpawnPlan plan = bossFirst && p.likeGame ? crypt::PlanBossRoom(pts, passed, ppos, living, sees, crypt::kSpawnClearCm, cap)
+                                                          : crypt::PlanSpawns(pts, passed, ppos, living, sees, crypt::kSpawnClearCm, cap);
     // What the room's blocked event would have set: the team its fighters are on (the game's reinforcements read it too).
     const uint8_t* tierB = Field<uint8_t>(g.director, "Current Abyss Tier");
     const int tier = tierB ? *tierB : 0;
@@ -440,10 +454,11 @@ void SpawnRoom(Room& r, const Env& env, uint32_t now) {
     if (step == crypt::SpawnStep::Fallback)
         if (const std::optional<size_t> i = crypt::FallbackPoint(pts, plan, ppos)) one(*i);
     g.spawnedTotal += spawned;
-    HSM_LOG("crypt coop: #%u %s: %d of %zu point(s) %s spawned (try %d: skipped %d by roll, %d near a player, %d seen, %d over the cap); "
-            "team %d, tier %d%s; director list %d -> %d; %s",
-            unsigned(r.seq), r.cls.c_str(), spawned, pts.size(), how, r.spawn.tries, plan.chance, plan.nearby, plan.seen, plan.capped, team, tier,
-            bossFirst ? ", boss arena" : "", living, SpawnedWillies(), crypt::SpawnStepName(step));
+    HSM_LOG("crypt coop: #%u %s: %d of %zu point(s) %s (%zu in its boxes) spawned (try %d: skipped %d by roll at chance %.2f, %d near a player, "
+            "%d seen, %d over the cap); team %d, tier %d%s; director list %d -> %d; %s",
+            unsigned(r.seq), r.cls.c_str(), spawned, pts.size(), how, inBoxes, r.spawn.tries, plan.chance, chance, plan.nearby, plan.seen, plan.capped,
+            team, tier, bossFirst ? (plan.bossForced ? ", boss arena (no roll passed: the boss's point chosen anyway)" : ", boss arena") : "", living,
+            SpawnedWillies(), crypt::SpawnStepName(step));
 }
 
 // ---- the hooks
@@ -520,6 +535,17 @@ void InstallRule() {
     HookFunctionsMatching([](const std::string& n) {
         return n.rfind("BndEvt__BP_Procedural_Block_", 0) == 0 || n.rfind("BndEvt__NewBlueprint3_Box_Collision_SpawnLevel", 0) == 0;
     }, [](UObject* obj, UFunction* fn, void* params) { return OnBound(obj, fn, params); });
+    // The game's walking enemies: the director's reinforcement timer (Event Spawn Reinforcements, then Event Spawn More Characters
+    // for each Active Level). Only watched: the host's director runs it for every player. The name has the space of the
+    // timeline's variable.
+    HookFunctionsMatching([](const std::string& n) { return n == "Reinforcements Timer__FinishedFunc"; }, [](UObject* obj, UFunction*, void*) {
+        if (!g.shared || obj != g.director) return false;
+        ++g.reinforcements;
+        const auto* levels = static_cast<const ArrayView<UObject*>*>(FieldPtr(obj, "Active Levels"));
+        HSM_LOG("crypt coop: reinforcements #%d: the director's timer fired (%d active level(s), director list %d)", g.reinforcements,
+                levels ? int(levels->num) : -1, SpawnedWillies());
+        return false;
+    });
 }
 
 void InstallScripts() {
@@ -545,6 +571,7 @@ void RemoveScripts() { ClearScriptHooks(kScriptOwner); }
 void SetModFighterTest(std::function<bool(const UObject*)> f) { p.isModFighter = std::move(f); }
 
 void SetHostSpawns(bool on) { p.hostSpawns = on; }
+void SetSpawnsLikeGame(bool on) { p.likeGame = on; }
 
 void OnLevel(bool shared, uint32_t nowMs) {
     g = State{};
@@ -621,8 +648,15 @@ void Tick(uint32_t now, const Env& env) {
     if (int32_t(now - g.nextLive) >= 0) {
         g.nextLive = now + kLiveLogMs;
         HSM_LOG("crypt room: %d live (%zu sent, %zu remote body/bodies)", Live(), g.rooms.size(), env.remotes.size());
-        HSM_LOG("crypt coop: director list holds %d fighter(s); %d taken out so far; %d spawned by the host for its players (host spawns %s)",
-                SpawnedWillies(), g.pruned, g.spawnedTotal, p.hostSpawns ? "on" : "off");
+        const char* timer = "not found";
+        if (g.director && Alive(g.director, g.directorIndex))
+            if (UObject** tl = Field<UObject*>(g.director, "Reinforcements Timer"); tl && *tl && !IsGarbage(*tl)) {
+                Call c(*tl, "IsPlaying");
+                timer = !c.invoke() ? "unreadable" : c.get<bool>("ReturnValue") ? "running" : "stopped";
+            }
+        HSM_LOG("crypt coop: director list holds %d fighter(s); %d taken out so far; %d spawned by the host for its players (host spawns %s); "
+                "reinforcement timer %s, fired %d time(s)",
+                SpawnedWillies(), g.pruned, g.spawnedTotal, p.hostSpawns ? "on" : "off", timer, g.reinforcements);
     }
 }
 

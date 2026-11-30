@@ -596,6 +596,13 @@ Config LoadConfig() {
     c.armorOnSpawn = ReadModString(ini, L"armor_on_spawn", "1") != "0";
     HSM_LOG("config: armor_on_spawn=%d: armour another player puts on with no loose piece of its class here %s", c.armorOnSpawn ? 1 : 0,
             c.armorOnSpawn ? "is spawned and put on their stand-in" : "is not shown on their stand-in");
+    c.cryptsLockedGates = ReadModString(ini, L"crypts_locked_gates", "1") != "0";
+    HSM_LOG("config: crypts_locked_gates=%d: in the shared Crypts a key gate the host's game locks %s", c.cryptsLockedGates ? 1 : 0,
+            c.cryptsLockedGates ? "is locked on every machine" : "is an open archway on a client");
+    c.cryptsSpawnsLikeGame = ReadModString(ini, L"crypts_spawns_like_game", "1") != "0";
+    HSM_LOG("config: crypts_spawns_like_game=%d: the host's room fills use %s", c.cryptsSpawnsLikeGame ? 1 : 0,
+            c.cryptsSpawnsLikeGame ? "the game's points and rolls for each room, and a boss arena always gets its boss"
+                                   : "the room's box points only, each point rolled once for the run");
     c.cryptsLayoutNames = ReadModString(ini, L"crypts_layout_names", "auto");   // checked and logged by cryptslayout::SetNameForm
     // Command-line overrides (several instances may share one ini).
     std::string cl = CommandLineUtf8();

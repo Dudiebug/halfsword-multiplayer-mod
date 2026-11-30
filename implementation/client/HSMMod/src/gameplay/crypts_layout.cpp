@@ -1,7 +1,9 @@
 #include "gameplay/crypts_layout.h"
 #include "gameplay/adapter.h"
+#include "gameplay/crypts_loot.h"
 #include "log.h"
 #include "ue/hook.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -81,7 +83,7 @@ struct State {
     std::unordered_set<const UObject*> shown;
     UClass* barricadeCls = nullptr;
     bool barricadeTried = false, built = false, coverDone = false, tripwireDone = false, timeoutLogged = false;
-    int barricades = 0, gatesCleared = 0;
+    int barricades = 0, gatesCleared = 0, gatesKeptLocked = 0;
     // a co-op build
     bool coopLive = false, coopEntrance = false, coopTimeoutLogged = false;
     std::vector<CoopRoom> coopRooms;   // index seq - 1
@@ -249,6 +251,8 @@ int CountInstances(const char* className, bool inLayout) {
 // with physics. Here the gate left is taken out of play instead: no physics, no collision, hidden. An open archway, with
 // nothing to sync.
 // Returns the gates found near the joint and how many were left standing (taken out of play).
+// A gate the shared run already locked here (cryptsloot: the host's gate of a Shortcut or Treasury room, #4416) goes first, so
+// its Event Clear Door removes the other one, and it stays in play.
 std::pair<size_t, int> ClearGatesAt(const FVector at) {
     std::vector<UObject*> near;
     for (UObject* gate : FindInstances(kGateClass)) {
@@ -256,10 +260,13 @@ std::pair<size_t, int> ClearGatesAt(const FVector at) {
         Call l(gate, "K2_GetActorLocation");
         if (l.invoke() && Dist(l.get<FVector>("ReturnValue"), at) <= crypts::kJoinRadius) near.push_back(gate);
     }
+    const auto locked = [](UObject* gate) { bool b = false; return cryptsloot::LockedGates() && GetBool(gate, "Locked", b) && b; };
+    std::stable_partition(near.begin(), near.end(), locked);
     for (UObject* gate : near) if (!IsGarbage(gate)) Call(gate, "Event Clear Door").invoke();
     int standing = 0;
     for (UObject* gate : near) {
         if (IsGarbage(gate)) continue;
+        if (locked(gate)) { ++g.gatesKeptLocked; continue; }
         ++standing;
         if (UObject** door = Field<UObject*>(gate, "Door"); door && *door && !IsGarbage(*door))
             Call(*door, "SetSimulatePhysics").set<bool>("bSimulate", false).invoke();
@@ -380,7 +387,7 @@ void StartCoopRoom(UObject* streamingCdo, const crypt::CryptRoomMsg& m, uint32_t
 }  // namespace
 
 void InstallRule() {
-    HookFunctionsMatching([](const std::string& n) { return n == "ReceiveBeginPlay" || n == "Reinforcements_Timer__FinishedFunc"; },
+    HookFunctionsMatching([](const std::string& n) { return n == "ReceiveBeginPlay" || n == "Reinforcements Timer__FinishedFunc"; },
                           [](UObject* obj, UFunction* fn, void*) {
         if (!g.armed && !g.coop) return false;
         const uint8_t k = KindOf(ClassOf(obj));
@@ -570,9 +577,11 @@ void CoopTick(Adapter& adapter, uint32_t now, const crypt::RoomList& rooms, cons
                 && StreamLevel(int(r.msg.parentSeq), crypts::Part::Module)) {
                 r.jointDone = true;
                 const crypts::Pose at = crypt::JointOf(r.msg);
+                const int keptBefore = g.gatesKeptLocked;
                 const auto [found, standing] = ClearGatesAt(At(at));
-                HSM_LOG("crypts layout: room #%u entrance %u joins room #%u at %s: %zu gates, %d left by Event Clear Door, taken out of play",
-                        unsigned(seq), unsigned(r.msg.startEntrance), unsigned(r.msg.parentSeq), V(At(at)).c_str(), found, standing);
+                HSM_LOG("crypts layout: room #%u entrance %u joins room #%u at %s: %zu gates, %d left by Event Clear Door, taken out of play%s",
+                        unsigned(seq), unsigned(r.msg.startEntrance), unsigned(r.msg.parentSeq), V(At(at)).c_str(), found, standing,
+                        g.gatesKeptLocked > keptBefore ? "; 1 locked by the host, kept" : "");
             } else if (!r.jointDone && (StreamFailed(int(seq), crypts::Part::Module) ||
                                         (r.msg.parentSeq && r.msg.parentSeq <= g.coopRooms.size() && StreamFailed(int(r.msg.parentSeq), crypts::Part::Module)))) {
                 r.jointDone = true;   // a module that did not load has no gate to clear

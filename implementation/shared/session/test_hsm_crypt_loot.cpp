@@ -176,6 +176,47 @@ static void TestLootBook() {
     CHECK(late.Add(5, kBread, 0, 0, 0, 0, 0, 0, c) && c.index == 3);
 }
 
+// #4416: the game locks a Shortcut or Treasury room's entrance gate in that room's BeginPlay, after the host already sent the
+// gate as open. The lock is sent once; a key then opens it as before; a gate closed once never closes again.
+static void TestGateLock() {
+    DoorBook host, client;
+    CryptDoorMsg g, t, c;
+    CHECK(host.Add(kDoorGate, 1820, -950, -750, 0, kDoorOpen, g) && host.Add(kDoorTearDown, 0, 0, 0, 0, kDoorClosed, t));
+    CHECK(host.Add(kDoorGate, 500, 0, 0, 0, kDoorClosed, c));
+    CHECK(client.Receive(g) == DoorBook::Got::New && client.Receive(t) == DoorBook::Got::New && client.Receive(c) == DoorBook::Got::New);
+    CHECK(host.Lock(1) && host.Get(1)->state == kDoorClosed);
+    CHECK(!host.Lock(1));                                                  // once
+    CHECK(client.Receive(*host.Get(1)) == DoorBook::Got::Advanced && client.Get(1)->state == kDoorClosed);
+    CHECK(client.Receive(*host.Get(1)) == DoorBook::Got::Repeat);
+    // a key opens it; it never locks again, by Lock or by a late message
+    CHECK(host.Advance(1, kDoorOpen) && !host.Lock(1));
+    CHECK(client.Receive(*host.Get(1)) == DoorBook::Got::Advanced && client.Get(1)->state == kDoorOpen);
+    CryptDoorMsg late = *host.Get(1); late.state = kDoorClosed;
+    CHECK(client.Receive(late) == DoorBook::Got::Repeat && client.Get(1)->state == kDoorOpen);
+    // only an open gate: not a barricade, not a gate first seen closed and opened since, not a gone gate, not an unknown seq
+    CHECK(!host.Lock(2) && !host.Lock(0) && !host.Lock(9));
+    CryptDoorMsg b;   // a barricade is never locked, even one in the book as open
+    CHECK(host.Add(kDoorUnbreakable, 3000, 0, 0, 0, kDoorOpen, b) && !host.Lock(b.seq) && host.Get(b.seq)->state == kDoorOpen);
+    CHECK(host.Advance(3, kDoorOpen) && !host.Lock(3));
+    CryptDoorMsg back = *host.Get(3); back.state = kDoorClosed;
+    CHECK(client.Receive(*host.Get(3)) == DoorBook::Got::Advanced && client.Receive(back) == DoorBook::Got::Repeat);
+    CryptDoorMsg h;
+    CHECK(host.Add(kDoorGate, 900, 0, 0, 0, kDoorOpen, h) && host.Advance(h.seq, kDoorGone) && !host.Lock(h.seq));
+    // a joiner after the lock gets it closed and can still see it opened
+    DoorBook joiner, j2;
+    CryptDoorMsg k;
+    CHECK(host.Add(kDoorGate, 1200, 0, 0, 0, kDoorOpen, k) && host.Lock(k.seq));
+    for (const CryptDoorMsg& m : host.All()) CHECK(joiner.Receive(m) == DoorBook::Got::New);
+    CHECK(joiner.Get(k.seq)->state == kDoorClosed);
+    CryptDoorMsg reopen = *host.Get(k.seq); reopen.state = kDoorOpen;
+    CHECK(joiner.Receive(reopen) == DoorBook::Got::Advanced);
+    back = reopen; back.state = kDoorClosed;
+    CHECK(joiner.Receive(back) == DoorBook::Got::Repeat);
+    // Clear forgets which gates were closed
+    host.Clear();
+    CHECK(host.Add(kDoorGate, 1820, -950, -750, 0, kDoorOpen, g) && host.Lock(1));
+}
+
 static void TestDoorBook() {
     DoorBook host, client;
     CryptDoorMsg d, e;
@@ -206,7 +247,7 @@ static void TestDoorBook() {
 }
 
 int main() {
-    TestClass(); TestWire(); TestItem(); TestLootBook(); TestDoorBook();
+    TestClass(); TestWire(); TestItem(); TestLootBook(); TestDoorBook(); TestGateLock();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::printf("test_hsm_crypt_loot: ok\n");
     return 0;

@@ -131,7 +131,8 @@ bool FxSync::Start(Adapter& adapter, StandIns& standIns, Env env) {
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Spawn Blood", [this](ScriptCall& c) { OnSpawnBlood(c); });
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Box Vertex Paint", {}, [this](ScriptCall& c) { OnBoxVertexPaint(c); });
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Helmet Muffle Voice", [this](ScriptCall& c) { OnVoice(c); });
-    n += ObserveScript(kHookOwner, "Willie_BP_C", "Equip Armor", {}, [this](ScriptCall& c) { OnEquipArmor(c); });   // was Pick Up Armor before build 26568321 (Willie_BP.cpp:4623)
+    n += ObserveScript(kHookOwner, "Willie_BP_C", "Equip Armor", [this](ScriptCall& c) { BeforeEquipArmor(c); },
+                       [this](ScriptCall& c) { OnEquipArmor(c); });   // was Pick Up Armor before build 26568321 (Willie_BP.cpp:4623)
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Remove Armor", {}, [this](ScriptCall& c) { OnRemoveArmor(c); });
     n += HookScript(kHookOwner, "Willie_BP_C", "Remove Armor", [this](ScriptCall& c) { return StripKeepsArmor(c); });   // the Stripping row Off
     const int bite = HookScript(kHookOwner, "BP_Constraint_Bite_C", "ReceiveBeginPlay", [this](ScriptCall& c) { return StopBite(c); });   // the Biting row Off
@@ -310,11 +311,30 @@ void FxSync::OnVoice(ScriptCall& c) {
     ++n_.pains;
 }
 
-// Equip Armor (Willie_BP.cpp:4623, build 26568321; Pick Up Armor before it) on a fighter simulated here, seen once it
+// Equip Armor destroys the loose piece before it returns (Willie_BP.cpp:4409, K2_DestroyActor once the slot took its passport),
+// so where the piece was and its class are read on the way in. Read afterwards, the destroyed piece stood near the world's
+// origin: the report was refused as "too far from the bone" anywhere more than 20 m from it, so every piece put on deep in
+// the Crypts stayed off the other machines' stand-ins (#4415).
+void FxSync::BeforeEquipArmor(ScriptCall& c) {
+    if (!active_) return;
+    UObject* self = c.self();
+    if (!env_.ownedEntity(self)) return;
+    UObject* actor = nullptr;
+    if (!c.get("Armor Actor", actor) || !actor) return;
+    if (equipping_.size() >= 8) equipping_.erase(equipping_.begin());   // a call that never returned: the oldest goes
+    equipping_.push_back({self, actor, adapter_->ActorLocation(actor), ObjectName(reinterpret_cast<UObject*>(ClassOf(actor)))});
+}
+
+// Equip Armor (Willie_BP.cpp:4409, build 26568321; Pick Up Armor before it) on a fighter simulated here, seen once it
 // returned: Picked Up says whether the piece went on. Its callers are the hand-to-body equips (19439, 19810, 19873).
 void FxSync::OnEquipArmor(ScriptCall& c) {
     if (!active_) return;
     UObject* self = c.self();
+    UObject* const argActor = [&] { UObject* a = nullptr; return c.get("Armor Actor", a) ? a : nullptr; }();
+    // The piece as it was on the way in (the newest entry of this call; a nested Equip Armor returns first).
+    std::optional<Equipping> seen;
+    for (size_t i = equipping_.size(); i-- > 0;)
+        if (equipping_[i].self == self && equipping_[i].actor == argActor) { seen = equipping_[i]; equipping_.erase(equipping_.begin() + long(i)); break; }
     const uint8_t entity = env_.ownedEntity(self);
     if (!entity) return;
     if (!equipLogged_) {
@@ -328,8 +348,12 @@ void FxSync::OnEquipArmor(ScriptCall& c) {
     PaintFxMsg m;
     m.entity = entity;
     m.kind = FxKind::ArmorOn;
-    m.local.pos = ToV(adapter_->ActorLocation(actor));   // world for now (the piece, carried in a hand)
-    const std::string cls = ObjectName(reinterpret_cast<UObject*>(ClassOf(actor)));
+    // World for now (the piece, carried in a hand), as it was before the call destroyed it.
+    m.local.pos = ToV(seen ? seen->at : adapter_->ActorLocation(actor));
+    const std::string cls = seen ? seen->cls : ObjectName(reinterpret_cast<UObject*>(ClassOf(actor)));
+    if (!seen && n_.armorOnLate++ < kLogFirst)
+        HSM_LOG("fx: armour put on on e%u: the piece was not seen on the way in; its place is read after the call (%llu)", unsigned(entity),
+                static_cast<unsigned long long>(n_.armorOnLate));
     if (!combat::ValidArmorClassName(cls)) { ++n_.noName; return; }   // a class every receiver would refuse is not sent
     if (Send(m, self, MakeName(kArmorBone), false, cls)) ++n_.armor;
 }

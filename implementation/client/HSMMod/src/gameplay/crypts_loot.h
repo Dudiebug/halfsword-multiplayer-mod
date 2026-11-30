@@ -38,6 +38,10 @@ struct Env {
 };
 
 void InstallRule();                                        // once, at start-up (BeginPlay hook; inert unless a shared run is armed)
+// [mod] crypts_locked_gates (default on): the host sends a gate the game locked after it was seen open (a Shortcut or Treasury
+// room's entrance), and a client keeps that gate, locked, instead of taking it out of play.
+void SetLockedGates(bool on);
+bool LockedGates();
 void Reset();                                              // a new run: the books and what they track are forgotten
 void Tick(uint32_t nowMs, const Env& env);                 // each session tick
 // A message from the wire. `fromClient`: a client's report (the host checks it and sends it on); else the host's.

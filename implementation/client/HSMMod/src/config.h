@@ -379,6 +379,16 @@ struct Config {
     // near them (the Crypts loot sync already removed it here, #4237), a piece of the class is spawned and put on their stand-in
     // (combat::PlanArmorOn). =0: the old way, the stand-in gets nothing ("fx: no loose ... (armor_on_spawn=0)").
     bool armorOnSpawn = true;
+    // [mod] crypts_locked_gates=1 (the default): in the shared Crypts the host sends a gate the game locks after it was first seen
+    // open (a Shortcut or Treasury room's entrance gate), and a client keeps that gate locked with its key plaque instead of
+    // taking it out of play (gameplay/crypts_loot.h, session/hsm_crypt_loot.h DoorBook::Lock). =0: such a gate is an open archway
+    // on a client, as in 0.8.3.
+    bool cryptsLockedGates = true;
+    // [mod] crypts_spawns_like_game=1 (the default): with crypts_host_spawns, a room's points are those in its boxes and every
+    // point in its front half (the game's own set), each room rolls its points' Spawn Chance (a point ahead is rolled again by the
+    // next room, as in the game), and a boss arena whose boss is due gets one point for the boss even when no roll passed
+    // (session/hsm_crypt_spawn.h PlanBossRoom). =0: the 0.8.3 way (box points only, one roll per point for the whole run).
+    bool cryptsSpawnsLikeGame = true;
     // [mod] weapon_pick_guard=1 (the default): a stand-in's hand takes a loose weapon for the owner's pose only when it is
     // unambiguous (sync::PickGuarded: no two copies of the class about as near, and a copy beyond 150 uu only when it is the
     // only one within 600 uu); the refusals are logged. =0: the old picks (nearest within 150 uu, then nearest within 600 uu).

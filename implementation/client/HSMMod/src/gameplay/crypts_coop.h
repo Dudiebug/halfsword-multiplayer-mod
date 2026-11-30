@@ -51,6 +51,9 @@ void SetModFighterTest(std::function<bool(const ue::UObject*)> f);   // stand-in
 // and the room's own SpawnCharacters event, which only knows the host's body, is blocked. =0: the 0.8.0 way (the room's event called
 // with the host's pawn).
 void SetHostSpawns(bool on);
+// crypts_spawns_like_game: a room's points are those in its boxes and its front half, rolled per room as the game; a boss arena
+// always gets its boss.
+void SetSpawnsLikeGame(bool on);
 void OnLevel(bool shared, uint32_t nowMs);                           // each level load: armed for a host in the shared Crypts
 void Tick(uint32_t nowMs, const Env& env);                           // each session tick
 bool Armed();

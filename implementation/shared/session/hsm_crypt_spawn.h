@@ -10,10 +10,15 @@
 //   - NextStep: a room whose points were all refused because a player was near or saw them (or the cap was full) is asked
 //     again every kSpawnRetryMs, kSpawnTries times, then gets one point: the refused one farthest from every player;
 //   - RoomTeam: the room's "Spawned Characters Team", the game's table from the tier (the boss arena's is fixed per tier);
-//   - InFront: the game's own point filter (a point in the room's front half), used when no point lies in the room's boxes.
+//   - InFront: the game's own point filter (a point in the room's front half); with crypts_spawns_like_game (the default) a
+//     room's points are those in its boxes and every one in its front half, as the game's event loops over, and each room rolls
+//     them again (a point ahead is rolled by every room behind it, as in the game);
+//   - PlanBossRoom: a boss arena whose boss is still due always gets a point for it, roll or no roll (#4415: Hall_1's 2-5
+//     points all failed their rolls and the run had no boss).
 // Game-independent and unit-tested (session/test_hsm_crypt_spawn.cpp).
 #pragma once
 #include "session/hsm_spawn.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +39,7 @@ struct SpawnPlan {
     std::vector<size_t> use;       // indexes into the points, in order
     std::vector<size_t> refused;   // passed the roll, refused because a player was near or saw it
     int chance = 0, nearby = 0, seen = 0, capped = 0;
+    bool bossForced = false;       // PlanBossRoom: no point passed, so the boss's point was chosen without the roll
 };
 
 // `points`: the room's spawner points. `passed[i]`: point i's Spawn Chance roll (the same roll on every try). `players`: every
@@ -54,6 +60,20 @@ SpawnPlan PlanSpawns(const std::vector<Point3>& points, const std::vector<bool>&
         p.use.push_back(i); --room;
     }
     return p;
+}
+
+// A boss arena whose boss is still due (cap: room for the boss past the director's cap): the plan as PlanSpawns, or, when it uses
+// no point (every roll failed, or only failed points were clear), one point for the boss chosen without the roll. The other rules
+// stand: a point near a player or in sight of one is refused (and NextStep / FallbackPoint carry on from there).
+template <class Sees>
+SpawnPlan PlanBossRoom(const std::vector<Point3>& points, const std::vector<bool>& passed, const std::vector<Point3>& players, int living, Sees sees,
+                       double clearCm = kSpawnClearCm, int cap = kDirectorCap) {
+    SpawnPlan p = PlanSpawns(points, passed, players, living, sees, clearCm, cap);
+    if (!p.use.empty()) return p;
+    SpawnPlan b = PlanSpawns(points, std::vector<bool>(points.size(), true), players, living, sees, clearCm, std::min(cap, living + 1));
+    b.chance = p.chance;
+    b.bossForced = true;
+    return b;
 }
 
 // The refused point farthest from its nearest player (the last resort after kSpawnTries).

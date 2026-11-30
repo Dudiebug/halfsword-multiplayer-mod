@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -69,11 +70,12 @@ private:
     struct Counters { uint64_t blood = 0, wounds = 0, pains = 0, hits = 0, armor = 0, limited = 0, noBone = 0, noName = 0, passedOn = 0, applied = 0,
                       skipped = 0, failed = 0, rxLimited = 0, badName = 0, badBone = 0, scanLimited = 0, stripTries = 0, stripHeld = 0,
                       crossbow = 0, crossbowReplayed = 0, bloodGated = 0, paintGated = 0, stripWeapon = 0, stripBlocked = 0, stripOff = 0, biteOff = 0, woundDeferred = 0,
-                      woundGaveUp = 0; };
+                      woundGaveUp = 0, armorOnLate = 0; };
     void OnGetDamage(ue::ScriptCall& c);
     void OnSpawnBlood(ue::ScriptCall& c);
     void OnBoxVertexPaint(ue::ScriptCall& c);
     void OnVoice(ue::ScriptCall& c);
+    void BeforeEquipArmor(ue::ScriptCall& c);
     void OnEquipArmor(ue::ScriptCall& c);
     void OnRemoveArmor(ue::ScriptCall& c);
     void OnStripBegin(ue::ScriptCall& c);   // a stand-in its owner reports down counts as Fallen for the stock strip
@@ -118,6 +120,8 @@ private:
     bool cueFailLogged_ = false;
     uint32_t noBoneLogged_ = 0;                                      // one bit per (kind, reason) already logged
     bool equipLogged_ = false;                                       // the Equip Armor observer has fired once (logged)
+    struct Equipping { ue::UObject* self; ue::UObject* actor; ue::FVector at; std::string cls; };
+    std::vector<Equipping> equipping_;                               // Equip Armor calls running on fighters simulated here: the piece as it came in
     bool replaying_ = false;                                         // inside our own Remove / Equip Armor on a stand-in
     ue::UObject* stripping_ = nullptr;                                // the Stripped Willie of the running strip call, any stripper
     ue::UObject* stripFallen_ = nullptr;                              // the stand-in made Fallen for the running strip call

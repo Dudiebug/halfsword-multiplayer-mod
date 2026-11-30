@@ -83,6 +83,7 @@ struct State {
     bool haveEnv = false;
 };
 State g;
+bool g_lockedGates = true;   // [mod] crypts_locked_gates (kept across runs)
 
 uint32_t Key(uint16_t room, uint16_t index) { return (uint32_t(room) << 16) | index; }
 std::string V(FVector v) { char b[96]; std::snprintf(b, sizeof b, "(%.0f,%.0f,%.0f)", v.x, v.y, v.z); return b; }
@@ -295,6 +296,21 @@ uint8_t StateOf(uint8_t kind, UObject* o) {
     return crypt::kDoorClosed;
 }
 
+// Client: the gate the game locked on the host (a Shortcut or Treasury room's entrance, #4416). Its own rooms never run that lock,
+// and its loader took the joint's gate out of play (hidden, no collision), so the gate goes back: shown, solid, its door held
+// shut, Locked with its key plaque showing. A key then opens it as on the host (Event Unlock Door, sent on).
+void LockGateHere(uint16_t seq, UObject* gate) {
+    SetBool(gate, "Locked", true);
+    if (UObject** door = Field<UObject*>(gate, "Door"); door && *door && !IsGarbage(*door))
+        Call(*door, "SetSimulatePhysics").set<bool>("bSimulate", false).invoke();
+    Call(gate, "SetActorEnableCollision").set<bool>("bNewActorEnableCollision", true).invoke();
+    Call(gate, "SetActorHiddenInGame").set<bool>("bNewHidden", false).invoke();
+    if (UObject** plaque = Field<UObject*>(gate, "KeyPlaque"); plaque && *plaque && !IsGarbage(*plaque))
+        Call(*plaque, "SetHiddenInGame").set<bool>("NewHidden", false).set<bool>("bPropagateToChildren", false).invoke();
+    FVector at;
+    HSM_LOG("crypt coop: door #%u (gate) at %s: locked here, as on the host (a key opens it)", unsigned(seq), ReadAt(gate, at) ? V(at).c_str() : "?");
+}
+
 // Sets the door actor of `seq` to its book state, here.
 void ApplyDoor(uint16_t seq) {
     const CryptDoorMsg* d = g.doors.Get(seq);
@@ -305,6 +321,8 @@ void ApplyDoor(uint16_t seq) {
         Destroy(o);
     } else if (d->state == crypt::kDoorOpen && d->kind == crypt::kDoorGate && GateLocked(o)) {
         Call(o, "Event Unlock Door").invoke();
+    } else if (d->state == crypt::kDoorClosed && d->kind == crypt::kDoorGate && g_lockedGates && !g.env.host && !GateLocked(o)) {
+        LockGateHere(seq, o);
     }
 }
 
@@ -325,7 +343,12 @@ void ScanDoors(const Env& env) {
                 }
             }
             if (seq == 0) continue;
+            auto known = g.doorActor.find(seq);
+            const bool fresh = known == g.doorActor.end() || known->second.obj != o || !Alive(known->second);
             g.doorActor[seq] = MakeRef(o);
+            // A client's copy found for the first time (or after its loader replaced it) takes the book's state first, so a gate
+            // the host has locked is not read here as unlocked and claimed open.
+            if (fresh && !env.host && g_lockedGates) ApplyDoor(seq);
             // The game arms a barricade when player 0 overlaps its box; a remote player's body is not player 0.
             if (env.host && kind == crypt::kDoorTearDown) {
                 bool init = true;
@@ -349,7 +372,15 @@ void ScanDoors(const Env& env) {
         // A client's own loader clears the gates where two rooms join; that is not a door the host opened.
         if (!env.host && (d->kind != crypt::kDoorGate || !alive)) continue;
         const uint8_t st = alive ? StateOf(d->kind, ref.obj) : crypt::kDoorGone;
-        if (!g.doors.Advance(seq, st)) continue;
+        if (!g.doors.Advance(seq, st)) {
+            // Host: the game locked a gate first seen open (a Shortcut or Treasury room's BeginPlay locks its entrance gate after
+            // the room before it is in play, #4416). Sent once; DoorBook::Lock refuses any later close.
+            if (!(env.host && g_lockedGates && st == crypt::kDoorClosed && g.doors.Lock(seq))) continue;
+            CryptDoorMsg m = *g.doors.Get(seq);
+            HSM_LOG("crypt coop: door #%u (gate) at (%.0f,%.0f,%.0f): locked by its room after it was sent open; closed, sent", unsigned(seq), m.x, m.y, m.z);
+            SendDoor(m);
+            continue;
+        }
         CryptDoorMsg m = *g.doors.Get(seq);
         HSM_LOG("crypt coop: door #%u (%s) at (%.0f,%.0f,%.0f): %s; sent", unsigned(seq), kDoorName[m.kind], m.x, m.y, m.z, kDoorStateName[m.state]);
         SendDoor(m);
@@ -380,6 +411,9 @@ void ClientSpawnDoors(const Env& env) {
 }
 
 }  // namespace
+
+void SetLockedGates(bool on) { g_lockedGates = on; }
+bool LockedGates() { return g_lockedGates; }
 
 void InstallRule() {
     HookFunctionsMatching([](const std::string& n) { return n == "ReceiveBeginPlay"; },

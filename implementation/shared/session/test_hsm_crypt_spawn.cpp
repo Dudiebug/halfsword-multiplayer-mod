@@ -135,6 +135,35 @@ static void TestInFront() {
     CHECK(InFront({0, 0, 0}, 180, {-10, 0, 0}) && InFront({0, 0, 0}, -90, {0, -10, 0}));
 }
 
+// #4415: a boss arena of 2-5 points whose rolls all failed spawned no boss. The boss now takes one point without the roll.
+static void TestBossRoom() {
+    auto none = [](size_t, size_t) { return false; };
+    const std::vector<Point3> pts{{1000, 0, 0}, {2000, 0, 0}, {3000, 0, 0}};
+    SpawnPlan p = PlanBossRoom(pts, {false, false, false}, {{0, 0, 0}}, 0, none, kSpawnClearCm, kDirectorCap);
+    CHECK(p.bossForced && p.use.size() == 1 && p.use[0] == 0 && p.chance == 3);
+    p = PlanBossRoom(pts, {false, false, false}, {{0, 0, 0}}, 6, none, kSpawnClearCm, 7);   // past the director's cap: one, for the boss
+    CHECK(p.bossForced && p.use.size() == 1);
+    // a passed roll is used as it is (the other passed points too)
+    p = PlanBossRoom(pts, {false, true, true}, {{0, 0, 0}}, 0, none, kSpawnClearCm, kDirectorCap);
+    CHECK(!p.bossForced && p.use.size() == 2 && p.use[0] == 1);
+    // the other rules stand: a point near a player or seen is not taken
+    p = PlanBossRoom(pts, {false, false, false}, {{1000, 0, 0}, {1900, 0, 0}}, 0, none, kSpawnClearCm, kDirectorCap);
+    CHECK(p.bossForced && p.use.size() == 1 && p.use[0] == 2 && p.nearby == 2);
+    auto seesFirst = [](size_t i, size_t) { return i == 0; };
+    p = PlanBossRoom(pts, {false, false, false}, {{-5000, 0, 0}}, 0, seesFirst, kSpawnClearCm, kDirectorCap);
+    CHECK(p.bossForced && p.use.size() == 1 && p.use[0] == 1 && p.seen == 1);
+    // every point refused: nothing now, the retries and the fallback carry on
+    auto seeAll = [](size_t, size_t) { return true; };
+    p = PlanBossRoom(pts, {false, false, false}, {{-5000, 0, 0}}, 0, seeAll, kSpawnClearCm, kDirectorCap);
+    CHECK(p.use.empty() && p.refused.size() == 3);
+    RoomSpawn r; r.started = true;
+    CHECK(NextStep(r, p, 0, 0) == SpawnStep::Retry);
+    CHECK(FallbackPoint(pts, p, {{-5000, 0, 0}}) == std::optional<size_t>(2));
+    // no points at all: nothing to do
+    p = PlanBossRoom({}, {}, {{0, 0, 0}}, 0, none, kSpawnClearCm, kDirectorCap);
+    CHECK(p.use.empty() && p.refused.empty());
+}
+
 int main() {
     TestLoggedCase();
     TestEveryPlayerCounts();
@@ -142,7 +171,7 @@ int main() {
     TestNextStep();
     TestFallback();
     TestTeam();
-    TestInFront();
+    TestInFront(); TestBossRoom();
     if (g_fail) { std::printf("test_hsm_crypt_spawn: %d failure(s)\n", g_fail); return 1; }
     std::printf("test_hsm_crypt_spawn: OK\n");
     return 0;
