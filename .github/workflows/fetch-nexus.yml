@@ -1,0 +1,162 @@
+# Uploads Fetch's releases (github.com/Dudiebug/Fetch, another mod of the same author) to its own Nexus Mods page. It lives
+# here because this repo holds the author's Nexus API key (NEXUSMODS_API_KEY), which cannot be copied to another repo.
+# Every hour it looks at Fetch's latest full release and uploads it once, as a new version of Fetch's main file
+# (FETCH_NEXUS_FILE_ID on the mod FETCH_NEXUS_MOD_ID). Run by hand with a tag, it uploads that release: a pre-release goes to
+# Fetch's beta file (FETCH_NEXUS_BETA_FILE_ID) and leaves the mod's version alone. Drafts are never uploaded.
+name: fetch-nexus
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Fetch release tag to upload (e.g. fetch-0.6.3). Empty: the latest full release, if not uploaded yet"
+        type: string
+        required: false
+concurrency:
+  group: fetch-nexus
+  cancel-in-progress: false
+permissions: {}
+
+jobs:
+  nexus:
+    if: github.repository == 'Dudiebug/halfsword-multiplayer-mod'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read      # the marks of what was uploaded already
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FETCH_REPO: Dudiebug/Fetch
+      ASKED: ${{ inputs.tag }}
+    steps:
+      - name: Check the release
+        id: rel
+        env:
+          MOD_ID: ${{ vars.FETCH_NEXUS_MOD_ID }}
+          FILE_ID: ${{ vars.FETCH_NEXUS_FILE_ID }}
+          BETA_FILE_ID: ${{ vars.FETCH_NEXUS_BETA_FILE_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ASKED" ]; then
+            info=$(gh release view "$ASKED" --repo "$FETCH_REPO" --json tagName,isPrerelease,isDraft,body,publishedAt)
+          else
+            info=$(gh release view --repo "$FETCH_REPO" --json tagName,isPrerelease,isDraft,body,publishedAt)   # the latest full one
+          fi
+          tag=$(jq -r .tagName <<<"$info")
+          case "$tag" in fetch-*) ;; *) echo "::error::'$tag' is not a fetch- tag"; exit 1 ;; esac
+          if [ "$(jq -r .isDraft <<<"$info")" = "true" ]; then echo "::error::$tag is a draft"; exit 1; fi
+          go=true
+          if [ -z "$ASKED" ]; then
+            # On the hour: only a release not uploaded yet (each upload leaves a mark, kept 90 days), and only a recent
+            # one, so that a mark running out never uploads an old release again.
+            marks=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fetch-nexus-$tag" --jq .total_count)
+            age=$(( ( $(date +%s) - $(date -d "$(jq -r .publishedAt <<<"$info")" +%s) ) / 86400 ))
+            if [ "$marks" -gt 0 ]; then go=false; echo "$tag is on Nexus already"; fi
+            if [ "$age" -ge 7 ]; then go=false; echo "$tag is $age days old: not uploaded on the hour (run by hand with the tag)"; fi
+          fi
+          if [ "$(jq -r .isPrerelease <<<"$info")" = "true" ]; then
+            file="$BETA_FILE_ID"; main=false; suffix=" (beta)"
+            [ -n "$file" ] || { echo "::error::set FETCH_NEXUS_BETA_FILE_ID (the beta file's id on Nexus) first"; exit 1; }
+          else
+            file="$FILE_ID"; main=true; suffix=""
+          fi
+          [ -n "$MOD_ID" ] && [ -n "$file" ] || { echo "::error::set FETCH_NEXUS_MOD_ID and FETCH_NEXUS_FILE_ID first"; exit 1; }
+          { echo "tag=$tag"; echo "go=$go"; echo "file_id=$file"; echo "main=$main"; echo "suffix=$suffix"; } >> "$GITHUB_OUTPUT"
+          {
+            echo "changelog<<FETCH_NOTES_EOF"
+            jq -r .body <<<"$info"
+            echo "FETCH_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download the DLL
+        if: steps.rel.outputs.go == 'true'
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Assets can land a moment after the release is published; wait up to 5 minutes.
+          for i in $(seq 1 30); do
+            if gh release download "$TAG" --repo "$FETCH_REPO" -p dsound.dll -D "$RUNNER_TEMP/dl" --clobber 2>/dev/null; then
+              break
+            fi
+            [ "$i" -eq 30 ] && { echo "::error::$TAG has no dsound.dll asset"; exit 1; }
+            sleep 10
+          done
+          sha256sum "$RUNNER_TEMP/dl/dsound.dll"
+          # The author's recording, a clone to fight straight away: it goes in the zip when the release has it.
+          gh release download "$TAG" --repo "$FETCH_REPO" -p Dudiebug.hsmclone -D "$RUNNER_TEMP/dl" --clobber 2>/dev/null \
+            || echo "::warning::$TAG has no Dudiebug.hsmclone asset; the zip goes without it"
+
+      # The zip mirrors the game folder so mod managers put the DLL next to the exe.
+      - name: Package
+        id: pkg
+        if: steps.rel.outputs.go == 'true'
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#fetch-}"
+          stage="$RUNNER_TEMP/nexus"
+          mkdir -p "$stage/HalfswordUE5/Binaries/Win64"
+          cp "$RUNNER_TEMP/dl/dsound.dll" "$stage/HalfswordUE5/Binaries/Win64/"
+          if [ -f "$RUNNER_TEMP/dl/Dudiebug.hsmclone" ]; then
+            mkdir -p "$stage/HalfswordUE5/Binaries/Win64/Clones"
+            cp "$RUNNER_TEMP/dl/Dudiebug.hsmclone" "$stage/HalfswordUE5/Binaries/Win64/Clones/"
+          fi
+          cat > "$stage/INSTALL.txt" <<'EOF'
+          Fetch
+
+          Install
+          1. Extract this zip into your Half Sword folder (the one with HalfswordUE5 in it),
+             or copy dsound.dll into <Half Sword>/HalfswordUE5/Binaries/Win64/ by hand.
+          2. Linux / Steam Deck (Proton): set the game's launch options to
+             WINEDLLOVERRIDES="dsound=n,b" %command%
+          3. Start the game and press ; to open the Fetch menu.
+
+          Clones/Dudiebug.hsmclone is the author's own recording: choose Dudiebug under "Clone to fight" to fight it
+          before you have recorded anything.
+
+          To uninstall, delete dsound.dll. No game files are changed.
+          GitHub: https://github.com/Dudiebug/Fetch
+          EOF
+          zip_name="Fetch-$ver.zip"
+          (cd "$stage" && zip -r "$GITHUB_WORKSPACE/$zip_name" .)
+          echo "uploaded $TAG" > "$GITHUB_WORKSPACE/fetch-nexus-mark.txt"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "nexus_version=${ver//_/-}" >> "$GITHUB_OUTPUT"   # Nexus versions allow only letters, digits, . and -
+          echo "zip=$zip_name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to Nexus Mods
+        id: upload
+        if: steps.rel.outputs.go == 'true'
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ steps.rel.outputs.file_id }}
+          mod_id: ${{ vars.FETCH_NEXUS_MOD_ID }}
+          filename: ${{ steps.pkg.outputs.zip }}
+          display_name: Fetch ${{ steps.pkg.outputs.version }}${{ steps.rel.outputs.suffix }}
+          version: ${{ steps.pkg.outputs.nexus_version }}
+          update_mod_version: ${{ steps.rel.outputs.main == 'true' }}
+          archive_existing_version: true
+          changelog: ${{ steps.rel.outputs.changelog }}
+
+      # The mark the hourly run looks for, so a release is uploaded once.
+      - name: Mark it uploaded
+        if: steps.rel.outputs.go == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetch-nexus-${{ steps.rel.outputs.tag }}
+          path: fetch-nexus-mark.txt
+          retention-days: 90
+          overwrite: true
+
+      - name: Summary
+        if: steps.rel.outputs.go == 'true'
+        env:
+          ZIP: ${{ steps.pkg.outputs.zip }}
+          VERSION_ID: ${{ steps.upload.outputs.version_id }}
+        run: |
+          echo "Uploaded $ZIP to Fetch's Nexus Mods page (version id $VERSION_ID)" >> "$GITHUB_STEP_SUMMARY"
