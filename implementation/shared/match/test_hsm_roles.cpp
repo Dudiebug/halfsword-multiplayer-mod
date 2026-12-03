@@ -2,6 +2,7 @@
 // Rioters at tiers 1..4; Juggernaut deals K Juggernauts by player count against Skirmishers. The special roles rotate at every
 // rematch, are deterministic by seed, and a late joiner never gets one. Also the wire byte, the role tags, and that a generated
 // loadout made for one role is never served to another.
+#include <algorithm>
 #include "match/hsm_roles.h"
 #include "match/hsm_hud_scene.h"
 #include "match/hsm_lobby_scene.h"
@@ -192,7 +193,7 @@ static void TestChaos() {
     CHECK(HasRoles(Format::Chaos) && !HasRoleTeams(Format::Chaos) && IsRoundFormat(Format::Chaos) && !HasTeams(Format::Chaos) && TeamCount(Format::Chaos, 3) == 0);
     CHECK(HasRoleTeams(Format::Riot) && HasRoleTeams(Format::Juggernaut) && TeamCount(Format::Riot, 4) == 2 && !IsTeamRound(Format::Chaos));
     CHECK(ScoresPerFighter(Format::Chaos) && Sanitize(c).gear == Gear::RandomTier && Sanitize(c).format == Format::Chaos && !PicksTeams(Format::Chaos));
-    CHECK(kRoleChaosFirst == 8 && kRoleChaosLast == 70 && kRoleCount == 73);   // 71 and 72: Hide and Seek's
+    CHECK(kRoleChaosFirst == 8 && kRoleChaosLast == 70 && kRoleCount == 74);   // 71 and 72: Hide and Seek's, 73 the Giant
     // the id is the build, both ways, for every id
     std::set<uint8_t> seen;
     for (uint8_t t = 1; t <= kChaosTiers; ++t) for (uint8_t h = 0; h < kChaosHeights; ++h) for (uint8_t w = 0; w < kChaosWeights; ++w) {
@@ -376,7 +377,34 @@ static void TestCrossbowsSkipSpecialRoles() {
     CHECK(PickCrossbowHoldersByRole(0, three, {}, 9).empty());
 }
 
+// The Giants row (#2155): one fighter per team, picked from the team's own members, big and unarmoured, armed as the lobby.
+static void TestGiants() {
+    MatchConfig c = Cfg(Format::TwoTeams); c.tier = 2; c.gear = Gear::Mirror; c.weapons = 5;
+    CHECK(!HasGiants(c)); c.giants = true; CHECK(HasGiants(c));
+    for (Format f : {Format::ThreeTeams, Format::TeamDuel}) { MatchConfig d = c; d.format = f; CHECK(HasGiants(d)); }
+    for (Format f : {Format::Duel, Format::Juggernaut, Format::Riot, Format::Chaos}) { MatchConfig d = c; d.format = f; CHECK(!HasGiants(d)); }
+    const FighterRole g = RoleSpec(kRoleGiant, c);
+    CHECK(g.id == kRoleGiant && g.noArmour && !g.bare && g.tier == 2 && g.gear == Gear::Mirror && g.weapons == 5);
+    CHECK(g.weight == kJuggernautWeight && g.height == kJuggernautHeight);
+    CHECK(!RoleSpec(kRoleFighter, c).noArmour && !RoleSpec(kRoleJuggernaut, c).noArmour);
+    CHECK(!RoleMayHoldCrossbow(kRoleGiant) && RoleTag(kRoleGiant) == std::string("GIANT") && !RoleLine(kRoleGiant).empty());
+    const std::map<uint8_t, int8_t> teams{{1, 0}, {2, 1}, {3, 0}, {4, 1}, {5, 0}, {6, kNoTeam}};
+    for (uint32_t seed : {0u, 1u, 99u, 123456u}) {
+        const auto a = AssignGiants(teams, seed, 0);
+        CHECK(a.size() == 2 && std::is_sorted(a.begin(), a.end()) && a == AssignGiants(teams, seed, 0));   // deterministic: every machine agrees
+        int t0 = 0, t1 = 0;
+        for (uint8_t e : a) { CHECK(e != 6); t0 += teams.at(e) == 0; t1 += teams.at(e) == 1; }
+        CHECK(t0 == 1 && t1 == 1);                                                                          // one per team, none for the teamless
+        std::set<uint8_t> seen;                                                                             // a rematch moves the giant on through the team
+        for (uint32_t r = 0; r < 3; ++r) for (uint8_t e : AssignGiants(teams, seed, r)) if (teams.at(e) == 0) seen.insert(e);
+        CHECK(seen.size() == 3);
+    }
+    CHECK(AssignGiants({}, 7, 0).empty() && AssignGiants({{4, kNoTeam}}, 7, 0).empty());
+    CHECK(AssignGiants({{9, 2}}, 7, 5) == std::vector<uint8_t>{9});
+}
+
 int main() {
+    TestGiants();
     TestCrossbowsSkipSpecialRoles();
     TestDefaultFormats(); TestRiotRoles(); TestDeterminism(); TestRotation(); TestJuggernautRoles(); TestLateJoiner(); TestWire(); TestNames();
     TestFormatRules(); TestPoolNeverCrossesRoles(); TestChaos(); TestChaosScreens();

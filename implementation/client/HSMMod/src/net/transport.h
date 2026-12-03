@@ -39,6 +39,8 @@ public:
     virtual void Disconnect(uint32_t peer) = 0;
     virtual bool Poll(NetEvent& out) = 0;
     virtual uint32_t RoundTripMs(uint32_t peer) = 0;
+    // The last round trip already known, without asking the transport now (display-only callers: the ping table).
+    virtual uint32_t KnownRoundTripMs(uint32_t peer) { return RoundTripMs(peer); }
     // The peer's route ("direct", "relayed via fra") when it is new or has changed since the last call; empty otherwise.
     virtual std::string RouteChange(uint32_t) { return {}; }
 };

@@ -28,7 +28,10 @@ constexpr uint8_t kRoleChaosFirst = 8, kRoleChaosLast = kRoleChaosFirst + kChaos
 // spawn with nothing at all.
 constexpr uint8_t kRoleSeeker = kRoleChaosLast + 1, kRoleHider = kRoleChaosLast + 2;   // 71, 72
 constexpr uint8_t kHideSeekTier = 1, kSeekerWeaponType = 2;
-constexpr uint8_t kRoleCount = kRoleHider + 1;
+// Giants (public #2155, the team formats' Giants row): one fighter of each team is its Giant, big and heavy (the Juggernaut's
+// body) and with no armour; the team's gear otherwise. The team stays the one the fighter picked or was dealt.
+constexpr uint8_t kRoleGiant = kRoleChaosLast + 3;       // 73
+constexpr uint8_t kRoleCount = kRoleGiant + 1;
 inline bool ValidRoleId(uint8_t id) { return id < kRoleCount; }
 inline bool IsChaosRole(uint8_t id) { return id >= kRoleChaosFirst && id <= kRoleChaosLast; }
 // The passport Height and Weight of a Chaos build: short, plain and tall (body scales 0.875, 1.0 and 1.25, as the Juggernaut's
@@ -79,6 +82,7 @@ struct FighterRole {
     double height = kRoleUnchanged;                      // the passport Height at the spawn (0..1); kRoleUnchanged: as without a role
     int8_t team = kNoTeam;                               // kNoTeam: ResolveTeams decides (every format without roles)
     bool bare = false;                                   // spawns with no equipment at all (Hide and Seek's hiders)
+    bool noArmour = false;                               // spawns without its armour, weapons kept (a Giant)
     bool operator==(const FighterRole&) const = default;
 };
 
@@ -103,6 +107,8 @@ inline FighterRole RoleSpec(uint8_t id, const MatchConfig& cfg) {
         r.id = id; r.tier = kHideSeekTier; r.gear = Gear::Mirror; r.weapons = WeaponBit(kSeekerWeaponType); r.weight = TierWeight(kHideSeekTier);
     } else if (id == kRoleHider) {
         r.id = id; r.tier = kHideSeekTier; r.gear = Gear::Mirror; r.weight = TierWeight(kHideSeekTier); r.bare = true;
+    } else if (id == kRoleGiant) {
+        r.id = id; r.tier = cfg.tier; r.gear = cfg.gear; r.weapons = cfg.weapons; r.weight = kJuggernautWeight; r.height = kJuggernautHeight; r.noArmour = true;
     } else {
         r.tier = cfg.tier; r.gear = cfg.gear; r.weapons = cfg.weapons;
     }
@@ -114,6 +120,12 @@ inline int SeekerCount(int players) { return players >= 6 ? 2 : 1; }
 // A seeker waits out the Hide time: on the machine that plays it its input is held and its screen is dark.
 inline bool SeekerHeld(Format f, MatchPhase phase, uint8_t roleId, bool alive, uint32_t hideLeftMs) {
     return IsHideSeek(f) && CombatPhase(phase) && roleId == kRoleSeeker && alive && hideLeftMs > 0;
+}
+
+// One Crossbow's Head start (#776): the round's crossbow holder (MatchInfo.tagIt) stands still while the time left
+// (MatchInfo.fuseLeftMs) runs, so the others get away. Its screen stays clear: it watches them go.
+inline bool ShooterHeld(Format f, MatchPhase phase, bool holder, bool alive, uint32_t headStartLeftMs) {
+    return IsOneCrossbow(f) && CombatPhase(phase) && holder && alive && headStartLeftMs > 0;
 }
 
 // How many Juggernauts a Juggernaut match deals for `players` fighters: 3..5 one, 6..8 two, 9 three; never all of them.
@@ -198,9 +210,24 @@ inline std::map<uint8_t, FighterRole> AssignRoles(Format f, const MatchConfig& c
     return out;
 }
 
+// The Giants row is on for a format that has it.
+inline bool HasGiants(const MatchConfig& c) { return c.giants && GiantsFormat(c.format); }
+// Each team's Giant: one fighter of every team (`teamOf`: entity -> team; kNoTeam is on none), a different one at every
+// rematch (`rematch` counts them from 0) so the teammates take turns. The same arguments always pick the same Giants.
+inline std::vector<uint8_t> AssignGiants(const std::map<uint8_t, int8_t>& teamOf, uint32_t seed, uint32_t rematch) {
+    std::map<int8_t, std::vector<uint8_t>> teams;        // ordered by entity (the map is)
+    for (const auto& [e, t] : teamOf) if (t != kNoTeam) teams[t].push_back(e);
+    std::vector<uint8_t> out;
+    for (const auto& [t, members] : teams)
+        out.push_back(members[(roles_detail::Mix(seed ^ (uint32_t(uint8_t(t)) * 0x9E3779B9u)) + rematch) % members.size()]);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // The Crossbows row hands a crossbow to ordinary fighters only: the Knight's and the Juggernaut's kits are balanced as dealt, so the
 // special roles never hold one (the Rioters, the Skirmishers and the lobby's Fighters may).
-inline bool RoleMayHoldCrossbow(uint8_t id) { return id != kRoleKnight && id != kRoleJuggernaut; }
+inline bool RoleMayHoldCrossbowBuild(uint8_t id) { return id != kRoleKnight && id != kRoleJuggernaut; }
+inline bool RoleMayHoldCrossbow(uint8_t id) { return RoleMayHoldCrossbowBuild(id) && id != kRoleGiant; }   // a Giant fights with the lobby's weapons
 // The Crossbows draw over `fighters` with their role ids (`roleOf`: entity -> id; an entity not in it is a Fighter): only the fighters
 // that may hold one are drawn from, so "Half" is half of them and "All" is all of them.
 inline std::vector<uint8_t> PickCrossbowHoldersByRole(uint8_t mode, const std::vector<uint8_t>& fighters, const std::map<uint8_t, uint8_t>& roleOf, uint32_t seed) {
@@ -210,11 +237,14 @@ inline std::vector<uint8_t> PickCrossbowHoldersByRole(uint8_t mode, const std::v
 }
 
 // What the HUD calls a role: the scoreboard tag (the special roles only), the line at the spawn, and the log's name.
-inline const char* RoleTag(uint8_t id) { return id == kRoleSeeker ? "SEEKER" : id == kRoleKnight ? "KNIGHT" : id == kRoleJuggernaut ? "JUGGERNAUT" : ""; }
+inline const char* RoleTag(uint8_t id) {
+    return id == kRoleSeeker ? "SEEKER" : id == kRoleKnight ? "KNIGHT" : id == kRoleJuggernaut ? "JUGGERNAUT" : id == kRoleGiant ? "GIANT" : "";
+}
 inline std::string RoleLine(uint8_t id) {
     if (id == kRoleKnight) return "YOU ARE THE KNIGHT";
     if (id == kRoleJuggernaut) return "YOU ARE A JUGGERNAUT";
     if (id == kRoleSkirmisher) return "YOU ARE A SKIRMISHER";
+    if (id == kRoleGiant) return "YOU ARE YOUR TEAM'S GIANT";
     if (id >= kRoleRioterFirst && id <= kRoleRioterLast) return "YOU ARE A RIOTER";
     if (id == kRoleSeeker) return "YOU SEEK";
     if (id == kRoleHider) return "HIDE";
@@ -226,6 +256,7 @@ inline const char* RoleName(uint8_t id) {
     if (id == kRoleSkirmisher) return "skirmisher";
     if (id == kRoleSeeker) return "seeker";
     if (id == kRoleHider) return "hider";
+    if (id == kRoleGiant) return "giant";
     if (IsChaosRole(id)) return "chaos";
     return id >= kRoleRioterFirst && id <= kRoleRioterLast ? "rioter" : "fighter";
 }

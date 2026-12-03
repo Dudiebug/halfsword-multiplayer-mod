@@ -36,6 +36,7 @@ struct State {
     Fixed modBox;                                        // the MOD SETTINGS page: a scroll held to a height
     std::array<mp::Flat, kPauseButtonCount> buttons;
     mp::Flat back, helpToggle, lookToggle, lookPlate;   // MENU LOOK is a button, or a dropdown's plate while the lists are built
+    mp::Flat hudSizeToggle, hudSizePlate;                // HUD SIZE, the same way (#4235)
     DropdownLayer drops;                                 // the open list for MENU LOOK and the voice rows
     Text helpNote, lookNote;
     mp::VoiceBlock voice;
@@ -96,8 +97,11 @@ void SetView(View v) {
 void Hide() {
     if (!g.shown) return;
     g.shown = false;
-    if (g.panel) g.panel.Show(false);
-    g.multiplayer.Show(false);
+    // Out of the match after a level change the panel's UI_HUD is gone with its widgets: only the state is reset.
+    if (host.Alive()) {
+        if (g.panel) g.panel.Show(false);
+        g.multiplayer.Show(false);
+    }
     g.voice.StopBinding();
     g.drops.Close("page");
     g.confirm.Clear();
@@ -201,6 +205,23 @@ bool Build() {
     }
     g.lookNote = m.NewText("", style::type::kHint, style::kMenuDim);
     if (g.lookNote) { g.lookNote.Wrap(true); mp::AddV(inner, g.lookNote, 8); }
+    // HUD SIZE (#4235): the multiplayer page's SETTINGS row, here too, where the HUD it sizes is on screen.
+    m.Section(inner, "HUD SIZE", 28);
+    if (g.drops) {
+        g.hudSizePlate = m.MakePlate(style::type::kRow);
+        Fixed plateBox = g.kit.MakeFixed();
+        if (g.hudSizePlate.card && plateBox) {
+            plateBox.Width(kPlateWidth);
+            plateBox.Content(g.hudSizePlate.card.button).Align(HAlign::Fill, VAlign::Fill);
+            mp::AddV(inner, plateBox, 8).Align(HAlign::Left, VAlign::Top);
+        } else {
+            g.hudSizePlate = mp::Flat{};
+        }
+    }
+    if (!g.hudSizePlate.card) {
+        g.hudSizeToggle = m.MakeFlat("", style::type::kRow);
+        if (g.hudSizeToggle.card) mp::AddV(inner, g.hudSizeToggle.card.button, 8).Align(HAlign::Left, VAlign::Top);
+    }
     g.voice.Build(m, inner, 28, g.drops ? &g.drops : nullptr);   // the same voice block as the multiplayer page
     mp::AddV(page, g.footer, 16);
     g.back = m.MakeFlat(kPauseBackLabel, style::type::kEmphasis);
@@ -287,7 +308,7 @@ std::optional<PauseButton> TickList(Session& session, const PausePanelWant& want
 }
 
 void TickModSettings(Session& session, const PausePanelWant& want) {
-    for (mp::Flat* f : {&g.back, &g.helpToggle, &g.lookToggle}) mp::Paint(f->card);
+    for (mp::Flat* f : {&g.back, &g.helpToggle, &g.lookToggle, &g.hudSizeToggle}) mp::Paint(f->card);
     // HELP IMPROVE THE MOD: the relay's switch, where bug reports exist (the multiplayer page shows it always).
     const bool help = session.HelpImprove();
     const bool helpShown = want.reportOn;
@@ -324,6 +345,20 @@ void TickModSettings(Session& session, const PausePanelWant& want) {
         g.lookNote.Set(lookSays);
         g.lookNote.Show(!lookSays.empty());
         g.lookNote.Color(!g.lookSaved || pending ? style::kMenuWarn : style::kMenuDim);
+    }
+    // HUD SIZE: used at once, so the match HUD behind the panel shows it.
+    if (g.hudSizePlate.card) {
+        const uint32_t owner = dropdown_owner::kHudSize;
+        const bool plateClicked = mp::Clicked(g.hudSizePlate.card);
+        size_t pick = 0;
+        if (g.drops.TakePick(owner, pick)) SetHudSize(style::HudSizePicked(pick), "pause");
+        if (plateClicked) g.drops.Open(owner, "HUD SIZE", g.hudSizePlate.card.button, style::HudSizeChoices(), style::HudSizeChoiceAt(style::HudSize()));
+        mp::PaintPlate(g.hudSizePlate, style::HudSizeName(style::HudSize()), g.drops.IsOpen(owner), true);
+        mp::Paint(g.hudSizePlate.card);
+    } else if (g.hudSizeToggle.card) {
+        if (mp::Clicked(g.hudSizeToggle.card))
+            SetHudSize(style::HudSizePicked((style::HudSizeChoiceAt(style::HudSize()) + 1) % style::kHudSizeCount), "pause");
+        g.hudSizeToggle.label.Set("HUD SIZE: " + style::HudSizeName(style::HudSize()));
     }
     g.voice.Tick(session);
     if (mp::Clicked(g.back.card)) { HSM_LOG("pause: button BACK"); SetView(View::Main); }

@@ -83,8 +83,19 @@ static void TestEndlessBolts() {
 static void TestLobby() {
     const Format f = Format::OneCrossbow;
     CHECK(FormatName(f) == "One crossbow" && std::string(FormatBlurb(f)) == "Peasants and one crossbow.");
-    CHECK(SettingsFor(One()) == std::vector<LobbyRow>({LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight,
-                                                      LobbyRow::WeaponWeight, LobbyRow::Sync}));
+    CHECK(SettingsFor(One()) == std::vector<LobbyRow>({LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::HeadStart, LobbyRow::Damage,
+                                                      LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync}));
+    // Head start (#776): off by default, steps 0/3/5/8/10 s, a bad lobby value is off; the holder alone is held while it runs.
+    MatchConfig h = One();
+    CHECK(h.headStartS == 0 && SectionOf(LobbyRow::HeadStart) == LobbySection::Match);
+    CHECK(StepSetting(h, LobbyRow::HeadStart, 1).headStartS == 3 && StepSetting(h, LobbyRow::HeadStart, -1).headStartS == 10);
+    h.headStartS = 7; CHECK(Sanitize(h).headStartS == 0);
+    CHECK(ShooterHeld(f, MatchPhase::Live, true, true, 1000) && !ShooterHeld(f, MatchPhase::Live, false, true, 1000));
+    CHECK(!ShooterHeld(f, MatchPhase::Live, true, true, 0) && !ShooterHeld(f, MatchPhase::Live, true, false, 1000));
+    CHECK(!ShooterHeld(Format::FreeForAll, MatchPhase::Live, true, true, 1000) && !ShooterHeld(f, MatchPhase::Idle, true, true, 1000));
+    MatchInfo hm; hm.format = uint8_t(f); hm.phase = uint8_t(MatchPhase::Live); hm.tagIt = 2; hm.fuseLeftMs = 4000;
+    CHECK(HeadStartLine(hm, 2) == "WAIT 4 s" && HeadStartLine(hm, 3) == "RUN 4 s");
+    hm.fuseLeftMs = 0; CHECK(HeadStartLine(hm, 2).empty());
     CHECK(!ModeAvailable(f, 1).ok && ModeAvailable(f, 2).ok && ModeAvailable(f, 20).ok && std::string(ModeAvailable(f, 1).hint) == "Needs 2 or more players");
     bool card = false, browser = false;
     for (size_t i = 0; i < kModeOrderCount; ++i) card = card || (kModeOrder[i].format == f && !kModeOrder[i].blossfechten);

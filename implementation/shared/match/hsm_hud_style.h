@@ -205,6 +205,32 @@ inline float gHudOpacity = 1.f;
 inline void UseHudOpacity(double raw) { gHudOpacity = SaneHudOpacity(raw); }
 inline float HudOpacity() { return gHudOpacity; }
 
+// HUD SIZE (SETTINGS, hud_size in HSMMod.ini; public #4235): the match HUD, the chat, the notices and kill feed and the
+// fighter card drawn at this size, each about its own corner, so nothing leaves the screen. A few steps, 100% the default;
+// a hand-written value goes to the nearest step.
+inline constexpr int kHudSizes[] = {70, 85, 100, 115, 130};
+inline constexpr size_t kHudSizeCount = sizeof kHudSizes / sizeof kHudSizes[0];
+inline int SaneHudSize(int raw) {
+    int best = 100;
+    for (int s : kHudSizes) if ((raw - s) * (raw - s) < (raw - best) * (raw - best)) best = s;
+    return best;
+}
+inline std::string HudSizeName(int pct) { return std::to_string(SaneHudSize(pct)) + "%"; }
+inline std::vector<DropOption> HudSizeChoices() {
+    std::vector<DropOption> v;
+    for (int s : kHudSizes) v.push_back({HudSizeName(s), true, ""});
+    return v;
+}
+inline size_t HudSizeChoiceAt(int pct) {
+    for (size_t i = 0; i < kHudSizeCount; ++i) if (kHudSizes[i] == SaneHudSize(pct)) return i;
+    return 2;
+}
+inline int HudSizePicked(size_t i) { return kHudSizes[i < kHudSizeCount ? i : 2]; }
+inline int gHudSize = 100;
+inline void UseHudSize(int raw) { gHudSize = SaneHudSize(raw); }
+inline int HudSize() { return gHudSize; }
+inline float HudScale() { return float(gHudSize) / 100.f; }
+
 // A menu heading as the look writes it. Classic: capitals. The game look: title case ("HOST A LOBBY" as "Host A Lobby"),
 // as the game writes its own ("Paused", "Options"): blackletter capitals run together. Only capitals inside a word are
 // lowered, so "Help Improve the Mod?" keeps its small "the". The word "HS" (HS Enhancer) is a name and keeps both capitals.

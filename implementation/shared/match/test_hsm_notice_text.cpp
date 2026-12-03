@@ -72,6 +72,7 @@ static void TestApprovedText() {
     CHECK(std::string(Of(Id::SheatheClaws).title) == "CLASSES" && std::string(Of(Id::BugHint).title) == "REPORTS");
     // Host physics names the lobby's own Sync row words ("Host physics", "Per player"), not "Owner Sync".
     CHECK(Has(Of(Id::HostPhysicsParts).text, "Host physics") && Has(Of(Id::HostPhysicsParts).text, "Per player"));
+    CHECK(Has(Of(Id::ClassesOffHere).text, "Classes are off") && std::string(Of(Id::ClassesOffHere).title) == "CLASSES");   // #4580
     CHECK(Has(Of(Id::HostAllowsHse).text, "Half Sword Enhancer"));
     // The crypts keys: a start line, the minute warning and the end are settled by their own keys.
     CHECK(std::string(Of(Id::CryptsMinute).key) == "crypts-minute" && std::string(Of(Id::CryptsStartApart).key) == "crypts-start");

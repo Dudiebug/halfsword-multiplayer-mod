@@ -268,6 +268,11 @@ void Widget::Opacity(float a) {
 
 void Widget::Scale(float s) { scale_ = s; ApplyScale(); }
 
+void Widget::Pivot(Vec2 p) {
+    if (!w_ || !pivotSent_.Changed(p)) return;
+    Call(w_, "SetRenderTransformPivot").set("Pivot", p).invoke();
+}
+
 void Widget::ApplyScale() {
     const double s = double(scale_) * scaleMul_;
     if (!w_ || !scaleSent_.Changed(Vec2{s, s})) return;

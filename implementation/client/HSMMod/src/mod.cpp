@@ -31,6 +31,7 @@ DWORD WINAPI ModMain(void*) {
     ue::UseLegacyHookRelay(cfg.hookRelayLegacy);   // before the first hook is made (StartMod, below)
     style::UseMenuLook(cfg.uiLook);
     style::UseHudOpacity(cfg.hudOpacity);   // before any widget is made (the game thread builds them later)
+    style::UseHudSize(cfg.hudSize);         // HUD SIZE; SETTINGS changes it live
     game::modmaps::HideTestMaps(cfg.hideTestMaps);
     game::SweepAtStartup();   // S1: before the role gate, so role=off still handles a crashed session's backup
     // UE4SS is chain-loaded here, on the worker thread (never in DllMain: the loader lock). role=off still loads it:

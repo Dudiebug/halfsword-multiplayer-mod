@@ -153,7 +153,7 @@ void Mirror::Tick(Adapter& adapter, float dt) {
 }
 
 void Mirror::Send(const std::vector<uint8_t>& msg, double nowMs) {
-    if (msg.size() > kPoseMsgMaxBytes) { ++decodeFailed_; return; }
+    if (msg.size() > kPoseMsgMaxBytes + kVitalsMsgBytes) { ++decodeFailed_; return; }
     MsgType t;
     PoseMsg m;
     sync::PoseFrame f;
@@ -180,6 +180,8 @@ void Mirror::Receive(double nowMs) {
             sync::OffsetPose(f, offset_);
             m.rootX += float(offset_.x); m.rootY += float(offset_.y); m.rootZ += float(offset_.z);
             standIns_.OnPose(m, f, nowMs);
+            VitalsMsg v;   // rev 56: the Vitals riding in the pose
+            if (PoseVitals(p.bytes.data(), p.size, v)) standIns_.OnVitals(v);
         } else if (t == MsgType::Vitals) {
             VitalsMsg v;
             if (Decode(p.bytes.data(), p.size, v)) standIns_.OnVitals(v);

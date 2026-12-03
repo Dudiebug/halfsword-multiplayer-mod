@@ -304,7 +304,6 @@ Local g;
 
 // FAssetData in UE 5.4: the first three members are FName PackageName, PackagePath, AssetName (8 bytes each).
 // Its size is read from the reflected OutAssetData parameter (a TArray of a struct), never guessed.
-constexpr size_t kArrayInnerOffset = 0x70;      // FArrayProperty::Inner follows FProperty (0x70 bytes in this build)
 constexpr int32_t kMinAssetDataSize = 40, kMaxAssetDataSize = 256;
 constexpr int32_t kMaxRegistryMaps = 20000;
 
@@ -342,9 +341,8 @@ bool QueryRegistry(std::vector<std::string>& out) {
     int32_t stride = 0;
     for (FProperty* p : Params(pc.function())) {
         if (PropertyName(p) != "OutAssetData") continue;
-        const void* const* slot = reinterpret_cast<const void* const*>(static_cast<const char*>(static_cast<const void*>(p)) + kArrayInnerOffset);
-        if (!Readable(slot, sizeof(void*)) || !*slot || !Readable(*slot, 0x80)) break;
-        const FProperty* inner = static_cast<const FProperty*>(*slot);
+        const FProperty* inner = ArrayInner(p);
+        if (!inner) { HSM_LOG("maps: OutAssetData: %s", ArrayInnerWhy(p).c_str()); break; }
         if (PropertyType(inner) == "StructProperty") stride = PropertySize(inner);
     }
     if (stride < kMinAssetDataSize || stride > kMaxAssetDataSize || (stride & 7)) { HSM_LOG("maps: asset registry layout not as expected (element size %d)", stride); return false; }

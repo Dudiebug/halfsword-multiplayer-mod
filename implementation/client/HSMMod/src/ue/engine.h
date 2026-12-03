@@ -48,6 +48,7 @@ UClass* ClassOf(const UObject* o);
 UObject* OuterOf(const UObject* o);
 bool IsA(const UObject* o, const UClass* c);
 bool IsChildOf(const UClass* c, const UClass* base);   // c == base or derives from it
+bool LiveClass(const UClass* c);                       // readable and in GObjects at its own index (VirtualQuery: cache the answer)
 UClass* SuperOf(const UClass* c);                      // the class it derives from (nullptr at the root)
 bool IsDefaultObject(const UObject* o);
 bool WasLoaded(const UObject* o);              // loaded from a package (RF_WasLoaded): a placed actor, not a spawned one
@@ -93,6 +94,9 @@ int32_t PropertyArrayDim(const FProperty* p);
 uint64_t PropertyFlags(const FProperty* p);         // EPropertyFlags
 std::string PropertyName(const FProperty* p);
 std::string PropertyType(const FProperty* p);
+// FArrayProperty::Inner, checked: a property owned by p with its field class in a loaded image; nullptr otherwise.
+const FProperty* ArrayInner(const FProperty* p);
+std::string ArrayInnerWhy(const FProperty* p);   // the raw Inner slots in hex, for a log line when ArrayInner fails
 int32_t ParamsSize(const UFunction* f);
 uint32_t FunctionFlags(const UFunction* f);
 std::vector<FProperty*> Params(const UFunction* f);

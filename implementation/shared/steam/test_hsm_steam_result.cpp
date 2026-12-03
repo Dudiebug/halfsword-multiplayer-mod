@@ -10,7 +10,7 @@ using namespace hsm::steam;
 static void TestText() {
     CHECK(ResultText(kResultFail) == "Steam failed (error 2), try again");
     CHECK(ResultText(kResultNoConnection) == "Steam is offline (error 3), check your connection");
-    CHECK(ResultText(kResultAccessDenied) == "Steam refused it (error 15)");
+    CHECK(ResultText(kResultAccessDenied) == "Steam refused it (error 15): this Steam account may not own Half Sword");
     CHECK(ResultText(kResultTimeout) == "Steam timed out (error 16), try again");
     CHECK(ResultText(kResultLimitExceeded) == "too many lobbies made (error 25), wait a minute");
     CHECK(ResultText(kResultNoResult) == "Steam gave no answer, try again");

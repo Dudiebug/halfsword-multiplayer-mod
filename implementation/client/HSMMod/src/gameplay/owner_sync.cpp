@@ -96,7 +96,15 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
                     m.rootX = float(at.x); m.rootY = float(at.y); m.rootZ = float(at.z);
                     m.yawDeg = float(adapter.ActorYaw(w));
                     m.pose = sync::EncodePose(f);
-                    send(Encode(m));
+                    // Rev 56: a due Vitals rides in this pose's datagram (no packet of its own).
+                    VitalsMsg v;
+                    const bool withVitals = nowMs >= o.nextVitalsMs && adapter.ReadVitals(w, e, v);
+                    if (withVitals) {
+                        o.nextVitalsMs = std::max(o.nextVitalsMs + kVitalsEveryMs, nowMs);
+                        v.epoch = m.epoch;
+                        ++vitalsSent_;
+                    }
+                    send(Encode(m, withVitals ? &v : nullptr));
                     ++posesSent_;
                     o.pelvis = f.bones[sync::kBonePelvis].pos;
                     o.havePelvis = true;
@@ -109,7 +117,8 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
                 o.failLogged = true;
             }
         }
-        if (nowMs >= o.nextVitalsMs) {
+        // On its own only when no pose has taken it for two pose intervals (the pose stream stalled or cannot be read).
+        if (nowMs >= o.nextVitalsMs + 2 * kBotPoseEveryMs) {
             o.nextVitalsMs = std::max(o.nextVitalsMs + kVitalsEveryMs, nowMs);
             VitalsMsg v;
             if (adapter.ReadVitals(w, e, v)) { v.epoch = epochOf_ ? epochOf_(e) : 0; send(Encode(v)); ++vitalsSent_; }
@@ -133,7 +142,7 @@ bool OwnerStreams::PelvisOf(uint8_t entity, V3& out) const {
 void StandIns::OnPose(const PoseMsg& m, const sync::PoseFrame& frame, double nowMs) {
     if (!ValidEntity(m.entity)) return;
     Slot& s = slots_[m.entity];
-    if (!s.feed) { s.feed = std::make_unique<Feed>(); s.feed->player.SetTuning(quantile_, marginMs_); }
+    if (!s.feed) { s.feed = std::make_unique<Feed>(); s.feed->player.SetTuning(quantile_, marginMs_); s.feed->player.SetRebuildVelocities(true); }
     if (!s.feed->player.Push(frame, std::llround(nowMs))) { ++s.feed->rejected; return; }
     s.feed->root.Push(frame.tsMs, V3{m.rootX, m.rootY, m.rootZ}, m.yawDeg);
     ++s.feed->poses;
@@ -277,7 +286,7 @@ bool StandIns::ShownOwnerTs(uint8_t entity, uint32_t& out) const {
 sync::FighterNetStats* StandIns::NetStats(uint8_t entity) {
     if (!ValidEntity(entity)) return nullptr;
     Slot& s = slots_[entity];
-    if (!s.feed) { s.feed = std::make_unique<Feed>(); s.feed->player.SetTuning(quantile_, marginMs_); }
+    if (!s.feed) { s.feed = std::make_unique<Feed>(); s.feed->player.SetTuning(quantile_, marginMs_); s.feed->player.SetRebuildVelocities(true); }
     return &s.feed->stats;
 }
 

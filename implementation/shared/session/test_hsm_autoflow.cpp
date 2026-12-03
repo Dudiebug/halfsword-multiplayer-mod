@@ -37,7 +37,7 @@ int main() {
     CHECK(ParseServerMaps("all", Format::FreeForAll).size() == ffaMaps);
     CHECK(ParseServerMaps("", Format::FreeForAll).size() == ffaMaps);
     auto z = ParseServerMaps("all", Format::Zombies);
-    CHECK(z.size() == 1 && z[0] == Idx("Abyss_Map_Open_EA"));
+    CHECK(z.size() == ffaMaps + 1);                                                      // the arenas and the Abyss (#1349)
     CHECK(ParseServerMaps("all", Format::Duel).size() == ffaMaps);                       // Duel is the Last man standing card with two players (0.9.0): the same maps
     CHECK(ParseServerMaps("all", Format::LastManStanding).size() == ffaMaps);            // like free-for-all: arenas and big levels
     std::vector<std::string> unk;
@@ -46,8 +46,9 @@ int main() {
     CHECK(unk.size() == 1 && unk[0] == "nope");
     auto d = ParseServerMaps("Yard,Tavern,Abyss", Format::Duel);                         // like Last man standing: the Tavern level is fine, the Abyss is for Zombies only
     CHECK(d.size() == 2 && d[0] == Idx("Map_Arena_Yard") && d[1] == Idx("Map_Hub_Tavern_Frank"));
-    CHECK(ParseServerMaps("Yard", Format::Zombies).size() == 1);                         // nothing usable: every allowed map
-    CHECK(ParseServerMaps("Yard", Format::Zombies)[0] == Idx("Abyss_Map_Open_EA"));
+    CHECK(ParseServerMaps("Yard", Format::Zombies).size() == 1);                         // Zombies plays any arena (#1349)
+    CHECK(ParseServerMaps("Yard", Format::Zombies)[0] == Idx("Map_Arena_Yard"));
+    CHECK(ParseServerMaps("garbage", Format::Zombies).size() == ffaMaps + 1);          // nothing usable: every allowed map
     CHECK(ParseServerMaps("garbage", Format::FreeForAll, &unk).size() == ffaMaps);
 
     AutoFlowConfig c; c.minPlayers = 2; c.countdownMs = 30000; c.announceMs = 10000; c.emptyGraceMs = 10000; c.travelRetryMs = 20000;

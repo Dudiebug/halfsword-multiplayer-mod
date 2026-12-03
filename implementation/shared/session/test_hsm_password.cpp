@@ -1,4 +1,5 @@
 // Unit tests for hsm_password.h. Run via implementation/shared/run_tests.sh test_hsm_password.
+#include <initializer_list>
 #include "session/hsm_password.h"
 #include <cstdio>
 
@@ -41,8 +42,8 @@ static void TestGateThreeTriesThenWait() {
     PasswordGate g;
     const uint64_t k = 76561198000000001ull;
     CHECK(g.Check(k, "no", "yes", 1000) == PasswordVerdict::Wrong);
-    CHECK(g.Check(k, "no", "yes", 2000) == PasswordVerdict::Wrong);
-    CHECK(g.Check(k, "no", "yes", 3000) == PasswordVerdict::TooManyTries);          // the third wrong try starts the wait, and says so
+    CHECK(g.Check(k, "nope", "yes", 2000) == PasswordVerdict::Wrong);
+    CHECK(g.Check(k, "nah", "yes", 3000) == PasswordVerdict::TooManyTries);          // the third wrong try starts the wait, and says so
     CHECK(g.WaitLeftMs(k, 3000) == kPasswordLockoutMs);
     CHECK(g.Check(k, "no", "yes", 4000) == PasswordVerdict::TooManyTries);
     CHECK(g.Check(k, "yes", "yes", 5000) == PasswordVerdict::TooManyTries);         // even the right one waits (guessing is slowed, not just counted)
@@ -55,11 +56,11 @@ static void TestGateThreeTriesThenWait() {
 static void TestGateWaitThenThreeMore() {
     PasswordGate g;
     const uint64_t k = 5;
-    for (int i = 0; i < 3; ++i) g.Check(k, "x", "p", 0);
+    for (const char* x : {"x", "y", "z"}) g.Check(k, x, "p", 0);
     const double t = kPasswordLockoutMs + 10;
     CHECK(g.Check(k, "x", "p", t) == PasswordVerdict::Wrong);                        // the wait is over: tries start again
-    CHECK(g.Check(k, "x", "p", t + 1) == PasswordVerdict::Wrong);
-    CHECK(g.Check(k, "x", "p", t + 2) == PasswordVerdict::TooManyTries);
+    CHECK(g.Check(k, "y", "p", t + 1) == PasswordVerdict::Wrong);
+    CHECK(g.Check(k, "z", "p", t + 2) == PasswordVerdict::TooManyTries);
     CHECK(g.Check(k, "p", "p", t + 3) == PasswordVerdict::TooManyTries);
     CHECK(g.Check(k, "p", "p", t + 2 + kPasswordLockoutMs) == PasswordVerdict::Ok);
 }
@@ -67,10 +68,10 @@ static void TestGateWaitThenThreeMore() {
 static void TestGateResetAndIndependence() {
     PasswordGate g;
     const uint64_t a = 1, b = 2;
-    CHECK(g.Check(a, "x", "p", 0) == PasswordVerdict::Wrong && g.Check(a, "x", "p", 1) == PasswordVerdict::Wrong);
+    CHECK(g.Check(a, "x", "p", 0) == PasswordVerdict::Wrong && g.Check(a, "y", "p", 1) == PasswordVerdict::Wrong);
     CHECK(g.Check(a, "p", "p", 2) == PasswordVerdict::Ok);                           // a right password resets the count
-    CHECK(g.Check(a, "x", "p", 3) == PasswordVerdict::Wrong && g.Check(a, "x", "p", 4) == PasswordVerdict::Wrong);   // two again, not the third
-    CHECK(g.Check(a, "x", "p", 5) == PasswordVerdict::TooManyTries);
+    CHECK(g.Check(a, "x", "p", 3) == PasswordVerdict::Wrong && g.Check(a, "y", "p", 4) == PasswordVerdict::Wrong);   // two again, not the third
+    CHECK(g.Check(a, "z", "p", 5) == PasswordVerdict::TooManyTries);
     CHECK(g.Check(b, "x", "p", 6) == PasswordVerdict::Wrong);                        // b is on its own count
     CHECK(g.Check(b, "p", "p", 7) == PasswordVerdict::Ok);
     CHECK(g.Check(a, "p", "p", 8) == PasswordVerdict::TooManyTries);                 // and a's wait is untouched by b
@@ -82,7 +83,7 @@ static void TestGateResetAndIndependence() {
     CHECK(g2.Check(a, "", "p", 0) == PasswordVerdict::Wrong && g2.size() == 1);
     // Changing the password mid-wait does not release anyone; a changed password after a wrong try is judged by the new one.
     PasswordGate g3;
-    for (int i = 0; i < 3; ++i) g3.Check(a, "x", "old", 0);
+    for (const char* x : {"x", "y", "z"}) g3.Check(a, x, "old", 0);
     CHECK(g3.Check(a, "new", "new", 10) == PasswordVerdict::TooManyTries);
     g3.Clear();
     CHECK(g3.Check(a, "new", "new", 11) == PasswordVerdict::Ok);
@@ -94,16 +95,34 @@ static void TestGateBounded() {
     CHECK(g.size() == kPasswordGateMax);
     // Players still waiting are kept over those with a stray wrong try: lock out 1, then flood with single wrong tries.
     PasswordGate h;
-    for (int i = 0; i < 3; ++i) h.Check(1, "x", "p", 0);
+    for (const char* x : {"x", "y", "z"}) h.Check(1, x, "p", 0);
     for (uint64_t k = 100; k < 400; ++k) h.Check(k, "x", "p", 1000);
     CHECK(h.size() == kPasswordGateMax);
     CHECK(h.Check(1, "p", "p", 2000) == PasswordVerdict::TooManyTries);              // still waiting
     // When every entry waits, the oldest goes.
     PasswordGate full;
-    for (uint64_t k = 1; k <= kPasswordGateMax; ++k) for (int i = 0; i < 3; ++i) full.Check(k, "x", "p", 10);
+    for (uint64_t k = 1; k <= kPasswordGateMax; ++k) for (const char* x : {"x", "y", "z"}) full.Check(k, x, "p", 10);
     full.Check(999, "x", "p", 20);
     CHECK(full.size() == kPasswordGateMax);
     CHECK(full.WaitLeftMs(1, 20) == 0 && full.WaitLeftMs(2, 20) > 0);
+}
+
+// A client resends its Hello while it waits, and again after a rejoin: the same wrong password counts once, so a
+// player who mistypes once still has their other tries (a report: one wrong entry, then "Too many wrong tries").
+static void TestGateRepeatCountsOnce() {
+    PasswordGate g;
+    const uint64_t k = 9;
+    CHECK(g.Check(k, "typo", "p", 0) == PasswordVerdict::Wrong);
+    CHECK(g.Check(k, "typo", "p", 2000) == PasswordVerdict::Wrong);                 // the Hello resent: not a second try
+    CHECK(g.Check(k, "typo", "p", 4000) == PasswordVerdict::Wrong);                 // the rejoin's Hello: still one try
+    CHECK(g.Check(k, "typ0", "p", 6000) == PasswordVerdict::Wrong);                 // a new guess counts (2)
+    CHECK(g.Check(k, "typo", "p", 7000) == PasswordVerdict::TooManyTries);          // an older guess again is a new try (3)
+    PasswordGate h;
+    CHECK(h.Check(k, "typo", "p", 0) == PasswordVerdict::Wrong && h.Check(k, "p", "p", 1) == PasswordVerdict::Ok);
+    CHECK(h.Check(k, "typo", "p", 2) == PasswordVerdict::Wrong);                    // after a right one the count starts over
+    CHECK(h.Check(k, "a", "p", 3) == PasswordVerdict::Wrong && h.Check(k, "b", "p", 4) == PasswordVerdict::TooManyTries);
+    // A locked-out player repeating the same guess still waits.
+    CHECK(h.Check(k, "b", "p", 5) == PasswordVerdict::TooManyTries);
 }
 
 int main() {
@@ -113,6 +132,7 @@ int main() {
     TestGateWaitThenThreeMore();
     TestGateResetAndIndependence();
     TestGateBounded();
+    TestGateRepeatCountsOnce();
     if (g_fail) { std::printf("%d check(s) failed\n", g_fail); return 1; }
     std::printf("hsm_password: all tests passed\n");
     return 0;

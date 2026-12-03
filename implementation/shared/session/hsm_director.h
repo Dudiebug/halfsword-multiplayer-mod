@@ -121,10 +121,13 @@ public:
     // Local actors died with the level; the host re-announces everything after this client's Ready.
     void OnLevel() { entries_.clear(); }
     // Returns true when an existing puppet must be destroyed first (re-announce with a different loadout).
-    bool OnSpawn(const Spawn& sp) {
+    // nowMs starts the loadout wait (PendingPuppets' blobWaitMs); a re-announce of the same loadout keeps it running.
+    bool OnSpawn(const Spawn& sp, uint32_t nowMs = 0) {
         auto it = entries_.find(sp.entity);
         bool replace = it != entries_.end() && it->second.created && it->second.spawn.blobId != sp.blobId;
         Entry e; e.spawn = sp; e.created = it != entries_.end() && it->second.created && !replace;
+        e.since = it != entries_.end() && !it->second.created && it->second.spawn.blobId == sp.blobId ? it->second.since : nowMs;
+        e.stand = e.created && it->second.stand;
         entries_[sp.entity] = e;
         return replace;
     }
@@ -136,19 +139,35 @@ public:
     }
     // Puppets that can be created now: announced, not this client's own fighter, not yet created, and the
     // loadout (if any) has arrived. haveBlob(id) should accept newer versions too (BlobStore::AtLeast).
-    template <class HaveBlob> std::vector<Spawn> PendingPuppets(HaveBlob haveBlob) const {
+    // blobWaitMs > 0: a puppet whose loadout has not arrived blobWaitMs after its Spawn is returned too, to be made in a
+    // stand-in loadout (#4496: a rejoiner never got the round's new loadouts, and every other fighter stayed invisible
+    // for the rest of the match). 0: wait for the loadout however long it takes.
+    template <class HaveBlob> std::vector<Spawn> PendingPuppets(HaveBlob haveBlob, uint32_t nowMs = 0, uint32_t blobWaitMs = 0) const {
         std::vector<Spawn> out;
         for (const auto& [e, en] : entries_)
-            if (e != mine_ && !en.created && (en.spawn.blobId == 0 || haveBlob(en.spawn.blobId))) out.push_back(en.spawn);
+            if (e != mine_ && !en.created && (en.spawn.blobId == 0 || haveBlob(en.spawn.blobId) || (blobWaitMs && nowMs - en.since >= blobWaitMs)))
+                out.push_back(en.spawn);
         return out;
     }
-    void MarkCreated(uint8_t entity) { auto it = entries_.find(entity); if (it != entries_.end()) it->second.created = true; }
+    // stand = made without the loadout its Spawn names (a stand-in loadout); StandInsDue re-makes it once that arrives.
+    void MarkCreated(uint8_t entity, bool stand = false) {
+        auto it = entries_.find(entity);
+        if (it != entries_.end()) { it->second.created = true; it->second.stand = stand; }
+    }
+    // Puppets made in a stand-in loadout whose own loadout has arrived since: pending again (the caller destroys the
+    // body it made), so the next PendingPuppets makes them as their Spawn says.
+    template <class HaveBlob> std::vector<uint8_t> StandInsDue(HaveBlob haveBlob) {
+        std::vector<uint8_t> out;
+        for (auto& [e, en] : entries_)
+            if (en.created && en.stand && haveBlob(en.spawn.blobId)) { en.created = false; en.stand = false; out.push_back(e); }
+        return out;
+    }
     // A created puppet the game destroyed while its entity is still announced: pending again. False when there is
     // nothing to re-create (unknown, never created, or this client's own fighter).
     bool MarkLost(uint8_t entity) {
         auto it = entries_.find(entity);
         if (it == entries_.end() || entity == mine_ || !it->second.created) return false;
-        it->second.created = false;
+        it->second.created = false; it->second.stand = false;
         return true;
     }
     bool Known(uint8_t entity) const { return entries_.count(entity) != 0; }
@@ -156,7 +175,7 @@ public:
     size_t size() const { return entries_.size(); }
 
 private:
-    struct Entry { Spawn spawn; bool created = false; };
+    struct Entry { Spawn spawn; bool created = false, stand = false; uint32_t since = 0; };
     uint8_t mine_ = 0;
     std::map<uint8_t, Entry> entries_;
 };

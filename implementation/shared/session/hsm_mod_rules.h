@@ -664,11 +664,29 @@ inline BuildGate CheckJoinBuild(std::string_view hostBuild, std::string_view joi
     if (joiner.empty()) return BuildGate::NoHash;
     return joiner == host ? BuildGate::Ok : BuildGate::Different;
 }
+// The release a build string names: the text before " (" (the git describe) or " #" (the hash), printable ASCII only and
+// at most 20 characters ("0.8.4-beta1"), so the refusal fits kMaxRejectDetail; empty when there is none.
+inline std::string ModVersionOf(std::string_view build) {
+    const size_t end = std::min(build.find(" ("), build.find(" #"));
+    std::string v;
+    for (char c : build.substr(0, end == std::string_view::npos ? build.size() : end)) {
+        if (c <= ' ' || c > '~') return {};
+        if (v.size() == 20) return {};
+        v += c;
+    }
+    return v;
+}
 inline std::string BuildGateText(BuildGate g, std::string_view hostBuild, std::string_view joinerBuild) {
     switch (g) {
         case BuildGate::Ok: return {};
         case BuildGate::NoHash: return "Your HSMMod could not identify its build. Install the host's release (" + std::string(hostBuild) + ").";
-        case BuildGate::Different: return "Different HSMMod build: host #" + BuildHashOf(hostBuild) + ", you #" + BuildHashOf(joinerBuild) + ". Install the same release as the host.";
+        case BuildGate::Different: {
+            // Different releases (the common case: a beta and a full release): name both, so the player knows what to install.
+            const std::string hv = ModVersionOf(hostBuild), jv = ModVersionOf(joinerBuild);
+            if (!hv.empty() && !jv.empty() && hv != jv)
+                return "The host has HSMMod " + hv + ", you have " + jv + ". Install HSMMod " + hv + " to join.";
+            return "Different HSMMod build: host #" + BuildHashOf(hostBuild) + ", you #" + BuildHashOf(joinerBuild) + ". Install the same release as the host.";
+        }
     }
     return {};
 }

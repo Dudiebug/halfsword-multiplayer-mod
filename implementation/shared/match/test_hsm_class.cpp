@@ -327,6 +327,28 @@ int main() {
 
     // The files' reading agrees with the same class in the mod's own form, so the launcher-era sheets still work.
     CHECK(std::abs(ClassPoints(std::string_view("[SpeedMultiplier]\nenabled = true\nrun_speed_multiplier = 1.25\nwalk_speed_multiplier = 1.0\n"), std::string_view("")) - 0.1875) < 1e-9);
+    // The Body row (#3780): free, carried exactly, written only when it isn't human, honoured only in an Unrestricted lobby.
+    {
+        ClassSheet z; z.body = ClassBody::Zombie;
+        ClassSheet k; k.body = ClassBody::Skeleton; k.grappler = true; k.panicker = true;
+        CHECK(ClassPoints(z) == 0 && ClassPoints(k) == ClassPoints([] { ClassSheet c; c.grappler = c.panicker = true; return c; }()));
+        CHECK(EncodeClass(z).ends_with(" b1") && EncodeClass(k).ends_with(" p11 b2"));
+        CHECK(DecodeClass(EncodeClass(z)) == z && DecodeClass(EncodeClass(k)) == k);
+        const std::string plain = EncodeClass(ClassSheet{});
+        CHECK(!plain.ends_with(" b1") && !plain.ends_with(" b2") && DecodeClass(plain)->body == ClassBody::Human);
+        for (const char* bad : {" b0", " b3", " b", " b11", " b1 p10", " p00 b1", " b1 b2", "  b1", " bz"}) CHECK(!DecodeClass(plain + bad));
+        CHECK(DecodeClass(plain + " p10 b1") && DecodeClass(plain + " p10 b1")->grappler && DecodeClass(plain + " p10 b1")->body == ClassBody::Zombie);
+        CHECK(ClassProblems(z).empty() && ClassProblems(k, true).empty());
+        CHECK(BodyInLobby(ClassBody::Skeleton, true) == ClassBody::Skeleton && BodyInLobby(ClassBody::Zombie, false) == ClassBody::Human);
+        ClassSheet step;
+        CHECK(ClassField(step, 19).label == std::string("BODY") && ClassField(step, 19).value == "Human" && ClassFieldShown(19, kClassTabPlain));
+        ClassFieldStep(step, 19, 1); CHECK(step.body == ClassBody::Zombie && ClassField(step, 19).value == "Zombie");
+        ClassFieldStep(step, 19, 1); CHECK(step.body == ClassBody::Skeleton && ClassField(step, 19).value == "Skeleton");
+        ClassFieldStep(step, 19, 1); CHECK(step.body == ClassBody::Human);
+        ClassFieldStep(step, 19, -1); CHECK(step.body == ClassBody::Skeleton);
+        CHECK(ClassSummary(z).find("zombie body") != std::string::npos && ClassSummary(ClassSheet{}).find("body") == std::string::npos);
+        ClassSheet other = step; ClassFieldStep(other, 18, 1); CHECK(other.body == ClassBody::Skeleton);   // the other rows leave it be
+    }
     // Grappler and Panicker: priced, carried exactly, and refused when malformed, because a flaw that fell off in transit is free power.
     {
         ClassSheet g; g.grappler = true;

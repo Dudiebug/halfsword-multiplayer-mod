@@ -62,6 +62,8 @@ public:
     virtual std::string SetNickname(const std::string& typed) = 0;
     virtual bool HideNames() const = 0;                              // HIDE PLAYER NAMES: every other player shows as "Player N" on this screen
     virtual void SetHideNames(bool on) = 0;
+    virtual bool JoinSound() const = 0;                              // JOIN SOUND: a sound when a player joins this lobby (join_sound)
+    virtual void SetJoinSound(bool on) = 0;
     virtual std::string LobbyName() const = 0;                       // the name of the lobby this player hosts ("": "<name>'s fight")
     virtual std::string SetLobbyName(const std::string& typed) = 0;  // host (also kept for the next lobby)
     virtual Region RegionPick() const = 0;                           // the picker: Auto or a region

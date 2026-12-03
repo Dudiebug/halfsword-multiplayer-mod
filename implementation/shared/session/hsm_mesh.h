@@ -6,6 +6,7 @@
 // get a message twice (direct and relayed): MeshDedupe keeps the first copy. A dead direct path costs nothing but time.
 #pragma once
 #include "session/hsm_authority.h"
+#include <bit>
 #include <algorithm>
 #include <bitset>
 #include <cstdint>
@@ -74,6 +75,21 @@ inline std::vector<uint8_t> RelayTargets(uint8_t fromSlot, const std::vector<uin
     for (uint8_t s : RelayTargets(fromSlot, connectedSlots))
         if (!masks.Hears(s, fromSlot)) out.push_back(s);
     return out;
+}
+
+// The same targets as a slot mask, without allocating (the host relays every client's Pose and Vitals). connected: bit s
+// for each connected slot s < kMaxFighters (the host's bit is ignored). *allTargets, if given, gets the targets before the
+// mesh skip (RelayTargets without masks), so the caller can count what the mesh saved.
+inline uint32_t RelayTargetMask(uint8_t fromSlot, uint32_t connected, const MeshMasks& masks, uint32_t* allTargets = nullptr) {
+    uint32_t all = connected & ((1u << kMaxFighters) - 1) & ~(1u << kHostSlot);
+    if (fromSlot < kMaxFighters) all &= ~(1u << fromSlot);
+    uint32_t to = 0;
+    for (uint32_t m = all; m != 0; m &= m - 1) {
+        const uint8_t s = uint8_t(std::countr_zero(m));
+        if (!masks.Hears(s, fromSlot)) to |= 1u << s;
+    }
+    if (allTargets) *allTargets = all;
+    return to;
 }
 
 // Host side: the PeerMap for the clients. all = every joined client's (slot, SteamID); entries that cannot be a mesh peer

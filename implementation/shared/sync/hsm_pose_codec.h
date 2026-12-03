@@ -35,7 +35,11 @@ namespace hsm::sync {
 // is checked when joining), so no older decoder reads a frame with these bits.
 // Grip bit 15 and flags bits 6 and 7 (protocol rev 54) stay version 2 for the same reason: the grip word and the flags byte keep
 // their size and place.
-constexpr uint8_t kPoseCodecVersion = 2;
+// 3 (protocol rev 56): velocities are sent only for the bodies in kPoseSendsVel (pelvis, head, both hands; weapons and flail
+// heads keep theirs). The other bodies decode with zero velocity and the receiver rebuilds them from consecutive frames
+// (RebuildVelocities; PosePlayer::SetRebuildVelocities). 18 of 22 velocity blocks gone: ~108 bytes a frame.
+constexpr uint8_t kPoseCodecVersion = 3;
+
 
 // ---- quaternion / vector helpers (double precision; safe for NaN/Inf inputs where noted) -----
 
@@ -133,31 +137,49 @@ constexpr size_t QuatWireBits(unsigned bits) { return 2 + 3 * size_t(bits); }
 
 // ---- bit stream --------------------------------------------------------------------------------
 
+// Bits go into a fixed buffer 32 at a time and reach `out` once, at Finish (the same bytes as one push_back per byte).
 class BitWriter {
 public:
+    static constexpr size_t kCapBytes = 1024;   // a whole pose (kPoseFrameMaxBytes, static_assert below)
     explicit BitWriter(std::vector<uint8_t>& out) : out_(out) {}
     void Put(uint32_t v, unsigned bits) {
         if (bits == 0) return;
         uint64_t mask = (bits >= 32) ? 0xFFFFFFFFull : ((1ull << bits) - 1);
         acc_ |= (uint64_t(v) & mask) << n_;
         n_ += bits;
-        while (n_ >= 8) { out_.push_back(uint8_t(acc_ & 0xFF)); acc_ >>= 8; n_ -= 8; }
+        if (n_ >= 32) {
+            if (len_ + 4 > kCapBytes) { overflow_ = true; len_ = 0; }   // never with a pose; keeps the buffer in bounds
+            for (int i = 0; i < 4; ++i) buf_[len_ + size_t(i)] = uint8_t(acc_ >> (8 * i));
+            len_ += 4;
+            acc_ >>= 32;
+            n_ -= 32;
+        }
     }
     void PutI(int32_t v, unsigned bits) { Put(uint32_t(v), bits); }
     void Finish() {
-        if (n_ > 0) out_.push_back(uint8_t(acc_ & 0xFF));
+        while (n_ > 0 && len_ < kCapBytes) { buf_[len_++] = uint8_t(acc_ & 0xFF); acc_ >>= 8; n_ = n_ > 8 ? n_ - 8 : 0; }
+        if (!overflow_) out_.insert(out_.end(), buf_.begin(), buf_.begin() + static_cast<long>(len_));
     }
 
 private:
-    std::vector<uint8_t>& out_;   // append after the pose header, using its already reserved storage
+    std::vector<uint8_t>& out_;   // appended to at Finish, after the pose header
+    std::array<uint8_t, kCapBytes> buf_;
+    size_t len_ = 0;
     uint64_t acc_ = 0;
     unsigned n_ = 0;
+    bool overflow_ = false;
 };
 
 class BitReader {
 public:
     BitReader(const uint8_t* d, size_t n) : d_(d), n_(n) {}
     bool Get(unsigned bits, uint32_t& out) {
+        if (nbits_ < bits && nbits_ <= 32 && pos_ + 4 <= n_) {   // four bytes at once while they are there
+            acc_ |= uint64_t(uint32_t(d_[pos_]) | (uint32_t(d_[pos_ + 1]) << 8) | (uint32_t(d_[pos_ + 2]) << 16) |
+                             (uint32_t(d_[pos_ + 3]) << 24)) << nbits_;
+            pos_ += 4;
+            nbits_ += 32;
+        }
         while (nbits_ < bits) {
             if (pos_ >= n_) return false;
             acc_ |= uint64_t(d_[pos_]) << nbits_;
@@ -188,7 +210,10 @@ private:
 
 // ---- scalar quantisation ------------------------------------------------------------------
 
-inline int32_t QuantI(double x, double step, unsigned bits) {
+// The formula, std::round(x / step) clamped to +-lim (QuantIFormula), without the std::round call (an out-of-line libm
+// call at the build's x86-64 baseline, run some 200 times a pose): past the limit the answer is the limit; inside it
+// |q| < 2^31, so q minus its truncation is exact and rounding half away from zero is one compare.
+inline int32_t QuantIFormula(double x, double step, unsigned bits) {
     if (!std::isfinite(x)) return 0;
     int64_t lim = (int64_t(1) << (bits - 1)) - 1;
     double v = std::round(x / step);
@@ -197,13 +222,76 @@ inline int32_t QuantI(double x, double step, unsigned bits) {
     if (v < double(-lim)) v = double(-lim);
     return int32_t(v);
 }
+inline int32_t QuantI(double x, double step, unsigned bits) {
+    if (!std::isfinite(x)) return 0;
+    const int64_t lim = (int64_t(1) << (bits - 1)) - 1;
+    const double q = x / step;
+    if (!std::isfinite(q)) return 0;
+    if (q >= double(lim)) return int32_t(lim);
+    if (q <= double(-lim)) return int32_t(-lim);
+    const int64_t t = int64_t(q);
+    const double f = q - double(t);
+    return int32_t(t + int64_t(f >= 0.5) - int64_t(f <= -0.5));
+}
 
+// The mu-law magnitude code of a in [0, 1], by the formula (MuEncodeTable is built from it).
+inline uint32_t MuCodeFormula(double a) {
+    double m = std::round(std::log1p(kMuLaw * a) / std::log1p(kMuLaw) * 127.0);
+    return uint32_t(std::clamp(m, 0.0, 127.0));
+}
+// MuCodeFormula is a step function of a, rising by one per step. edges[c - 1] is the smallest double a whose code is c
+// or more, found by bisection over the doubles' bit patterns (non-negative doubles order as their bits), so the table
+// gives every code exactly as the formula does. A lookup starts at the code of a's bucket (1/16 of an octave, from the
+// double's top 16 bits; below 2^-16 every code is 0) and steps up past the edges at or below a: two compares
+// instead of a log1p per velocity component.
+struct MuEncodeTable {
+    static constexpr uint64_t kLowKey = (1023u - 16u) << 4;   // top 16 bits of 2^-16
+    static constexpr uint64_t kKeys = (16u << 4) + 1;         // 2^-16 .. 1.0
+    std::array<double, 128> edges{};                          // edges[127]: past 1.0, a scan stop
+    std::array<uint8_t, kKeys> start{};
+    MuEncodeTable() {
+        const double one = 1.0;
+        for (uint32_t c = 1; c <= 127; ++c) {
+            uint64_t lo = 0, hi = 0;   // lo: code < c, hi: code >= c
+            std::memcpy(&hi, &one, 8);
+            while (hi - lo > 1) {
+                const uint64_t mid = lo + (hi - lo) / 2;
+                double a;
+                std::memcpy(&a, &mid, 8);
+                (MuCodeFormula(a) >= c ? hi : lo) = mid;
+            }
+            std::memcpy(&edges[c - 1], &hi, 8);
+        }
+        edges[127] = 2.0;
+        for (uint64_t k = 0; k < kKeys; ++k) {
+            const uint64_t bits = (kLowKey + k) << 48;
+            double a;
+            std::memcpy(&a, &bits, 8);
+            uint32_t c = 0;
+            while (edges[c] <= a) ++c;
+            start[k] = uint8_t(c);
+        }
+    }
+    uint32_t Code(double a) const {   // a in [0, 1]
+        uint64_t bits;
+        std::memcpy(&bits, &a, 8);
+        const uint64_t key = bits >> 48;
+        if (key < kLowKey) return edges[0] <= a ? MuCodeFormula(a) : 0u;   // below 2^-16 (edges[0] is far above it)
+        // Two steps without branches: no bucket spans more than two edges (TestMuEncodeMatchesFormula checks every
+        // bucket), and edges[127] (2.0) stops a step past the last code.
+        uint32_t c = start[key - kLowKey];
+        c += uint32_t(edges[c] <= a);
+        c += uint32_t(edges[c] <= a);
+        return c;
+    }
+};
 inline uint32_t MuEncode(double x, double max) {
     if (!std::isfinite(x)) return 0;
+    static const MuEncodeTable table;
+    const uint32_t sign = x < 0.0 ? 0x80u : 0u;
     double a = std::min(1.0, std::fabs(x) / max);
-    double m = std::round(std::log1p(kMuLaw * a) / std::log1p(kMuLaw) * 127.0);
-    uint32_t mi = uint32_t(std::clamp(m, 0.0, 127.0));
-    return (x < 0.0 ? 0x80u : 0u) | mi;
+    if (!(a >= 0.0)) return sign | MuCodeFormula(a);   // NaN or negative (max 0, NaN or negative): the formula's answer
+    return sign | table.Code(a);
 }
 inline double MuDecode(uint32_t c, double max) {
     // Only 128 magnitudes at each wire scale. Keep the original operation order (including the final multiply)
@@ -227,15 +315,14 @@ inline double MuDecode(uint32_t c, double max) {
     }
     return (c & 0x80u) ? -a : a;
 }
+// Three 8-bit codes, x first, as one 24-bit field: the bits are the same as three 8-bit Puts (the stream is LSB first).
 inline void PutVelMu(BitWriter& w, V3 v, double max) {
-    w.Put(MuEncode(v.x, max), 8);
-    w.Put(MuEncode(v.y, max), 8);
-    w.Put(MuEncode(v.z, max), 8);
+    w.Put(MuEncode(v.x, max) | (MuEncode(v.y, max) << 8) | (MuEncode(v.z, max) << 16), 24);
 }
 inline bool GetVelMu(BitReader& r, double max, V3& out) {
-    uint32_t a, b, c;
-    if (!r.Get(8, a) || !r.Get(8, b) || !r.Get(8, c)) return false;
-    out = V3{MuDecode(a, max), MuDecode(b, max), MuDecode(c, max)};
+    uint32_t abc;
+    if (!r.Get(24, abc)) return false;
+    out = V3{MuDecode(abc & 0xFFu, max), MuDecode((abc >> 8) & 0xFFu, max), MuDecode(abc >> 16, max)};
     return true;
 }
 
@@ -304,18 +391,25 @@ inline V3 QuantizeV3Preview(V3 v, double step, unsigned bits) {
 // |reference offset| over bones whose reference offset is long enough to be a stable ratio.
 // Robust to one dislocated or overridden joint. 1.0 if nothing usable is present.
 inline double ComputeScale(const PoseFrame& f) {
+    static const std::array<double, kPoseBones> kRefLen = [] {   // |reference offset| per bone, the same sqrt as before
+        std::array<double, kPoseBones> l{};
+        for (int i = 0; i < kPoseBones; ++i) {
+            const V3& ref = kPoseRefT[i];
+            l[i] = std::sqrt(ref.x * ref.x + ref.y * ref.y + ref.z * ref.z);
+        }
+        return l;
+    }();
     std::array<double, kPoseBones> ratios{};
     size_t n = 0;
     for (int i = 1; i < kPoseBones; ++i) {
-        const V3& ref = kPoseRefT[i];
-        double lr = std::sqrt(ref.x * ref.x + ref.y * ref.y + ref.z * ref.z);
+        const double lr = kRefLen[i];
         if (lr < 5.0) continue;
         double d = Vec3Dist(SafeV3(f.bones[i].pos), SafeV3(f.bones[kPoseParent[i]].pos));
         double rr = d / lr;
         if (std::isfinite(rr) && rr > 0.5 && rr < 1.5) ratios[n++] = rr;
     }
     if (n == 0) return 1.0;
-    std::sort(ratios.begin(), ratios.begin() + n);
+    std::nth_element(ratios.begin(), ratios.begin() + n / 2, ratios.begin() + n);   // the sorted order's middle value
     return ratios[n / 2];
 }
 
@@ -375,7 +469,7 @@ inline GripState UnpackGrip(uint16_t w) {
 namespace detail {
 constexpr size_t kBitsRootQuat = QuatWireBits(kRootQBits);
 constexpr size_t kBitsChildQuats = size_t(kNumChildBones) * QuatWireBits(kChildQBits);
-constexpr size_t kBitsVelAll = size_t(kNumBodies) * (3 * 8 + 3 * 8);
+constexpr size_t kBitsVelAll = size_t(kPoseSentVelBodies) * (3 * 8 + 3 * 8);
 constexpr size_t kBitsOverrideMask = kNumChildBones;
 constexpr size_t kBitsOverrideValuesMax = size_t(kNumChildBones) * 3 * kOvrBits;
 constexpr size_t kBitsPerWeapon =
@@ -391,6 +485,7 @@ constexpr size_t kBitsMax =
 
 // Worst case: every non-root bone overridden, both weapon slots present, each with a flail head.
 constexpr size_t kPoseFrameMaxBytes = kPoseHeaderBytes + (detail::kBitsMax + 7) / 8;
+static_assert((detail::kBitsMax + 7) / 8 <= detail::BitWriter::kCapBytes, "a pose's bits fit the BitWriter buffer");
 
 // ---- encode / decode ------------------------------------------------------------------------
 
@@ -454,7 +549,7 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out) {
     }
 
     for (int i = 0; i < kPoseBones; ++i) {
-        if (!kPoseHasBody[i]) continue;
+        if (!kPoseHasBody[i] || !kPoseSendsVel[i]) continue;
         detail::PutVelMu(w, SafeV3(f.bones[i].vel), kVLinMax);
         detail::PutVelMu(w, SafeV3(f.bones[i].angVelDeg), kVAngMax);
     }
@@ -525,47 +620,39 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out) {
     const uint16_t kq = detail::ReadU16LE(data + p); p += 2;
     const double k = 0.5 + double(kq) / 65535.0;
 
+    // Built straight into res (no separate arrays and copy loop); out is only written on success.
     detail::BitReader r(data + p, size - p);
-    std::array<V3, kPoseBones> recPos{};
-    std::array<Q4, kPoseBones> recRot{};
-    const V3 pelvisPos{double(pelX), double(pelY), double(pelZ)};
-    recPos[0] = pelvisPos;
-    if (!detail::GetQuat(r, kRootQBits, recRot[0])) return false;
-
-    std::array<Q4, kPoseBones> lq{};
-    for (int i = 1; i < kPoseBones; ++i) if (!detail::GetQuat(r, kChildQBits, lq[i])) return false;
-
-    std::array<V3, kPoseBones> vel{}, angVel{};
-    for (int i = 0; i < kPoseBones; ++i) {
-        if (!kPoseHasBody[i]) continue;
-        if (!detail::GetVelMu(r, kVLinMax, vel[i])) return false;
-        if (!detail::GetVelMu(r, kVAngMax, angVel[i])) return false;
-    }
-
-    uint32_t mask;
-    if (!r.Get(kPoseBones - 1, mask)) return false;
-    std::array<V3, kPoseBones> t{};
-    for (int i = 1; i < kPoseBones; ++i) t[i] = Vec3Scale(kPoseRefT[i], k);
-    for (int i = 1; i < kPoseBones; ++i) {
-        if (mask & (1u << (i - 1))) {
-            if (!detail::GetV3(r, kOvrStep, kOvrBits, t[i])) return false;
-        }
-    }
-    for (int i = 1; i < kPoseBones; ++i) {
-        const int par = kPoseParent[i];
-        recRot[i] = QuatNormalize(QuatMul(recRot[par], lq[i]));
-        recPos[i] = Vec3Add(recPos[par], QuatRotateVec(recRot[par], t[i]));
-    }
-
     PoseFrame res{};
     res.tsMs = tsMs;
     res.stepUs = stepUs;
     res.grip = grip;
+    const V3 pelvisPos{double(pelX), double(pelY), double(pelZ)};
+    res.bones[0].pos = pelvisPos;
+    if (!detail::GetQuat(r, kRootQBits, res.bones[0].rot)) return false;
+
+    std::array<Q4, kPoseBones> lq;
+    for (int i = 1; i < kPoseBones; ++i) if (!detail::GetQuat(r, kChildQBits, lq[i])) return false;
+
     for (int i = 0; i < kPoseBones; ++i) {
-        res.bones[i].pos = recPos[i];
-        res.bones[i].rot = recRot[i];
-        res.bones[i].vel = vel[i];
-        res.bones[i].angVelDeg = angVel[i];
+        if (!kPoseHasBody[i] || !kPoseSendsVel[i]) continue;
+        if (!detail::GetVelMu(r, kVLinMax, res.bones[i].vel)) return false;
+        if (!detail::GetVelMu(r, kVAngMax, res.bones[i].angVelDeg)) return false;
+    }
+
+    uint32_t mask;
+    if (!r.Get(kPoseBones - 1, mask)) return false;
+    std::array<V3, kPoseBones> t;
+    for (int i = 1; i < kPoseBones; ++i) {
+        if (mask & (1u << (i - 1))) {
+            if (!detail::GetV3(r, kOvrStep, kOvrBits, t[i])) return false;
+        } else {
+            t[i] = Vec3Scale(kPoseRefT[i], k);
+        }
+    }
+    for (int i = 1; i < kPoseBones; ++i) {
+        const BoneSample& par = res.bones[kPoseParent[i]];
+        res.bones[i].rot = QuatNormalize(QuatMul(par.rot, lq[i]));
+        res.bones[i].pos = Vec3Add(par.pos, QuatRotateVec(par.rot, t[i]));
     }
 
     for (int wi = 0; wi < kPoseWeapons; ++wi) {

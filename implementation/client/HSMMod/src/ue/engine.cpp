@@ -374,6 +374,21 @@ bool IsChildOf(const UClass* c, const UClass* base) {
     for (const void* s = c; s; s = Read<void*>(s, kStructSuper)) if (s == base) return true;
     return false;
 }
+
+// Whether c is a live class object: its memory is committed and readable, and GObjects' slot for its own index holds it.
+// A scan of GObjects can meet an object whose class pointer is not a class any more (public #4373: IsA walked a
+// "super" of 0x107FFFFFFF in LooseArmor at a round reset); test the class once with this before IsA/IsChildOf.
+bool LiveClass(const UClass* c) {
+    if (!c) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    const char* p = reinterpret_cast<const char*>(c);
+    const char* end = p + kStructSize + sizeof(int32_t);
+    while (p < end) {
+        if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+        p = static_cast<const char*>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return ObjectAt(Read<int32_t>(c, kObjIndex)) == reinterpret_cast<const UObject*>(c);
+}
 UClass* SuperOf(const UClass* c) { return c ? Read<UClass*>(c, kStructSuper) : nullptr; }
 
 int32_t ObjectIndex(const UObject* o) { return o ? Read<int32_t>(o, kObjIndex) : -1; }
@@ -574,6 +589,59 @@ int32_t PropertyArrayDim(const FProperty* p) { return Read<int32_t>(p, kPropArra
 uint64_t PropertyFlags(const FProperty* p) { return Read<uint64_t>(p, kPropFlags); }
 std::string PropertyName(const FProperty* p) { return NameToString(Read<FName>(p, kFFieldName)); }
 std::string PropertyType(const FProperty* p) { const void* fc = Read<void*>(p, kFFieldClass); return fc ? NameToString(Read<FName>(fc, 0)) : std::string(); }
+
+namespace {
+constexpr size_t kFFieldOwner = 0x10;                       // FFieldVariant, one pointer in 5.4 (Next follows at 0x18)
+constexpr size_t kArrayInnerSlots[] = {0x78, 0x70};         // FArrayProperty: ArrayFlags (0x70, padded) then Inner (0x78)
+bool CommittedReadable(const void* p, size_t len) {
+    MEMORY_BASIC_INFORMATION mbi;
+    const char* c = static_cast<const char*>(p);
+    const char* end = c + len;
+    if (!p || end < c) return false;
+    while (c < end) {
+        if (!VirtualQuery(c, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+        c = static_cast<const char*>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return true;
+}
+bool InLoadedImage(const void* p) {
+    MEMORY_BASIC_INFORMATION mbi;
+    return p && VirtualQuery(p, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE;
+}
+// Whether `cand` is a property field owned by `owner`: readable, its field class a static in a loaded image, its owner
+// pointer `owner` (the variant's low bit marks a UObject owner, so it is masked).
+bool OwnedField(const void* cand, const FProperty* owner) {
+    if (!CommittedReadable(cand, 0x48)) return false;
+    if ((Read<uintptr_t>(cand, kFFieldOwner) & ~uintptr_t(1)) != reinterpret_cast<uintptr_t>(owner)) return false;
+    const void* fc = Read<const void*>(cand, kFFieldClass);
+    return InLoadedImage(fc) && CommittedReadable(fc, sizeof(FName));
+}
+}  // namespace
+
+const FProperty* ArrayInner(const FProperty* p) {
+    if (!p || !CommittedReadable(p, 0x80)) return nullptr;
+    for (size_t off : kArrayInnerSlots) {
+        const void* cand = Read<const void*>(p, off);
+        if (OwnedField(cand, p)) return static_cast<const FProperty*>(cand);
+    }
+    return nullptr;
+}
+
+std::string ArrayInnerWhy(const FProperty* p) {
+    if (!p || !CommittedReadable(p, 0x80)) return "array property unreadable";
+    const void* own = Read<const void*>(p, kFFieldClass);
+    std::string out = std::string("no inner property (the array's own field class ") + (InLoadedImage(own) ? "is" : "is not") + " in an image)";
+    char buf[96];
+    for (size_t off : kArrayInnerSlots) {
+        const void* cand = Read<const void*>(p, off);
+        const char* why = !CommittedReadable(cand, 0x48) ? "unreadable"
+                        : (Read<uintptr_t>(cand, kFFieldOwner) & ~uintptr_t(1)) != reinterpret_cast<uintptr_t>(p) ? "owner differs"
+                        : "field class not in an image";
+        std::snprintf(buf, sizeof buf, " [+0x%zX]=%p %s", off, cand, why);
+        out += buf;
+    }
+    return out;
+}
 int32_t ParamsSize(const UFunction* f) { return Read<int32_t>(f, kStructSize); }
 uint32_t FunctionFlags(const UFunction* f) { return Read<uint32_t>(f, kFuncFlags); }
 

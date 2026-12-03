@@ -283,6 +283,17 @@ static void TestOnParchment() {
     UseMenuLook(MenuLook::Game);
 }
 
+static void TestHudSize() {
+    CHECK(SaneHudSize(100) == 100 && SaneHudSize(70) == 70 && SaneHudSize(130) == 130);
+    CHECK(SaneHudSize(0) == 70 && SaneHudSize(-5) == 70 && SaneHudSize(1000) == 130);   // out of range: the nearest end
+    CHECK(SaneHudSize(110) == 115 && SaneHudSize(92) == 85 && SaneHudSize(93) == 100);   // between steps: the nearest
+    CHECK(HudSizeChoices().size() == kHudSizeCount && HudSizeChoices()[2].label == "100%" && HudSizeChoices()[0].label == "70%");
+    for (size_t i = 0; i < kHudSizeCount; ++i) CHECK(HudSizeChoiceAt(HudSizePicked(i)) == i);
+    CHECK(HudSizeChoiceAt(101) == 2 && HudSizePicked(99) == 100);
+    UseHudSize(115); CHECK(HudSize() == 115 && HudScale() == 1.15f && HudSizeName(HudSize()) == "115%");
+    UseHudSize(100); CHECK(HudScale() == 1.f);
+}
+
 static void TestHudOpacity() {
     CHECK(SaneHudOpacity(1.0) == 1.f && SaneHudOpacity(0.6) == 0.6f && SaneHudOpacity(kHudOpacityMin) == kHudOpacityMin);
     CHECK(SaneHudOpacity(0.0) == kHudOpacityMin && SaneHudOpacity(-2) == kHudOpacityMin);   // never invisible
@@ -296,6 +307,7 @@ int main() {
     TestStartLook();
     TestNextMenuLook();
     TestHudOpacity();
+    TestHudSize();
     TestPlanValues();
     TestContrastMath();
     TestTextIsReadable();

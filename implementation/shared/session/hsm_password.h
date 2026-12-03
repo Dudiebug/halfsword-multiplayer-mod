@@ -14,6 +14,7 @@
 #include "hsm_protocol.h"
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -65,14 +66,20 @@ public:
     // is an open lobby: always Ok. During a lockout the answer is TooManyTries whatever is given (a right guess does not
     // end the wait early, or the wait would not slow a guesser down). The third wrong try is itself TooManyTries: the
     // player is told about the wait at once. After the wait the player has kPasswordTries tries again. A right password
-    // forgets the player's count.
+    // forgets the player's count. The same wrong password again, straight after it was counted, is answered Wrong but not
+    // counted: a client resends its Hello while it waits for an answer, and a rejoin after a dropped answer resends it too, so
+    // one typo cost two or three of the player's tries (a report: one wrong entry, then locked out on the next). A repeat
+    // tells a guesser nothing new, so this does not help one.
     PasswordVerdict Check(uint64_t key, const std::string& given, const std::string& expected, double nowMs) {
         if (expected.empty()) return PasswordVerdict::Ok;
         Entry* e = Find(key);
         if (e && e->lockedUntil > 0 && nowMs >= e->lockedUntil) { Forget(key); e = nullptr; }   // the wait is over
         if (e && e->lockedUntil > 0) return PasswordVerdict::TooManyTries;
         if (PasswordEquals(given, expected)) { Forget(key); return PasswordVerdict::Ok; }
+        const size_t guess = std::hash<std::string>{}(given);
+        if (e && e->lastGuess == guess) return PasswordVerdict::Wrong;   // the same try again: counted once
         if (!e) e = Add(key, nowMs);
+        e->lastGuess = guess;
         if (++e->fails >= kPasswordTries) { e->lockedUntil = nowMs + kPasswordLockoutMs; return PasswordVerdict::TooManyTries; }
         return PasswordVerdict::Wrong;
     }
@@ -86,7 +93,7 @@ public:
     void Clear() { entries_.clear(); }
 
 private:
-    struct Entry { uint64_t key = 0; int fails = 0; double lockedUntil = 0; };   // lockedUntil 0: not locked out
+    struct Entry { uint64_t key = 0; int fails = 0; double lockedUntil = 0; size_t lastGuess = 0; };   // lastGuess: hash of the last counted wrong try   // lockedUntil 0: not locked out
     Entry* Find(uint64_t key) { for (Entry& e : entries_) if (e.key == key) return &e; return nullptr; }
     void Forget(uint64_t key) { std::erase_if(entries_, [&](const Entry& e) { return e.key == key; }); }
     Entry* Add(uint64_t key, double nowMs) {
@@ -94,7 +101,7 @@ private:
             auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.lockedUntil <= nowMs; });
             entries_.erase(it != entries_.end() ? it : entries_.begin());
         }
-        entries_.push_back({key, 0, 0});
+        entries_.push_back({key, 0, 0, 0});
         return &entries_.back();
     }
     std::vector<Entry> entries_;

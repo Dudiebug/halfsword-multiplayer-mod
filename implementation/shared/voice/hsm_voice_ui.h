@@ -31,6 +31,16 @@ inline bool MicFromIni(const std::string& s, Mic& out) {
 }
 inline Mic StepMic(Mic m, int dir) { return Mic((uint8_t(m) + (dir < 0 ? 2 : 1)) % 3); }
 
+// Voice chat on by default, the microphone off (public #1431): a new player hears the others and is never heard until they
+// pick a microphone mode. An HSMMod.ini from before this (no voice_moved=1) wrote voice=0 for everybody, chosen or not: it
+// moves once to voice on, microphone off, as the multiplayer page then shows it. Every save of a voice setting writes
+// voice, voice_mode and voice_moved=1 together, so the player's own choice (voice off too) holds from then on.
+struct StartVoice { bool on; std::string mode; };
+inline StartVoice StartVoiceFromIni(bool moved, const std::string& voiceIni, const std::string& modeIni) {
+    if (!moved && voiceIni == "0") return {true, "off"};
+    return {voiceIni != "0", modeIni};
+}
+
 // Open-mic level: -70..-10 dBFS in 5 dB steps; volume (own and per speaker): 0..200 % in 10 % steps.
 constexpr int kLevelMinDb = -70, kLevelMaxDb = -10, kLevelStepDb = 5;
 constexpr int kVolumeMaxPct = 200, kVolumeStepPct = 10;

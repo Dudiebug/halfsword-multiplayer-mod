@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -30,44 +31,9 @@ struct PoseMsg {
     std::vector<uint8_t> pose;                // sync::EncodePose bytes
 };
 
-inline std::vector<uint8_t> Encode(const PoseMsg& m) {
-    Writer w; w.buf.reserve(kPoseMsgHeaderBytes + m.pose.size()); w.header(MsgType::Pose);
-    w.u8(m.entity); w.u8(m.epoch); w.f32(m.rootX); w.f32(m.rootY); w.f32(m.rootZ); w.f32(m.yawDeg);
-    w.u16(uint16_t(m.pose.size()));                 // kPoseFrameMaxBytes fits (static_assert below)
-    w.buf.insert(w.buf.end(), m.pose.begin(), m.pose.end());
-    return std::move(w.buf);
-}
-// Cheap transport admission only: validates framing, identity range and finite root/yaw, without decoding the
-// skeleton or copying payload bytes. The session MUST call DecodePoseFrame before applying or relaying a pose.
-// m receives the envelope fields only; its owning payload is cleared, including when a previous packet used it.
-inline bool DecodePoseEnvelope(const uint8_t* d, size_t n, PoseMsg& m) {
-    m.pose.clear();
-    if (!d || n > kMaxPacket) return false;
-    Reader r(d, n); MsgType t; if (!r.header(t) || t != MsgType::Pose) return false;
-    m.entity = r.u8(); m.epoch = r.u8(); m.rootX = r.f32(); m.rootY = r.f32(); m.rootZ = r.f32(); m.yawDeg = r.f32();
-    const size_t len = r.u16();
-    if (!r.ok() || m.entity == 0 || m.entity > kMaxWillies) return false;
-    if (std::fabs(m.rootX) > kMaxRootCoord || std::fabs(m.rootY) > kMaxRootCoord || std::fabs(m.rootZ) > kMaxRootCoord) return false;
-    if (std::fabs(m.yawDeg) > 720.f) return false;
-    if (len == 0 || len > sync::kPoseFrameMaxBytes || n != kPoseMsgHeaderBytes + len) return false;   // payload = the rest
-    return true;
-}
-
-// Complete validation and decoding directly from the received bytes, with no payload allocation. The same path
-// is used for host relays, direct mesh traffic and detour payloads; callers still check sender/lease/epoch.
-inline bool DecodePoseFrame(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame& frame) {
-    return DecodePoseEnvelope(d, n, m) && sync::DecodePose(d + kPoseMsgHeaderBytes, n - kPoseMsgHeaderBytes, frame);
-}
-
-// Owning protocol API: retain the exact payload for callers which need to re-encode it. Never copy invalid data.
-inline bool Decode(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame* frame = nullptr) {
-    sync::PoseFrame scratch;
-    if (!DecodePoseFrame(d, n, m, frame ? *frame : scratch)) return false;
-    m.pose.assign(d + kPoseMsgHeaderBytes, d + n);
-    return true;
-}
-
 static_assert(sync::kPoseFrameMaxBytes <= 0xFFFF, "pose payload length is a u16");
+constexpr size_t kVitalsMsgBytes = 4 + 3 + 19 * 2 + 8 + 1;   // rev 56: half floats
+static_assert(kPoseMsgMaxBytes + kVitalsMsgBytes <= kUnfragmentedBytes, "a pose with its Vitals must travel as one datagram");
 
 struct VitalsMsg {
     uint8_t entity = 0;
@@ -94,23 +60,105 @@ constexpr uint8_t kVitalsFlagsMask = 0x0F;
 constexpr uint8_t kVitalsStateDowned = 1, kVitalsStateStance = 2, kVitalsStateHandR = 4, kVitalsStateHandL = 8,
                   kVitalsStateCrouched = 16, kVitalsStateThrustR = 32, kVitalsStateThreatening = 64, kVitalsStateGiveUp = 128;
 
+// Rev 56: Vitals' 19 values travel as IEEE half floats (binary16: 11 significant bits, ~0.05%; finite values past
+// +-65504 are clamped), 92 -> 54 bytes. NaN and infinity stay NaN and infinity, and Decode refuses them as before.
+namespace half {
+inline uint16_t FromFloat(float f) {
+    if (std::isnan(f)) return 0x7E00;
+    const uint16_t s = std::signbit(f) ? 0x8000 : 0;
+    float a = std::fabs(f);
+    if (std::isinf(a)) return uint16_t(s | 0x7C00);
+    if (a > 65504.f) a = 65504.f;
+    if (a < 6.103515625e-05f) return uint16_t(s | uint16_t(std::lround(a / 5.9604644775390625e-08f)));   // subnormal (1024 = the smallest normal)
+    int e = 0;
+    const float fr = std::frexp(a, &e);   // a = fr * 2^e, fr in [0.5, 1)
+    int E = e - 1 + 15;
+    long mant = std::lround((fr * 2.f - 1.f) * 1024.f);
+    if (mant == 1024) { mant = 0; ++E; }
+    if (E >= 31) { E = 30; mant = 1023; }
+    return uint16_t(s | uint16_t(E << 10) | uint16_t(mant));
+}
+inline float ToFloat(uint16_t h) {
+    const int E = (h >> 10) & 31, mant = h & 1023;
+    float v;
+    if (E == 0) v = std::ldexp(float(mant), -24);
+    else if (E == 31) v = mant ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    else v = std::ldexp(1.f + float(mant) / 1024.f, E - 15);
+    return (h & 0x8000) ? -v : v;
+}
+}  // namespace half
+
 inline std::vector<uint8_t> Encode(const VitalsMsg& m) {
     Writer w; w.header(MsgType::Vitals);
-    w.u8(m.entity); w.u8(m.epoch); w.u8(m.flags); w.f32(m.health); w.f32(m.consciousness); w.f32(m.stamina); w.f32(m.bleeding);
-    for (float h : m.partHealth) w.f32(h);
+    auto h = [&w](float f) { w.u16(half::FromFloat(f)); };
+    w.u8(m.entity); w.u8(m.epoch); w.u8(m.flags); h(m.health); h(m.consciousness); h(m.stamina); h(m.bleeding);
+    for (float ph : m.partHealth) h(ph);
     w.u32(m.severed); w.u32(m.dislocated);
-    w.u8(m.state); w.f32(m.weaponSkill); w.f32(m.noise); w.f32(m.light); w.f32(m.moveDislocation); w.f32(m.exhaustion);
-    w.f32(m.neckHealth); w.f32(m.backHealth); w.f32(m.noiseAgo);
+    w.u8(m.state); h(m.weaponSkill); h(m.noise); h(m.light); h(m.moveDislocation); h(m.exhaustion);
+    h(m.neckHealth); h(m.backHealth); h(m.noiseAgo);
     return w.buf;
 }
 inline bool Decode(const uint8_t* d, size_t n, VitalsMsg& m) {
     Reader r(d, n); MsgType t; if (!r.header(t) || t != MsgType::Vitals) return false;
-    m.entity = r.u8(); m.epoch = r.u8(); m.flags = r.u8(); m.health = r.f32(); m.consciousness = r.f32(); m.stamina = r.f32(); m.bleeding = r.f32();
-    for (float& h : m.partHealth) h = r.f32();
+    bool finite = true;
+    auto h = [&r, &finite]() { const float f = half::ToFloat(r.u16()); finite = finite && std::isfinite(f); return f; };
+    m.entity = r.u8(); m.epoch = r.u8(); m.flags = r.u8(); m.health = h(); m.consciousness = h(); m.stamina = h(); m.bleeding = h();
+    for (float& ph : m.partHealth) ph = h();
     m.severed = r.u32(); m.dislocated = r.u32();
-    m.state = r.u8(); m.weaponSkill = r.f32(); m.noise = r.f32(); m.light = r.f32(); m.moveDislocation = r.f32(); m.exhaustion = r.f32();
-    m.neckHealth = r.f32(); m.backHealth = r.f32(); m.noiseAgo = r.f32();
-    return r.done() && m.entity >= 1 && m.entity <= kMaxWillies && (m.flags & ~kVitalsFlagsMask) == 0;
+    m.state = r.u8(); m.weaponSkill = h(); m.noise = h(); m.light = h(); m.moveDislocation = h(); m.exhaustion = h();
+    m.neckHealth = h(); m.backHealth = h(); m.noiseAgo = h();
+    return r.done() && finite && m.entity >= 1 && m.entity <= kMaxWillies && (m.flags & ~kVitalsFlagsMask) == 0;
+}
+
+// Rev 56: a Pose may carry its fighter's Vitals message (whole, header included) after the pose payload, so the
+// owner's Vitals ride in the pose's datagram instead of a packet of their own. The trailer must decode as a Vitals of the
+// same entity and epoch, or the whole message is refused.
+inline std::vector<uint8_t> Encode(const PoseMsg& m, const VitalsMsg* vitals = nullptr) {
+    Writer w; w.buf.reserve(kPoseMsgHeaderBytes + m.pose.size() + 64); w.header(MsgType::Pose);
+    w.u8(m.entity); w.u8(m.epoch); w.f32(m.rootX); w.f32(m.rootY); w.f32(m.rootZ); w.f32(m.yawDeg);
+    w.u16(uint16_t(m.pose.size()));                 // kPoseFrameMaxBytes fits (static_assert below)
+    w.buf.insert(w.buf.end(), m.pose.begin(), m.pose.end());
+    if (vitals) { const std::vector<uint8_t> v = Encode(*vitals); w.buf.insert(w.buf.end(), v.begin(), v.end()); }
+    return std::move(w.buf);
+}
+inline size_t PosePayloadLen(const uint8_t* d) { return size_t(d[kPoseMsgHeaderBytes - 2]) | (size_t(d[kPoseMsgHeaderBytes - 1]) << 8); }
+// Cheap transport admission only: validates framing, identity range and finite root/yaw, without decoding the
+// skeleton or copying payload bytes. The session MUST call DecodePoseFrame before applying or relaying a pose.
+// m receives the envelope fields only; its owning payload is cleared, including when a previous packet used it.
+inline bool DecodePoseEnvelope(const uint8_t* d, size_t n, PoseMsg& m) {
+    m.pose.clear();
+    if (!d || n > kMaxPacket) return false;
+    Reader r(d, n); MsgType t; if (!r.header(t) || t != MsgType::Pose) return false;
+    m.entity = r.u8(); m.epoch = r.u8(); m.rootX = r.f32(); m.rootY = r.f32(); m.rootZ = r.f32(); m.yawDeg = r.f32();
+    const size_t len = r.u16();
+    if (!r.ok() || m.entity == 0 || m.entity > kMaxWillies) return false;
+    if (std::fabs(m.rootX) > kMaxRootCoord || std::fabs(m.rootY) > kMaxRootCoord || std::fabs(m.rootZ) > kMaxRootCoord) return false;
+    if (std::fabs(m.yawDeg) > 720.f) return false;
+    if (len == 0 || len > sync::kPoseFrameMaxBytes || n < kPoseMsgHeaderBytes + len) return false;
+    if (n == kPoseMsgHeaderBytes + len) return true;   // payload = the rest
+    VitalsMsg v;   // rev 56: the rest is this fighter's Vitals
+    return Decode(d + kPoseMsgHeaderBytes + len, n - kPoseMsgHeaderBytes - len, v) && v.entity == m.entity && v.epoch == m.epoch;
+}
+// The Vitals a pose message carries (rev 56); false when it carries none or is not a valid pose message.
+inline bool PoseVitals(const uint8_t* d, size_t n, VitalsMsg& v) {
+    PoseMsg m;
+    if (!DecodePoseEnvelope(d, n, m)) return false;
+    const size_t end = kPoseMsgHeaderBytes + PosePayloadLen(d);
+    return n > end && Decode(d + end, n - end, v);
+}
+
+// Complete validation and decoding directly from the received bytes, with no payload allocation. The same path
+// is used for host relays, direct mesh traffic and detour payloads; callers still check sender/lease/epoch.
+inline bool DecodePoseFrame(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame& frame) {
+    return DecodePoseEnvelope(d, n, m) && sync::DecodePose(d + kPoseMsgHeaderBytes, PosePayloadLen(d), frame);
+}
+
+// Owning protocol API: retain the exact payload for callers which need to re-encode it. Never copy invalid data.
+inline bool Decode(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame* frame = nullptr) {
+    sync::PoseFrame scratch;
+    if (!DecodePoseFrame(d, n, m, frame ? *frame : scratch)) return false;
+    m.pose.assign(d + kPoseMsgHeaderBytes, d + kPoseMsgHeaderBytes + PosePayloadLen(d));
+    return true;
 }
 
 // HitClaim and HitFx carry the same claim; the type says what the receiver may do with it.

@@ -45,7 +45,7 @@ static void TestFormat() {
 // The roles: peasants both; the seekers with a two-handed sword, the hiders with nothing. One seeker, two with six
 // fighters or more, drawn anew for every deal.
 static void TestRoles() {
-    CHECK(kRoleSeeker == 71 && kRoleHider == 72 && kRoleCount == 73 && ValidRoleId(kRoleSeeker) && ValidRoleId(kRoleHider) && !ValidRoleId(73));
+    CHECK(kRoleSeeker == 71 && kRoleHider == 72 && kRoleCount == 74 && ValidRoleId(kRoleSeeker) && ValidRoleId(kRoleHider) && ValidRoleId(73) && !ValidRoleId(74));
     CHECK(!IsChaosRole(kRoleSeeker) && !IsChaosRole(kRoleHider) && IsChaosRole(kRoleChaosLast));
     const MatchConfig c = Cfg();
     const FighterRole s = RoleSpec(kRoleSeeker, c), h = RoleSpec(kRoleHider, c);
@@ -229,7 +229,7 @@ static void TestWire() {
     auto bytes = Encode(m); MatchInfo o;
     CHECK(Decode(bytes.data(), bytes.size(), o) && o.format == uint8_t(Format::HideSeek) && o.fighters.size() == 3 && o.fighters[0].role == kRoleSeeker && o.fighters[2].role == kRoleHider);
     CHECK(o.tagIt == 1 && o.fuseLeftMs == 30000 && o.timeLeftMs == 330000 && o.timeLimitS == 300);
-    MatchInfo bad = m; bad.fighters[1].role = 73; bytes = Encode(bad); CHECK(!Decode(bytes.data(), bytes.size(), o));
+    MatchInfo bad = m; bad.fighters[1].role = 74; bytes = Encode(bad); CHECK(!Decode(bytes.data(), bytes.size(), o));
     bad = m; bad.format = 20; bytes = Encode(bad); CHECK(!Decode(bytes.data(), bytes.size(), o));
 }
 

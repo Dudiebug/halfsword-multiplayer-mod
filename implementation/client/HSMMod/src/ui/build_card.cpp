@@ -92,12 +92,13 @@ void BuildCardToggle() { g_queue.Toggle(uint32_t(GetTickCount64())); }
 
 void BuildCardTick(bool hudVisible) {
     if (g_queue.Idle() && !w.built) return;   // nothing to show: no name scans, no widgets
-    if (!hudVisible) { (void)g_queue.Tick(uint32_t(GetTickCount64()), false); if (w.box) w.box.Show(false); return; }
+    if (!hudVisible) { (void)g_queue.Tick(uint32_t(GetTickCount64()), false); if (w.box && host.Alive()) w.box.Show(false); return; }
     if (!Attach() || !w.box) return;
     const BuildCardView v = g_queue.Tick(uint32_t(GetTickCount64()), true);
     w.box.Show(v.visible);
     if (!v.visible) return;
     w.box.Opacity(v.opacity * style::HudOpacity());
+    w.box.Pivot({0, 0}); w.box.Scale(style::HudScale());   // HUD SIZE, about the top left
     const char* caret = v.typing ? "_" : "";
     w.player.Set(v.player + (v.typing && v.build.empty() ? caret : ""));
     w.build.Set(v.build + (v.typing && !v.build.empty() && v.mods.empty() ? caret : ""));

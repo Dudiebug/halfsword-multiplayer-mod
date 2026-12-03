@@ -104,7 +104,7 @@ inline constexpr const char* kSlumsMapPath = "/Game/Maps/Arenas/Map_Arena_Slums"
 inline bool MapAllowsFormat(const MapInfo& m, Format f) {
     if (m.crypts) return false;   // the Crypts map is for the Crypts modes alone (MapAllowsMatch)
     switch (f) {
-        case Format::Zombies: return m.abyss;
+        case Format::Zombies: return m.abyss || m.arena || m.bigArena;   // #1349: the waves are zombies on every stock map (the Abyss's own spawner, else the generator's zombie)
         case Format::Infection: return m.arena || m.bigArena || m.abyss;
         case Format::PitBridgeDuel: return map_detail::EqualsNoCase(m.path, kPitMapPath);
         case Format::HideSeek: return map_detail::EqualsNoCase(m.path, kSlumsMapPath);

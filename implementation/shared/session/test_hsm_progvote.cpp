@@ -222,6 +222,9 @@ static void TestOwnKit() {
     // the roles formats roll their gear too; the rule still makes it Own
     MatchConfig riot; riot.format = Format::Riot;
     CHECK(Sanitize(ProgressionConfig(riot)).gear == Gear::Own);
+    // the lobby's Scale fights row reaches the fight (the host reads it there)
+    MatchConfig off; off.scaleFightsOff = true;
+    CHECK(Sanitize(ProgressionConfig(off)).scaleFightsOff && !Sanitize(ProgressionConfig(riot)).scaleFightsOff);
 }
 
 // The match on a fight level: a host alone in a Progression lobby gets one (it stalled after the fight with none).

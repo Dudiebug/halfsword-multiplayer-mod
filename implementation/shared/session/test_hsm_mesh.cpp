@@ -1,4 +1,8 @@
 // Mesh pure parts (session/hsm_mesh.h).
+#include <vector>
+#include <bit>
+#include <algorithm>
+#include <random>
 #include "session/hsm_mesh.h"
 #include <cstdio>
 
@@ -6,7 +10,31 @@ static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
 using namespace hsm;
 
+// RelayTargetMask names exactly the slots RelayTargets does (with and without the mesh skip).
+static void TestRelayTargetMask() {
+    std::mt19937 rng(7);
+    for (int it = 0; it < 20000; ++it) {
+        std::vector<uint8_t> conn{kHostSlot};
+        uint32_t connMask = 1u << kHostSlot;
+        for (uint8_t s = 1; s < kMaxFighters; ++s)
+            if (rng() & 1) { conn.push_back(s); connMask |= 1u << s; }
+        std::shuffle(conn.begin() + 1, conn.end(), rng);
+        MeshMasks masks;
+        for (uint8_t s = 0; s < kMaxFighters; ++s) masks.Set(s, uint32_t(rng()));
+        const uint8_t from = uint8_t(rng() % (kMaxFighters + 2));   // a slot past the roster too
+        uint32_t all = 0;
+        const uint32_t to = RelayTargetMask(from, connMask, masks, &all);
+        uint32_t wantTo = 0, wantAll = 0;
+        for (uint8_t s : RelayTargets(from, conn, masks)) wantTo |= 1u << s;
+        for (uint8_t s : RelayTargets(from, conn)) wantAll |= 1u << s;
+        CHECK(to == wantTo);
+        CHECK(all == wantAll);
+        CHECK(uint32_t(std::popcount(all) - std::popcount(to)) == uint32_t(RelayTargets(from, conn).size() - RelayTargets(from, conn, masks).size()));
+    }
+}
+
 int main() {
+    TestRelayTargetMask();
     MeshHearing h; uint32_t m = 0xAA;
     CHECK(h.Mask(0) == 0 && !h.Heard(1, 0));
     CHECK(!h.TakeChange(5000, &m));                          // nothing heard, nothing sent: no report

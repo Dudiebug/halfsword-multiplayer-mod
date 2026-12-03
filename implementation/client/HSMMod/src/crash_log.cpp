@@ -1,7 +1,8 @@
 // Last words in HSMMod.log when the game faults: a crash otherwise just ends the log mid-session. A vectored handler
 // sees the fault first (before the engine's crash reporter), writes code, address and module+offset, and lets the
-// fault carry on unchanged. It never handles anything. Faults inside KernelBase are skipped: IsBadReadPtr probes fault
-// there by design and are caught.
+// fault carry on unchanged. It never handles anything. Faults inside KernelBase, and inside the IsBad*Ptr probes wherever
+// they live, are skipped: the probes fault by design and catch it. Windows build 26200 has IsBadReadPtr in KERNEL32 itself,
+// so a refused stale pointer there was logged as a crash (KERNEL32.DLL+0x12A96, with a dump and a false crash report).
 //
 // The game often runs on for seconds after a fault: the engine's crash reporter takes its time before it ends the process,
 // and some faults the game survives. NoteGameCarriedOn, called every game tick, logs that the game still runs
@@ -194,6 +195,42 @@ void LogCallStack(const char* what) {
 }
 
 namespace {
+// Where each IsBad*Ptr starts, in KERNEL32 and KernelBase, resolved when the handler is armed (not at fault time).
+constexpr int kMaxProbes = 12;
+uintptr_t g_probes[kMaxProbes] = {};
+int g_probeCount = 0;
+
+void FindProbes() {
+    static const char* const kNames[] = {"IsBadReadPtr", "IsBadWritePtr", "IsBadCodePtr", "IsBadStringPtrA", "IsBadStringPtrW", "IsBadHugeReadPtr"};
+    for (const wchar_t* dll : {L"kernel32.dll", L"KernelBase.dll"}) {
+        HMODULE m = GetModuleHandleW(dll);
+        if (!m) continue;
+        for (const char* n : kNames)
+            if (FARPROC f = GetProcAddress(m, n); f && g_probeCount < kMaxProbes) g_probes[g_probeCount++] = reinterpret_cast<uintptr_t>(f);
+    }
+}
+
+// The start of the function holding pc, through chained unwind entries (a function's split-off parts point at their
+// primary entry). 0 when the unwind tables do not cover pc.
+uintptr_t FunctionStart(uintptr_t pc) {
+    DWORD64 base = 0;
+    const RUNTIME_FUNCTION* f = RtlLookupFunctionEntry(DWORD64(pc), &base, nullptr);
+    for (int hop = 0; f && hop < 8; ++hop) {
+        const uint8_t* info = reinterpret_cast<const uint8_t*>(base + f->UnwindData);
+        if (!(info[0] >> 3 & UNW_FLAG_CHAININFO)) return uintptr_t(base + f->BeginAddress);
+        const uint8_t codes = info[2];
+        f = reinterpret_cast<const RUNTIME_FUNCTION*>(info + 4 + 2 * ((codes + 1) & ~1));   // after the even-padded code slots
+    }
+    return 0;
+}
+
+bool InProbe(const void* pc) {
+    const uintptr_t start = FunctionStart(reinterpret_cast<uintptr_t>(pc));
+    if (!start) return false;
+    for (int i = 0; i < g_probeCount; ++i) if (g_probes[i] == start) return true;
+    return false;
+}
+
 LONG CALLBACK OnFault(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     const EXCEPTION_RECORD& r = *ep->ExceptionRecord;
@@ -211,6 +248,7 @@ LONG CALLBACK OnFault(EXCEPTION_POINTERS* ep) {
         }
     }
     if (_stricmp(name, "KernelBase.dll") == 0) return EXCEPTION_CONTINUE_SEARCH;
+    if (InProbe(r.ExceptionAddress)) return EXCEPTION_CONTINUE_SEARCH;
     if (g_last.exchange(uintptr_t(r.ExceptionAddress)) == uintptr_t(r.ExceptionAddress)) return EXCEPTION_CONTINUE_SEARCH;
     if (g_logged.fetch_add(1) >= 8) return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t off = mod ? uintptr_t(r.ExceptionAddress) - uintptr_t(mod) : uintptr_t(r.ExceptionAddress);
@@ -274,6 +312,7 @@ void InstallCrashLog() {
         std::wcscpy(g_dumpPath, dump.c_str());
         std::wcscpy(g_prevPath, prev.c_str());
     }
-    if (AddVectoredExceptionHandler(1, OnFault)) HSM_LOG("crash log: armed");
+    FindProbes();
+    if (AddVectoredExceptionHandler(1, OnFault)) HSM_LOG("crash log: armed (%d pointer probes skipped)", g_probeCount);
 }
 }  // namespace hsm

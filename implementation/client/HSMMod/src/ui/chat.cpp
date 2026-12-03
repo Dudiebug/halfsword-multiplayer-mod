@@ -293,6 +293,7 @@ void Draw(const ChatScene& s) {
     if (host.Follow(s.visible, w.built, d.session.typing() ? 100 : 1000) == hsm::ui::HudHost::Step::Changed) w = Widgets{};
     if (!host.Obj()) return;
     if (!w.built && !Build()) return;
+    w.column.Pivot({0, 1}); w.column.Scale(style::HudScale());   // HUD SIZE (#4235), about the bottom left
     w.column.Show(s.visible);
     if (!s.visible) return;
     w.logBox.Show(s.panel > 0);

@@ -242,6 +242,7 @@ static void TestCareerSave() {
     { Options o; o.minor = 5; Writer w = Header(o); End(w); CHECK(why(w.b) == "engine version"); }
     { Options o; o.control = 1; Writer w = Header(o); End(w); CHECK(why(w.b) == "serialization control"); }
     CHECK(!CheckCareerSave(nullptr, 0));
+    CHECK(kMaxCareerSaveBytes >= (size_t(128) << 20));   // a 33.5 MB career was refused at the old 32 MB cap
     CHECK(why(Bytes(10, 0)) == "size");
     { Bytes b = Good(); CHECK(!CheckCareerSave(b.data(), b.size(), nullptr, b.size() - 1)); }
     // cut short (only the zeros after "None" may go), and every flipped byte read in bounds

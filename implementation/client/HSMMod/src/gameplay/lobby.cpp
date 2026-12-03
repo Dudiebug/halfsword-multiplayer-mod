@@ -98,7 +98,10 @@ void Lobby::SetStatus(const std::string& s) {
 
 void Lobby::Tick() {
     if (state_ == State::Offline) {
-        if (!steam::Init()) return;
+        if (!steam::Init()) {
+            SetStatus("Steam isn't running for the game: open Steam, then start Half Sword from your Steam library (not as administrator)");
+            return;
+        }
         if (g_directP2P) HSM_LOG("lobby: direct_p2p=1: %s", steam::AllowDirectP2P(true) ? "direct paths allowed with every lobby member (addresses shared)"
                                                                                   : "could not be set (no SetGlobalConfigValueInt32); the Steam default stays");
         steam::InitRelay();
@@ -428,6 +431,7 @@ void Lobby::Leave() {
     lastRuleNamed_ = false;
     if (switchAsk_.rejoin) switchAsk_ = SwitchAsk{};   // the question was about this lobby
     steam::SetRichPresence("connect", ""); steam::SetRichPresence("status", "");
+    steam::SetRichPresence("steam_player_group", ""); steam::SetRichPresence("steam_player_group_size", "");   // the friends list stops grouping us (#4162)
     SetStatus("Left lobby");
     if (onLeft) onLeft();
 }
@@ -455,14 +459,17 @@ MatchConfig Lobby::config() const {
     c.teamKit = TeamKit(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_kit"), int(TeamKit::Full)), 0, int(kTeamKitCount) - 1));   // none: Full kit
     c.crossbows = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_xbow"), 0), 0, int(kCrossbowModeCount) - 1));   // none: Off
     c.fuseS = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_fuse"), kFuseDefaultS), int(kFuseMinS), int(kFuseMaxS)));   // none: 30 s (Tag)
-    c.taggerSpeedPct = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_tspd"), kTaggerSpeedDefault), 0, 255));   // none: 110% (Sanitize snaps it to a stop)
+    c.taggerSpeedPct = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_tspd"), kTaggerSpeedDefault), 0, 255));
+    c.headStartS = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_head"), 0), 0, 255));   // none: off (Sanitize snaps it to a stop)   // none: 110% (Sanitize snaps it to a stop)
     c.shuffle = TeamShuffle(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_shuf"), 0), 0, 255));   // none: Off (Sanitize)
     c.timeOfDay = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_tod"), int(TimeOfDay::Midday)), 0, 255));   // none, and an older host's Map's own (0): Midday (Sanitize)
     c.winBy = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_winby"), 0), 0, 2));                     // none: Death
     c.propsOff = steam::LobbyData(lobby_, "hsm_props") == "0";                                              // none: On
     c.classPower = SnapClassPower(IntOr(steam::LobbyData(lobby_, "hsm_cpow"), kClassPowerDefault));   // none: +15
     c.stripOff = steam::LobbyData(lobby_, "hsm_strip") == "0";                                              // none: On
+    c.giants = steam::LobbyData(lobby_, "hsm_giant") == "1";                                                // none: Off
     c.biteOff = steam::LobbyData(lobby_, "hsm_bite") == "0";                                                // none: On (an older host has no row)
+    c.scaleFightsOff = steam::LobbyData(lobby_, "hsm_pscl") == "0";                                         // none: On (Scale fights)
     c.ownBodies = steam::LobbyData(lobby_, "hsm_body") == "1";                                             // none: Same for all
     c.keepKit = steam::LobbyData(lobby_, "hsm_keep") == "1";                                               // none: New each fight
     c.scenario = ScenarioFromKey(steam::LobbyData(lobby_, "hsm_scen"));                              // none: Standard
@@ -499,10 +506,13 @@ void Lobby::SetConfig(const MatchConfig& in) {
     steam::SetLobbyData(lobby_, "hsm_xbow", std::to_string(c.crossbows));
     steam::SetLobbyData(lobby_, "hsm_fuse", std::to_string(c.fuseS));
     steam::SetLobbyData(lobby_, "hsm_tspd", std::to_string(c.taggerSpeedPct));
+    steam::SetLobbyData(lobby_, "hsm_head", std::to_string(c.headStartS));
     steam::SetLobbyData(lobby_, "hsm_shuf", std::to_string(int(c.shuffle)));
     steam::SetLobbyData(lobby_, "hsm_cpow", std::to_string(c.classPower));
     steam::SetLobbyData(lobby_, "hsm_strip", c.stripOff ? "0" : "1");
     steam::SetLobbyData(lobby_, "hsm_bite", c.biteOff ? "0" : "1");
+    steam::SetLobbyData(lobby_, "hsm_pscl", c.scaleFightsOff ? "0" : "1");
+    steam::SetLobbyData(lobby_, "hsm_giant", c.giants ? "1" : "0");
     steam::SetLobbyData(lobby_, "hsm_keep", c.keepKit ? "1" : "0");
     steam::SetLobbyData(lobby_, "hsm_body", c.ownBodies ? "1" : "0");
     steam::SetLobbyData(lobby_, "hsm_scen", std::to_string(c.scenario));

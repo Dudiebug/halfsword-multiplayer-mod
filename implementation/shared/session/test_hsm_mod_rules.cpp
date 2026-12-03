@@ -449,6 +449,15 @@ static void TestBuildGate() {
     CHECK(CheckJoinBuild(none, other, false) == BuildGate::Ok);                                  // the host cannot check
     CHECK(BuildGateText(BuildGate::Different, host, other).find("#ffffffffffff") != std::string::npos);
     CHECK(BuildGateText(BuildGate::Ok, host, same).empty());
+    // Another release names both, so the player knows what to install (most build refusals: a beta host, a full-release joiner).
+    const std::string beta = ModBuildString("0.8.4-beta1", "e50940e7", "d9d280107a82"), full = ModBuildString("0.8.3", "e6706651", "9bbd6145bf3b");
+    CHECK(ModVersionOf(beta) == "0.8.4-beta1" && ModVersionOf(full) == "0.8.3" && ModVersionOf(none) == "0.8.0" && ModVersionOf("0.9.0 #1a2b3c4d5e6f") == "0.9.0");
+    CHECK(ModVersionOf("").empty() && ModVersionOf("bad (x)").empty() && ModVersionOf(std::string(21, '9')).empty() && ModVersionOf(std::string(20, '9')).size() == 20);
+    const std::string t = BuildGateText(BuildGate::Different, beta, full);
+    CHECK(t == "The host has HSMMod 0.8.4-beta1, you have 0.8.3. Install HSMMod 0.8.4-beta1 to join.");
+    CHECK(t.size() <= kMaxRejectDetail);
+    CHECK(BuildGateText(BuildGate::Different, ModBuildString(std::string(20, '1'), "x", "1a2b3c4d5e6f"), ModBuildString(std::string(20, '2'), "x", "ffffffffffff")).size() <= kMaxRejectDetail);
+    CHECK(BuildGateText(BuildGate::Different, host, other).find("Different HSMMod build") == 0);   // the same release, another build: the hashes
 }
 
 static void TestOfficial() {

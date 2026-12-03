@@ -20,6 +20,8 @@ struct MapRow {
 // when no map does.
 inline size_t EffectiveMap(Format f, Gear g, std::string_view pick, bool blossfechten = false) {
     if (const MapInfo* m = FindMap(pick); m && m->pick && MapAllowsMatch(*m, f, g, blossfechten)) return size_t(m - kMaps);
+    if (f == Format::Zombies)                                                  // no pick: Zombies' own map is still the Abyss
+        for (size_t i = 0; i < MapCount(); ++i) if (kMaps[i].abyss && kMaps[i].pick && MapAllowsMatch(kMaps[i], f, g, blossfechten)) return i;
     return NextMap(MapCount() - 1, f, g, blossfechten);
 }
 // The same for the format alone (own gear).

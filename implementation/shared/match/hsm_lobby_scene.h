@@ -71,6 +71,7 @@ struct LobbyLocal {
     LobbyPhase phase = LobbyPhase::Offline;
     bool host = false;                  // we own the lobby
     bool publicLobby = false;           // it is listed publicly (else friends only)
+    bool soloLobby = false;             // PLAY SOLO: a private lobby, not listed and not open to friends; only an invite gets in (#1349)
     bool locked = false;                // the lobby asks for a password (Lobby::Locked)
     std::string myName, status, version;
     std::string myBuild;                // this mod's build (ModBuildString)
@@ -101,9 +102,9 @@ struct LobbyLocal {
 // hsm_fmap, not a MatchConfig field) follow it. Tier is the Crypts card's "Starting tier": everywhere else the tier is the chips
 // under Gear (SettingRow::tierChips).
 enum class LobbyRow : uint8_t {
-    Players, Battle, Gather, CryptsRun, CryptsTier, FightMap, Limit, Time, WinBy, Respawn, Fuse, TaggerSpeed, ClassPower,            // MATCH
-    Damage, DeadWeight, WeaponWeight, Bite,                                                                              // COMBAT
-    Teams, FriendlyFire, MyTeam, TeamKit, Shuffle,                                                                       // TEAMS
+    Players, Battle, Gather, CryptsRun, CryptsTier, FightMap, Limit, Time, WinBy, Respawn, Fuse, TaggerSpeed, HeadStart, ClassPower,            // MATCH
+    Damage, DeadWeight, WeaponWeight, Bite, ScaleFights,                                                                 // COMBAT
+    Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants,                                                              // TEAMS
     Gear, Tier, Bodies, Weapons, Crossbows, Strip, KeepKit,                                                              // GEAR
     TimeOfDay, WaveBreak, ClearGround, Props, Sync                                                                       // WORLD; Sync last: the menu builds rows up to it
 };
@@ -128,10 +129,24 @@ inline bool RowHasArrows(const SettingRow& r) {
 }
 // The mode cards' groups on the MODE tab (Party joins them with the party modes).
 enum class ModeGroup : uint8_t { Versus, Coop };
+// The MODE tab's sub-tabs (#4398), the way RULES splits its rows: VERSUS (one against all, the duels, the Crypts' battles),
+// TEAMS (sides picked in the lobby), PARTY (the odd rules: tag, infection, roulette...) and CO-OP (everyone against the game).
+enum class ModeSection : uint8_t { Versus, Teams, Party, Coop, Count };
+inline constexpr size_t kModeSectionCount = size_t(ModeSection::Count);
+inline const char* ModeSectionName(ModeSection s) {
+    switch (s) {
+        case ModeSection::Versus: return "VERSUS";
+        case ModeSection::Teams: return "TEAMS";
+        case ModeSection::Party: return "PARTY";
+        case ModeSection::Coop: return "CO-OP";
+        case ModeSection::Count: break;
+    }
+    return "VERSUS";
+}
 struct ModeCard { Format format = Format::FreeForAll; std::string name, description; bool selected = false, enabled = false; bool progression = false; bool brawl = false;
                   bool crypts = false; bool blossfechten = false; ModeGroup group = ModeGroup::Versus; std::string hint;
                   bool graveRobbers = false; bool shown = true;
-                  bool coopCrypts = false; };   // coopCrypts: the CRYPTS (CO-OP) card, the game's own Crypts together (IsCoopCrypts); shown on every map with g_cryptsCoopOffered   // progression: the extra last card; brawl: free-for-all with gear = Fists; crypts: gear = Crypts (the CRYPTS card picks the Crypts map and Crypt Royale; Crypt Royale's Battle row picks the format; graveRobbers: Grave Robbers); blossfechten: Last man standing with the Blossfechten scenario; hint: why a card is disabled for the player count (ModeAvailable); shown: the card is on the page (the CRYPTS card only off the Crypts map, Crypt Royale and Grave Robbers on it; Grave Robbers also needs g_cryptsCoopOffered)
+                  bool coopCrypts = false; ModeSection section = ModeSection::Versus; };   // coopCrypts: the CRYPTS (CO-OP) card, the game's own Crypts together (IsCoopCrypts); shown on every map with g_cryptsCoopOffered   // progression: the extra last card; brawl: free-for-all with gear = Fists; crypts: gear = Crypts (the CRYPTS card picks the Crypts map and Crypt Royale; Crypt Royale's Battle row picks the format; graveRobbers: Grave Robbers); blossfechten: Last man standing with the Blossfechten scenario; hint: why a card is disabled for the player count (ModeAvailable); shown: the card is on the page (the CRYPTS card only off the Crypts map, Crypt Royale and Grave Robbers on it; Grave Robbers also needs g_cryptsCoopOffered)
 struct MapCard { size_t index = 0; std::string name, tag, reason; bool allowed = false, selected = false, enabled = false;
                  bool modded = false; std::string path; };   // modded: index is MapCount() + the custom map's place, path its package path
 struct BrowserRow {
@@ -159,9 +174,11 @@ inline LobbySection SectionOf(LobbyRow r) {
     switch (r) {
         case LobbyRow::Players: case LobbyRow::Battle: case LobbyRow::Gather: case LobbyRow::CryptsRun: case LobbyRow::CryptsTier:
         case LobbyRow::FightMap: case LobbyRow::Limit: case LobbyRow::Time: case LobbyRow::WinBy: case LobbyRow::Respawn:
-        case LobbyRow::Fuse: case LobbyRow::TaggerSpeed: case LobbyRow::ClassPower: return LobbySection::Match;
+        case LobbyRow::Fuse: case LobbyRow::TaggerSpeed: case LobbyRow::HeadStart: case LobbyRow::ClassPower: return LobbySection::Match;
+        case LobbyRow::ScaleFights: return LobbySection::Combat;
         case LobbyRow::Damage: case LobbyRow::DeadWeight: case LobbyRow::WeaponWeight: case LobbyRow::Bite: return LobbySection::Combat;
         case LobbyRow::Teams: case LobbyRow::FriendlyFire: case LobbyRow::MyTeam: case LobbyRow::TeamKit: case LobbyRow::Shuffle: return LobbySection::Teams;
+        case LobbyRow::Giants: return LobbySection::Teams;
         case LobbyRow::Gear: case LobbyRow::Tier: case LobbyRow::Bodies: case LobbyRow::Weapons: case LobbyRow::Crossbows:
         case LobbyRow::Strip: case LobbyRow::KeepKit: return LobbySection::Gear;
         case LobbyRow::TimeOfDay: case LobbyRow::WaveBreak: case LobbyRow::ClearGround: case LobbyRow::Props:
@@ -361,6 +378,7 @@ inline const std::vector<int> kSeekTimeOptions = {120, 180, 240, 300, 420, 600};
 inline constexpr Format kCryptsBattles[] = {Format::LastManStanding, Format::FreeForAll, Format::TwoTeams, Format::TeamDuel, Format::Tournament, Format::PlayersVsBots};   // Duel is Last man standing's two-player name
 inline constexpr size_t kCryptsBattleCount = sizeof(kCryptsBattles) / sizeof(kCryptsBattles[0]);
 inline constexpr Format kCryptsDefaultBattle = Format::LastManStanding;
+inline const std::vector<int> kHeadStartStops(std::begin(kHeadStartOptions), std::end(kHeadStartOptions));   // One Crossbow's head start, seconds
 inline const std::vector<int> kTaggerSpeedStops(std::begin(kTaggerSpeedOptions), std::end(kTaggerSpeedOptions));   // Tag's tagger speed, percent
 // The stops of the Shuffle teams row: Each round only where the format has rounds to deal for (Sanitize).
 inline std::vector<int> ShuffleOptions(Format f) { return IsTeamRound(f) ? std::vector<int>{0, 1, 2} : std::vector<int>{0, 1}; }
@@ -403,11 +421,14 @@ inline MatchConfig StepSetting(MatchConfig c, LobbyRow s, int dir, const DamageR
         case LobbyRow::Time: c.timeLimitS = uint16_t(StepOf(IsInfection(c.format) ? kInfectionTimeOptions : kTimeOptions, c.timeLimitS, dir)); break;
         case LobbyRow::Fuse: c.fuseS = uint8_t(StepOf(kFuseOptions, c.fuseS, dir)); break;
         case LobbyRow::TaggerSpeed: c.taggerSpeedPct = uint8_t(StepOf(kTaggerSpeedStops, c.taggerSpeedPct, dir)); break;
+        case LobbyRow::HeadStart: c.headStartS = uint8_t(StepOf(kHeadStartStops, c.headStartS, dir)); break;
         case LobbyRow::Shuffle: c.shuffle = TeamShuffle(StepOf(ShuffleOptions(c.format), int(c.shuffle), dir)); break;
         case LobbyRow::WinBy: c.winBy = uint8_t(StepWinBy(c.winBy, dir)); break;
         case LobbyRow::Props: c.propsOff = !c.propsOff; break;
         case LobbyRow::Strip: c.stripOff = !c.stripOff; break;
         case LobbyRow::Bite: c.biteOff = !c.biteOff; break;
+        case LobbyRow::ScaleFights: c.scaleFightsOff = !c.scaleFightsOff; break;
+        case LobbyRow::Giants: c.giants = !c.giants; break;
         case LobbyRow::Bodies: c.ownBodies = !c.ownBodies; break;
         case LobbyRow::KeepKit: c.keepKit = !c.keepKit; break;
         case LobbyRow::Respawn: c.respawnDelayS = uint16_t(StepOf(kRespawnOptions, c.respawnDelayS, dir)); break;
@@ -592,7 +613,7 @@ inline const char* FormatBlurb(Format f) {
         case Format::HideSeek: return "Seekers against hiders.";
         case Format::Chaos: return "Random everything, every round.";
         case Format::PlayersVsBots: return "Waves of bots.";
-        case Format::Zombies: return "Zombie waves in the Abyss.";
+        case Format::Zombies: return "Zombie waves, in the Abyss or any arena.";
         case Format::PitBridgeDuel:   // no card since 0.9.0 (LobbyConfigOf reads it as Carnage)
         case Format::FreeForAll: break;
     }
@@ -606,7 +627,7 @@ inline const char* MapTag(const MapInfo& m) {
 }
 
 inline const char* MapRefusal(Format f) {
-    if (f == Format::Zombies) return "Zombies needs the Abyss";
+    if (f == Format::Zombies) return "Zombies needs a stock map";
     if (f == Format::Tournament) return "Tournament needs an arena";
     return "Not for this mode";
 }
@@ -806,6 +827,11 @@ inline SettingRow Row(const LobbyLocal& l, LobbyRow s) {
             r.label = "Tagger speed";
             r.value = std::to_string(c.taggerSpeedPct) + "%";
             break;
+        case LobbyRow::HeadStart:
+            r.label = "Head start";
+            r.value = c.headStartS ? std::to_string(c.headStartS) + " s" : std::string("Off");
+            if (c.headStartS) r.hint = "Each round the crossbow's holder waits this long while the others run.";
+            break;
         case LobbyRow::WinBy: {
             const WinBy w = EffectiveWinBy(c.format, c.hostPhysics, c.winBy);
             r.label = "Win by";
@@ -828,10 +854,21 @@ inline SettingRow Row(const LobbyLocal& l, LobbyRow s) {
             r.label = "Stripping";
             r.value = c.stripOff ? "Off" : "On";
             break;
+        case LobbyRow::Giants:
+            r.label = "Giants";
+            r.value = c.giants ? "On" : "Off";
+            r.hint = c.giants ? "Each team has one big fighter with no armour. It changes every match."
+                              : "Each team gets one big fighter with no armour.";
+            break;
         case LobbyRow::Bite:
             r.label = "Biting";
             r.value = c.biteOff ? "Off" : "On";
             if (c.biteOff) r.hint = "Players can't bite fighters; eating still works.";
+            break;
+        case LobbyRow::ScaleFights:
+            r.label = "Scale fights";
+            r.value = c.scaleFightsOff ? "Off" : "On";
+            r.hint = c.scaleFightsOff ? "Every fight brings its usual opponents." : "More players, more opponents: a Duel for two becomes Doubles.";
             break;
         case LobbyRow::Bodies:
             r.label = "Bodies";
@@ -884,8 +921,8 @@ inline std::vector<LobbyRow> FormatRows(const MatchConfig& c) {
     if (IsBlossfechten(c)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};   // swords only, no armour: the kit is the mode's own, no gear rows
     if (IsBrawl(c)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::ClearGround, LobbyRow::Sync};   // everyone bare at kBrawlTier's strength
     if (IsRoulette(f)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};   // the same rows as One Crossbow
-    if (IsOneCrossbow(f))                            // unarmed peasants and one crossbow: no gear rows, no Crossbows row
-        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};
+    if (IsOneCrossbow(f))                            // unarmed peasants and one crossbow: no gear rows, no Crossbows row; the holder's Head start (#776)
+        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::HeadStart, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};
     if (IsTag(f)) {                                  // rounds with a fuse: no clock, no teams
         return {LobbyRow::Limit, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};   // bare fists: no gear rows
     }
@@ -911,6 +948,7 @@ inline std::vector<LobbyRow> FormatRows(const MatchConfig& c) {
     if (!IsRoundFormat(f)) v.push_back(LobbyRow::ClearGround);
     if (HasTeams(f)) { v.push_back(LobbyRow::MyTeam); v.push_back(LobbyRow::TeamKit); }
     if (PicksTeams(f)) v.push_back(LobbyRow::Shuffle);
+    if (GiantsFormat(f)) v.push_back(LobbyRow::Giants);   // public #2155
     if (!IsCrossbowTdm(f)) v.push_back(LobbyRow::Crossbows);    // Crossbow TDM hands everyone one: no row
     v.push_back(LobbyRow::Sync);
     return v;
@@ -935,6 +973,7 @@ inline std::vector<LobbyRow> SceneRows(const LobbyLocal& l, const std::string& m
     const MatchConfig& c = l.config;
     std::vector<LobbyRow> v;
     if (l.progression) v = {LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight};   // co-op fights take them too
+    if (l.progression) v.push_back(LobbyRow::ScaleFights);                                      // more opponents for more players
     else if (IsGraveRobbers(c)) v = SettingsFor(c);                                            // no fight: Run time and Dungeon tier alone
     else {
         v = SettingsFor(c);
@@ -988,6 +1027,8 @@ inline RowKind RowKindOf(LobbyRow s) {
         case LobbyRow::TeamKit: case LobbyRow::Sync: case LobbyRow::MyTeam: return RowKind::Choice;
         case LobbyRow::FriendlyFire: case LobbyRow::Props: case LobbyRow::Strip: return RowKind::Toggle;
         case LobbyRow::Bite: return RowKind::Toggle;
+        case LobbyRow::ScaleFights: return RowKind::Toggle;
+        case LobbyRow::Giants: return RowKind::Toggle;
         case LobbyRow::Weapons: case LobbyRow::Tier: return RowKind::Chips;
         default: break;
     }
@@ -1130,6 +1171,25 @@ inline ModeGroup ModeGroupAt(size_t i) {
     return i <= kModeOrderCount + 1 ? ModeGroup::Versus : ModeGroup::Coop;   // Brawl, CRYPTS; Progression, Crypt Royale, Grave Robbers, Crypts (co-op)
 }
 
+// The sub-tab of the i-th mode card (kModeOrder, then Brawl, CRYPTS, Progression, Crypt Royale, Grave Robbers, Crypts (co-op)).
+inline ModeSection ModeSectionAt(size_t i) {
+    if (i < kModeOrderCount) {
+        switch (kModeOrder[i].format) {
+            case Format::TwoTeams: case Format::TeamDuel: case Format::Riot: case Format::Juggernaut: case Format::CrossbowTDM: return ModeSection::Teams;
+            case Format::Tag: case Format::Infection: case Format::Chaos: case Format::OneCrossbow: case Format::Roulette: case Format::HideSeek: return ModeSection::Party;
+            case Format::PlayersVsBots: case Format::Zombies: return ModeSection::Coop;
+            default: return ModeSection::Versus;   // Free for all, Last man standing (Duel), Blossfechten, Tournament
+        }
+    }
+    const size_t k = i - kModeOrderCount;          // Brawl, CRYPTS, Progression, Crypt Royale, Grave Robbers, Crypts (co-op)
+    return k == 2 || k == 5 ? ModeSection::Coop : ModeSection::Versus;
+}
+// The sub-tab the MODE tab opens on: the picked mode's.
+inline ModeSection PickedModeSection(const LobbyScene& s) {
+    for (const ModeCard& m : s.modes) if (m.selected) return m.section;
+    return ModeSection::Versus;
+}
+
 inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
     using namespace lobby_detail;
     LobbyScene s;
@@ -1144,6 +1204,7 @@ inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
         case LobbyPhase::InLobby: {
             if (l.host) {                                                       // and where: the region the lobby is listed under
                 const Region at = EffectiveRegion(l.regionPick, l.regionGuess);
+                if (l.soloLobby) { s.pill = {"Playing solo", style::kOk}; break; }   // not listed anywhere: no region to show
                 s.pill = {std::string(l.publicLobby ? "Hosting \xC2\xB7 public" : "Hosting \xC2\xB7 friends") + (RegionKnown(at) ? std::string(" \xC2\xB7 ") + RegionLabel(at) : std::string()), style::kOk};
                 break;
             }
@@ -1277,7 +1338,7 @@ inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
         k.shown = g_cryptsCoopOffered;                // hidden by [mod] crypts_coop=0
         s.modes.push_back(k);
     }
-    for (size_t i = 0; i < s.modes.size(); ++i) s.modes[i].group = ModeGroupAt(i);
+    for (size_t i = 0; i < s.modes.size(); ++i) { s.modes[i].group = ModeGroupAt(i); s.modes[i].section = ModeSectionAt(i); }
     if (l.progression) s.rulesNote = "The game's own rules, in the Tavern.";
     const std::string mapPath = lobby_detail::MapPathOf(l);
     for (LobbyRow id : SceneRows(l, mapPath)) s.settings.push_back(SceneRow(l, id));
@@ -1307,7 +1368,7 @@ inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
         m.path = l.modMaps[i].path;
         m.name = l.modMaps[i].display;
         m.tag = l.modMaps[i].pak.empty() ? "Modded map" : "Modded map \xC2\xB7 " + l.modMaps[i].pak;
-        m.allowed = f != Format::Zombies && !blossfechten;   // the Abyss is the only Zombies map; Blossfechten fights in its arenas only
+        m.allowed = f != Format::Zombies && !blossfechten;   // Zombies plays the stock maps (its waves are the game's zombies there); Blossfechten fights in its arenas only
         if (!m.allowed) m.reason = MapRefusal(f);
         m.selected = i == customChosen;
         m.enabled = l.host && m.allowed;

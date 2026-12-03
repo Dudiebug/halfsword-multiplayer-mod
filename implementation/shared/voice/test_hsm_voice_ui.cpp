@@ -187,8 +187,21 @@ static void TestUpsample() {
     CHECK(out[1] < 0 && out[2] > -32768);
 }
 
+static void TestStartVoice() {
+    // a new HSMMod.ini (the template) and a missing key: on, microphone off
+    CHECK(StartVoiceFromIni(true, "1", "off").on && StartVoiceFromIni(true, "1", "off").mode == "off");
+    CHECK(StartVoiceFromIni(false, "1", "off").on && StartVoiceFromIni(false, "1", "off").mode == "off");
+    // an ini from before (voice=0 for everybody): moved once to on, the microphone off whatever mode it named
+    for (const char* m : {"ptt", "level", "off"}) { const StartVoice s = StartVoiceFromIni(false, "0", m); CHECK(s.on && s.mode == "off"); }
+    // a player who had turned voice on keeps their microphone mode
+    CHECK(StartVoiceFromIni(false, "1", "ptt").on && StartVoiceFromIni(false, "1", "ptt").mode == "ptt");
+    // after a save from the menu (voice_moved=1): exactly what the player chose, off included
+    CHECK(!StartVoiceFromIni(true, "0", "ptt").on && StartVoiceFromIni(true, "0", "ptt").mode == "ptt");
+    CHECK(StartVoiceFromIni(true, "1", "level").on && StartVoiceFromIni(true, "1", "level").mode == "level");
+}
+
 int main() {
-    TestReach(); TestMic(); TestSteps(); TestStepsSnap(); TestMeter(); TestKeys(); TestDevices(); TestListen(); TestAdpcm(); TestUpsample();
+    TestStartVoice(); TestReach(); TestMic(); TestSteps(); TestStepsSnap(); TestMeter(); TestKeys(); TestDevices(); TestListen(); TestAdpcm(); TestUpsample();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::printf("test_hsm_voice_ui: ok\n");
     return 0;

@@ -29,6 +29,15 @@ constexpr int kBonePelvis = 0, kBoneHead = 8, kBoneHandL = 12, kBoneHandR = 16, 
 constexpr int kBoneLowerArmL = 11, kBoneLowerArmR = 15;   // a shield in grip 6 or 7 is held by the forearm
 constexpr bool IsLegBone(int b) { return b >= 17; }
 
+// Bodies whose velocities ride on the wire. The rest are rebuilt by the receiver (pose codec v3, docs/PLAN_NETCODE_OPT.md: a rebuilt
+// velocity is about as good as the sent one for the torso and limbs; the hands and the head lead a swing).
+constexpr std::array<bool, kPoseBones> kPoseSendsVel = [] {
+    std::array<bool, kPoseBones> a{};
+    a[kBonePelvis] = a[kBoneHead] = a[kBoneHandL] = a[kBoneHandR] = true;
+    return a;
+}();
+constexpr int kPoseSentVelBodies = 4;
+
 struct BoneSample {
     V3 pos;          // bone origin, world
     Q4 rot;          // bone rotation, world

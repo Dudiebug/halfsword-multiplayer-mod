@@ -549,6 +549,27 @@ static void TestSurvivalAliveCap() {
     CHECK(v.MaxBotsAlive() == Match::kMaxBotsAlive);                            // Survival keeps its own cap
 }
 
+// #4502: the host's max_bots_alive lowers the cap for every bot format; the wave's other bots wait for a death.
+static void TestHostBotCap() {
+    MatchConfig c = Cfg(Format::PlayersVsBots, 10); c.tier = 2; c.maxBotsAlive = 1;
+    Match m; m.Start(c, Two(), 0);
+    CHECK(m.Tick(Match::kCountdownMs).waveStarted && m.MaxBotsAlive() == 1);
+    uint32_t t = Match::kCountdownMs;
+    CHECK(m.Tick(t + 1).spawnBots == 1);
+    m.AddFighter({16, kBotTeam, false});
+    CHECK(m.Tick(t + 2).spawnBots == 0 && m.botsLeft() == WaveFor(Format::PlayersVsBots, 0, 2, 2).count);   // one alive: the rest wait
+    m.OnDeath(16, 0, t + 3);
+    CHECK(m.Tick(t + 4).spawnBots == 1);                                        // it fell: the next one comes
+    MatchConfig z = Cfg(Format::Zombies, 10); z.maxBotsAlive = 3;
+    Match zm; zm.Start(z, Two(), 0);
+    zm.SetPlayers(8); CHECK(zm.MaxBotsAlive() == 3);                             // the host's cap under one per player
+    zm.SetPlayers(2); CHECK(zm.MaxBotsAlive() == 2);
+    MatchConfig big = c; big.maxBotsAlive = 200;
+    Match b; b.Start(big, Two(), 0); CHECK(b.MaxBotsAlive() == Match::kMaxBotsAlive);   // never above the entity range
+    MatchConfig none = c; none.maxBotsAlive = 0;
+    Match n; n.Start(none, Two(), 0); CHECK(n.MaxBotsAlive() == Match::kMaxBotsAlive);  // 0: the format's own
+}
+
 // A wave spawns one bot per Tick (the host ticks once a frame): test 5 spawned a whole Abyss horde in one frame and the
 // frame took seconds. The alive cap and the wave count still hold; a bot that died makes room for the next one.
 static void TestWavePacing() {
@@ -1352,6 +1373,7 @@ static void TestDuelBench() {
 
 int main() {
     TestResultsDuration();
+    TestHostBotCap();
     TestBrawl();
     TestWaveBreakAndClearSettings();
     TestHitAllowed();

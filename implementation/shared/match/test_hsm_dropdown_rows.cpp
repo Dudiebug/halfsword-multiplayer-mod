@@ -25,7 +25,7 @@ static RowKind Expected(LobbyRow id) {
     for (LobbyRow r : {LobbyRow::Battle, LobbyRow::CryptsRun, LobbyRow::CryptsTier, LobbyRow::FightMap, LobbyRow::WinBy, LobbyRow::Shuffle, LobbyRow::Gear,
                        LobbyRow::Bodies, LobbyRow::Crossbows, LobbyRow::KeepKit, LobbyRow::TimeOfDay, LobbyRow::TeamKit, LobbyRow::Sync, LobbyRow::MyTeam})
         if (r == id) return RowKind::Choice;
-    for (LobbyRow r : {LobbyRow::FriendlyFire, LobbyRow::Props, LobbyRow::Strip, LobbyRow::Bite}) if (r == id) return RowKind::Toggle;
+    for (LobbyRow r : {LobbyRow::FriendlyFire, LobbyRow::Props, LobbyRow::Strip, LobbyRow::Bite, LobbyRow::ScaleFights, LobbyRow::Giants}) if (r == id) return RowKind::Toggle;
     for (LobbyRow r : {LobbyRow::Weapons, LobbyRow::Tier}) if (r == id) return RowKind::Chips;
     return RowKind::Stepper;
 }
@@ -38,9 +38,9 @@ static void TestKinds() {
         CHECK(k == Expected(id));
         choices += k == RowKind::Choice; toggles += k == RowKind::Toggle; chips += k == RowKind::Chips; steppers += k == RowKind::Stepper;
     }
-    CHECK(choices == 14 && toggles == 4 && chips == 2);
+    CHECK(choices == 14 && toggles == 6 && chips == 2);
     CHECK(steppers >= 14);                                         // the numbers (and the two rows another change retires)
-    for (LobbyRow id : {LobbyRow::Players, LobbyRow::Gather, LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed,
+    for (LobbyRow id : {LobbyRow::Players, LobbyRow::Gather, LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::HeadStart,
                         LobbyRow::ClassPower, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Teams, LobbyRow::WaveBreak, LobbyRow::ClearGround})
         CHECK(lobby_detail::RowKindOf(id) == RowKind::Stepper);
     // Only a Choice row has no arrows because of its list; the toggles and numbers keep them.

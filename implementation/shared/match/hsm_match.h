@@ -165,6 +165,10 @@ inline std::string WeightLabel(uint8_t pct) { return std::to_string(pct) + "%"; 
 // (lobby key hsm_tspd; gameplay/session.cpp applies it through the class stats). 100 is no bonus.
 inline constexpr uint8_t kTaggerSpeedOptions[3] = {100, 110, 120};
 inline constexpr uint8_t kTaggerSpeedDefault = 110;
+// One Crossbow's Head start (#776): each round the drawn crossbow holder stands still this long while the others scatter
+// (lobby key hsm_head). 0 is off, the default. Host-side; the time left rides in MatchInfo.fuseLeftMs with tagIt the holder.
+inline constexpr uint8_t kHeadStartOptions[5] = {0, 3, 5, 8, 10};
+inline bool ValidHeadStartS(int s) { for (uint8_t o : kHeadStartOptions) if (s == o) return true; return false; }
 inline bool ValidTaggerSpeedPct(int pct) { return pct == kTaggerSpeedOptions[0] || pct == kTaggerSpeedOptions[1] || pct == kTaggerSpeedOptions[2]; }
 
 struct MatchConfig {
@@ -181,17 +185,23 @@ struct MatchConfig {
     TeamKit teamKit = TeamKit::Full;  // team formats: what takes the team colour (lobby key hsm_kit, MatchInfo.teamKit); every machine tints its own copies
     TeamShuffle shuffle = TeamShuffle::Off;   // the formats that pick teams: deal them again at random each match / round (lobby key hsm_shuf); host-side, never on the wire
     uint8_t fuseS = 30;               // Tag: the fuse "it" carries, seconds (kFuseMinS..kFuseMaxS, lobby key hsm_fuse); host-side, never on the wire
+    uint8_t headStartS = 0;                          // One Crossbow: the holder's wait each round, seconds (kHeadStartOptions, lobby key hsm_head); host-side, never on the wire
     uint8_t taggerSpeedPct = kTaggerSpeedDefault;   // Tag: the run and walk speed of whoever is "it", percent (kTaggerSpeedOptions, lobby key hsm_tspd); host-side, never on the wire
     uint16_t damagePct = kDamageStock;   // the Player Damage Rate every machine runs in the session (hsm_damage.h)
     uint8_t deadWeightPct = kWeightDefaultPct;     // the Dead weight row (lobby key hsm_dwt): Dead Weight Scale for everyone, percent of 1.0
     uint8_t weaponWeightPct = kWeightDefaultPct;   // the Weapon weight row (lobby key hsm_wwt): Weapon Weight Scale for everyone, percent of 1.0
+    uint8_t maxBotsAlive = 0;         // bot formats: at most this many bots alive at once (1..Match::kMaxBotsAlive; the host's [net] max_bots_alive, #4502);
+                                      // 0 = Match::kMaxBotsAlive; host-side, never on the wire
     uint16_t waveBreakS = 0;          // bot formats: the pause between waves (kWaveBreakOptions); 0 = the format's own (Match::kWaveBreakMs, kZombieBreakMs)
     uint16_t clearGroundS = 0;        // free-for-all, teams, Brawl: every this many seconds each machine clears the dropped weapons and loose armour (kClearGroundOptionsS); 0 = never.
                                       // The struct's 0 is what a solo or dedicated match runs; a new lobby starts at kClearGroundDefaultS (lobby key hsm_clrs; MatchInfo carries ClearGroundWireMin)
     bool freeCam = true;              // always on since 0.9.0: Sanitize sets it, every read ignores a 0, the lobby key hsm_fcam and MatchInfo.freeCam are written as on (an older host may still send 0)
     uint8_t classPower = kClassPowerDefault;   // the class power limit where the lobby uses classes (#2125, lobby key hsm_cpow): match/hsm_class_power.h; never a wire field
     bool stripOff = false;            // the Stripping row Off (#1931, lobby key hsm_strip): a downed fighter's armour cannot be pulled off (match/hsm_strip.h); never a wire field
+    bool giants = false;              // the team formats' Giants row (public #2155, lobby key hsm_giant): each team has one big fighter with no
+                                      // armour (match/hsm_roles.h kRoleGiant); host-side, the role ids carry it
     bool biteOff = false;             // the Biting row Off (lobby key hsm_bite): a player's bite on another fighter is stopped before it holds (match/hsm_bite.h); never a wire field
+    bool scaleFightsOff = false;      // Progression's Scale fights row Off (lobby key hsm_pscl): a co-op career fight keeps its stock opponents (session/hsm_coop_foes.h); host-side
     bool ownBodies = false;           // the Bodies row Own (#1410, lobby key hsm_body): with own loadouts every player keeps their own character's build, not the tier's (ForcesBuild); MatchInfo.forceStrength carries the outcome
     bool keepKit = false;             // the Loadouts row (#2112, lobby key hsm_keep): a Tournament with random loadouts keeps each player's first one for the bracket (match/hsm_kept_kit.h); never a wire field
     uint8_t scenario = 0;             // hsm::Scenario (lobby key hsm_scen), never a wire field: 4 is the Blossfechten card (IsBlossfechten); an older host may still advertise Brawling, the retired Fenced ring (1) and Carnage (2) read Standard
@@ -280,7 +290,7 @@ constexpr uint16_t kGatherMinS = 120, kGatherMaxS = 3600, kGatherDefaultS = 600;
 constexpr uint8_t kCryptsTierCap = 1;             // Peasant
 constexpr uint8_t kCryptsTierTop = 8;             // Lord: no cap
 // The formats a Crypts gather can end in: the ones that fight in each player's own loadout. The formats that deal their
-// own gear or roles (Tag, Riot, Chaos, Hide and Seek, ...), the Abyss-only Zombies and the bridge are left out.
+// own gear or roles (Tag, Riot, Chaos, Hide and Seek, ...), Zombies (bot waves) and the bridge are left out.
 inline bool CryptsBattleFormat(Format f) {
     return f == Format::LastManStanding || f == Format::FreeForAll || f == Format::TwoTeams || f == Format::ThreeTeams || f == Format::TeamDuel
         || f == Format::Tournament || f == Format::Duel || f == Format::PlayersVsBots;
@@ -397,6 +407,8 @@ inline bool HasRoles(Format f) { return HasRoleTeams(f) || IsChaos(f) || IsHideS
 inline bool HasTeams(Format f) { return f == Format::TwoTeams || f == Format::ThreeTeams || IsTeamRound(f) || IsCrossbowTdm(f) || IsInfection(f); }
 // The teams the lobby's Teams / My team rows and Auto-balance decide; Riot and Juggernaut's come from the roles, Infection's from the infection.
 inline bool PicksTeams(Format f) { return HasTeams(f) && !HasRoles(f) && !IsInfection(f); }
+// Giants (public #2155): the formats with the row (teams the players pick, no roles of their own); match/hsm_roles.h kRoleGiant.
+inline bool GiantsFormat(Format f) { return f == Format::TwoTeams || f == Format::ThreeTeams || f == Format::TeamDuel; }
 // The Duel rules: rounds, the last one standing takes the round (Duel for two fighters, Last Man Standing for any number;
 // the team rounds count the last team).
 inline bool IsRoundFormat(Format f) { return IsRoulette(f) || f == Format::Duel || f == Format::LastManStanding || IsChaos(f) || IsOneCrossbow(f) || IsTag(f) || IsTeamRound(f) || IsQueueFormat(f) || IsHideSeek(f); }
@@ -518,6 +530,7 @@ public:
     void Start(const MatchConfig& cfg, const std::vector<FighterInfo>& fighters, uint32_t nowMs, const ScoreCarry& carry = {});
     // Zombies: how many zombies may be alive at once, one per player in the session (the host's own fighter too), at
     // least one and at most kMaxBotsAlive; the host sets the count every tick from its roster. Other formats: kMaxBotsAlive.
+    // MatchConfig::maxBotsAlive lowers that limit for every bot format.
     void SetPlayers(int players) { players_ = players; }
     void SetResultsMs(uint32_t ms) { resultsMs_ = ms; }   // how long the results show before the rematch (Progression: 3 s, then the Tavern)
     int MaxBotsAlive() const;

@@ -31,6 +31,7 @@ inline MatchConfig Sanitize(MatchConfig c) {
     if (IsRoulette(c.format)) c.tier = kOneCrossbowTier;                                     // Roulette: peasants too
     c.fuseS = uint8_t(std::clamp<int>(c.fuseS, kFuseMinS, kFuseMaxS));
     if (!ValidTaggerSpeedPct(c.taggerSpeedPct)) c.taggerSpeedPct = kTaggerSpeedDefault;
+    if (!ValidHeadStartS(c.headStartS)) c.headStartS = 0;
     if (IsCrossbowTdm(c.format)) c.crossbows = uint8_t(Crossbows::All);                      // the mode's rule, no row
     else if (IsOneCrossbow(c.format)) c.crossbows = uint8_t(Crossbows::One);                 // the same: exactly one, drawn each round
     else if (IsTag(c.format) || IsInfection(c.format)) c.crossbows = 0;                      // no Crossbows row there: a stale pick from another mode must not apply
@@ -719,7 +720,8 @@ inline Wave WaveFor(Format f, int waveIndex, int humans, int tier) {
     return w;
 }
 inline int Match::MaxBotsAlive() const {
-    return cfg_.format == Format::Zombies ? std::clamp(players_, 1, kMaxBotsAlive) : kMaxBotsAlive;
+    const int cap = cfg_.maxBotsAlive ? std::clamp(int(cfg_.maxBotsAlive), 1, kMaxBotsAlive) : kMaxBotsAlive;
+    return cfg_.format == Format::Zombies ? std::clamp(players_, 1, cap) : cap;
 }
 inline int Match::AliveBots() const {
     int n = 0;

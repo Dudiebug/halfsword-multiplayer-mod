@@ -20,6 +20,7 @@ inline constexpr uint32_t kModRule = 0x200;      // + the mod rule's row
 inline constexpr uint32_t kFilterChip = 0x300;   // + the browser filter chip
 inline constexpr uint32_t kMyRegion = 0x400;     // SETTINGS: MY REGION
 inline constexpr uint32_t kMenuLook = 0x401;     // SETTINGS and the pause panel: MENU LOOK
+inline constexpr uint32_t kHudSize = 0x402;      // SETTINGS: HUD SIZE
 inline constexpr uint32_t kVoiceRow = 0x500;     // + the VoiceRow
 }  // namespace dropdown_owner
 

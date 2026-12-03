@@ -8,6 +8,10 @@ using namespace hsm::ue;
 
 namespace {
 constexpr uint64_t kScanEveryMs = 1000;   // a scan for the HUD walks the object table: at most once a second
+// Counts the swaps any overlay has seen. Each overlay checks on its own once a second, so one that checked last could keep
+// drawing on the old HUD for most of a second; in that time the game can collect the widgets made on it (the name tags'
+// SetRenderOpacity / SetPosition on freed widgets, 2026-12 reports). A swap one overlay sees makes the others look at once.
+uint32_t g_swaps = 0;
 }
 
 HudHost::Step HudHost::Follow(bool wanted, bool built, uint32_t liveEveryMs) {
@@ -31,11 +35,13 @@ HudHost::Step HudHost::Follow(bool wanted, bool built, uint32_t liveEveryMs) {
     // collection (about a minute), and our widgets went with it. Move to the one on screen now.
     if (built) {
         const uint64_t now = GetTickCount64();
-        if (now >= nextLive_) {
+        if (now >= nextLive_ || seenSwaps_ != g_swaps) {
             nextLive_ = now + liveEveryMs;
+            seenSwaps_ = g_swaps;
             if (!InViewport(obj_))
                 if (UObject* on = OnScreen(FindInstances("UI_HUD_C")); on && on != obj_) {
                     obj_ = on; index_ = ObjectIndex(on);
+                    seenSwaps_ = ++g_swaps;
                     HSM_LOG("%s: UI_HUD replaced by the game; moving to the new one", name_);
                     return Step::Changed;
                 }

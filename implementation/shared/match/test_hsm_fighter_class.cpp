@@ -1,6 +1,7 @@
 // The fighter class a spawn takes (match/hsm_fighter_class.h): the Zombies format's bot team is the game's zombie
 // Willie (Willie_BP_Zombie_C, the rotten look baked in, no new fields), everything else the stock Willie_BP_C — on the
 // host and on every client alike (#561), so a zombie bot looks the same on every machine.
+#include <string>
 #include "match/hsm_fighter_class.h"
 #include <cstdio>
 #include <cstring>
@@ -36,7 +37,18 @@ static void TestAlwaysAKnownClass() {
         }
 }
 
+// #3780: a class's Body picks the zombie or skeleton Willie; the format's own zombies stay zombies.
+static void TestClassBody() {
+    CHECK(FighterClassWithBody(nullptr, 0) == nullptr && std::string(FighterClassWithBody("Willie_BP_C", 0)) == "Willie_BP_C");
+    CHECK(std::string(FighterClassWithBody(nullptr, 1)) == "Willie_BP_Zombie_C" && std::string(FighterClassWithBody("Willie_BP_C", 2)) == "Willie_BP_Skeletron_C");
+    CHECK(std::string(FighterClassWithBody("Willie_BP_Zombie_C", 2)) == "Willie_BP_Zombie_C");    // infected: a zombie whatever the class says
+    CHECK(FighterClassPath(nullptr) == nullptr && FighterClassPath("Willie_BP_C") == nullptr && FighterClassPath("Willie_BP_Skeletron") == nullptr);
+    CHECK(std::string(FighterClassPath("Willie_BP_Zombie_C")).ends_with(".Willie_BP_Zombie_C"));
+    CHECK(std::string(FighterClassPath("Willie_BP_Skeletron_C")) == "/Game/Character/Blueprints/Willie_BP_Skeletron.Willie_BP_Skeletron_C");
+}
+
 int main() {
+    TestClassBody();
     TestZombiesOnlyForTheBotTeam();
     TestAlwaysAKnownClass();
     TestInfectedPlayers();

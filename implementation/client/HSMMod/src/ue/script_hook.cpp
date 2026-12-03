@@ -28,7 +28,14 @@ using ExecutorFn = void (*)(UObject*, void*, void*);
 ExecutorFn g_original = nullptr;
 
 struct Hook { ScriptPre pre; ScriptPost post; ScriptPost before; bool observer = false; };
-struct Rule { std::string owner, className, functionName; Hook hook; };
+// fns caches what the rule resolved to (with each function's object slot), so adding a rule does not walk every object
+// once per existing rule: 29 rules at a session start cost 0.3-0.7 s of one frame.
+struct Rule {
+    std::string owner, className, functionName; Hook hook;
+    bool resolved = false;
+    struct Cached { UFunction* fn; int32_t index; FName name; UClass* cls; };
+    std::vector<Cached> fns;
+};
 struct Entry { std::vector<Hook> hooks; bool hasObserver = false; };
 // Published snapshot read lock-free by the detour on every Blueprint call. Never modified once published; superseded
 // snapshots stay allocated (a call on another thread may still be reading one) and are small.
@@ -147,14 +154,34 @@ void LogParamsOnce(UFunction* fn) {
 
 // Rebuilds and publishes the table from the rules; returns how many functions are hooked, and in lastRule how many the
 // newest rule resolved to. Requires g_mu.
-int Publish(int* lastRule = nullptr) {
+// A rule is resolved again when asked (all), when it found nothing before, or when one of its functions left its slot.
+bool CacheStale(const Rule& r) {
+    if (!r.resolved || r.fns.empty()) return true;
+    for (const Rule::Cached& c : r.fns) {   // as FindClass checks its cache: the slot, the name and the class
+        UObject* o = reinterpret_cast<UObject*>(c.fn);
+        if (ObjectAt(c.index) != o) return true;
+        const FName now = ObjectFName(o);
+        if (now.index != c.name.index || now.number != c.name.number || ClassOf(o) != c.cls) return true;
+    }
+    return false;
+}
+
+int Publish(int* lastRule = nullptr, bool all = false) {
     std::map<UFunction*, std::unique_ptr<Entry>> byFn;
     std::vector<UFunction*> order;
-    for (const Rule& r : g_rules) {
-        std::vector<UFunction*> fns = Resolve(r);
+    for (Rule& r : g_rules) {
+        if (all || CacheStale(r)) {
+            r.fns.clear();
+            for (UFunction* fn : Resolve(r)) {
+                UObject* o = reinterpret_cast<UObject*>(fn);
+                r.fns.push_back({fn, ObjectIndex(o), ObjectFName(o), ClassOf(o)});
+            }
+            r.resolved = true;
+            if (r.fns.empty()) HSM_LOG("vm: %s.%s not loaded yet", r.className.c_str(), r.functionName.c_str());
+        }
         if (lastRule) *lastRule = 0;
-        if (fns.empty()) HSM_LOG("vm: %s.%s not loaded yet", r.className.c_str(), r.functionName.c_str());
-        for (UFunction* fn : fns) {
+        for (const Rule::Cached& c : r.fns) {
+            UFunction* fn = c.fn;
             if (!IsScriptFunction(fn)) {
                 HSM_LOG("vm: %s is not a Blueprint body (Func %p); not hooked", FullName(reinterpret_cast<UObject*>(fn)).c_str(), FunctionNative(fn));
                 continue;
@@ -253,7 +280,7 @@ int HookScript(const std::string& owner, const std::string& className, const std
     Hook hook;
     hook.pre = std::move(pre);
     hook.post = std::move(post);
-    g_rules.push_back({owner, className, functionName, std::move(hook)});
+    g_rules.push_back({owner, className, functionName, std::move(hook), false, {}});
     int mine = 0, total = Publish(&mine);
     HSM_LOG("vm: [%s] hook %s.%s -> %d function(s), %d hooked in all", owner.c_str(), className.c_str(), functionName.c_str(), mine, total);
     return mine;
@@ -266,7 +293,7 @@ int ObserveScript(const std::string& owner, const std::string& className, const 
     hook.before = std::move(before);
     hook.post = std::move(after);
     hook.observer = true;
-    g_rules.push_back({owner, className, functionName, std::move(hook)});
+    g_rules.push_back({owner, className, functionName, std::move(hook), false, {}});
     int mine = 0, total = Publish(&mine);
     HSM_LOG("vm: [%s] observe %s.%s -> %d function(s), %d hooked in all", owner.c_str(), className.c_str(), functionName.c_str(), mine, total);
     return mine;
@@ -274,7 +301,7 @@ int ObserveScript(const std::string& owner, const std::string& className, const 
 
 int ResolveScriptHooks() {
     std::lock_guard<std::mutex> lock(g_mu);
-    return Publish();
+    return Publish(nullptr, true);
 }
 
 int ClearScriptHooks(const std::string& owner) {

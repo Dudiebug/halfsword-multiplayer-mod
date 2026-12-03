@@ -377,7 +377,7 @@ struct PosePipeStats {
 
 class PosePipe {
 public:
-    explicit PosePipe(const LinkConfig& c) : link_(c) { buf_.reserve(kPoseFrameMaxBytes); }
+    explicit PosePipe(const LinkConfig& c) : link_(c) { buf_.reserve(kPoseFrameMaxBytes); player_.SetRebuildVelocities(true); }
 
     // Encodes `f` and hands it to the link at local time nowMs. False if the link lost or refused it.
     bool Send(const PoseFrame& f, double nowMs) {

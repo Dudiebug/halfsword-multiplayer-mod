@@ -8,6 +8,7 @@
 #include "hsm_owner.h"
 #include "log.h"
 #include "match/hsm_crypts.h"
+#include "match/hsm_fighter_class.h"
 #include "match/hsm_crypts_marker.h"
 #include "match/hsm_input_mode.h"
 #include "match/hsm_roles.h"
@@ -61,6 +62,7 @@ bool HasWeaponParent(const FObjArray* a, UObject* who) {
 }
 
 constexpr const char* kWillieClass = "Willie_BP_C";
+constexpr const char* kSkeletronClass = "Willie_BP_Skeletron_C";   // a class's Skeleton body (#3780) and the Crypts' skeletons
 constexpr const char* kZombieClass = "Willie_BP_Zombie_C";   // the Zombies format's bots: a child of Willie_BP_C with the rotten look, no new fields
 constexpr const char* kGameInstanceClass = "GI_Settings_C";
 constexpr const char* kSaveGameClass = "SG_GameProgress_C";
@@ -449,7 +451,10 @@ bool Adapter::ReachablePointNear(const FVector& from, const FVector& aim, double
 // fighter with its attached actors (armor pieces, held and sheathed weapons) and every weapon lying around.
 std::vector<UObject*> Adapter::BodiesAndGear() {
     std::vector<UObject*> out = WeaponActors();
-    for (UObject* w : AllWillies()) {
+    // A class's Skeleton body (#3780) too. AllWillies leaves the skeleton class out: the Crypts' skeletons are the dungeon's own.
+    std::vector<UObject*> bodies = AllWillies();
+    for (UObject* w : FindInstances(kSkeletronClass)) if (!IsGarbage(w) && !BeingDestroyed(w) && !IsParked(w)) bodies.push_back(w);
+    for (UObject* w : bodies) {
         out.push_back(w);
         Call att(w, "GetAttachedActors");
         att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
@@ -730,6 +735,7 @@ bool Adapter::CopyPassport(UObject* willie, const SpawnOptions& o, double& heigh
             }
     ApplyBuild(willie, dst, o.bot, o.weight);
     if (bare_ || o.bare) StripEquipment(willie, dst);
+    else if (o.noArmour) StripArmour(willie, dst);
     if (!o.bot && !o.careerBody) WholeBody(reinterpret_cast<uint8_t*>(willie) + PropertyOffset(dst), true);
     return true;
 }
@@ -780,6 +786,22 @@ void Adapter::StripEquipment(UObject* willie, FProperty* passport) {
     static bool warned = false;
     if (!cleared && !warned) { warned = true; HSM_LOG("adapter: brawl: the passport's Equipment has no maps to clear; fighters keep their gear"); }
     HSM_LOG("adapter: %s spawned bare (%d equipment map(s) cleared)", ObjectName(willie).c_str(), cleared);
+}
+
+// A Giant (match/hsm_roles.h kRoleGiant): the passport's Equipment keeps its weapon maps (WeaponinHands, WeaponsinSlots) and
+// loses ArmorinSlots, so the body comes up armed and unarmoured on every machine that spawns it.
+void Adapter::StripArmour(UObject* willie, FProperty* passport) {
+    UObject* st = FindObject(kPassportStruct, "UserDefinedStruct");
+    FProperty* eq = st ? FindPropertyPrefix(st, "Equipment_") : nullptr;
+    UObject* sub = FindObject(kEquipmentStruct, "UserDefinedStruct");
+    FProperty* armour = sub ? FindPropertyPrefix(sub, "ArmorinSlots_") : nullptr;
+    if (!eq || !armour || PropertyType(armour) != "MapProperty") {
+        static bool warned = false;
+        if (!warned) { warned = true; HSM_LOG("adapter: giant: the passport's Equipment has no ArmorinSlots map; the giant keeps its armour"); }
+        return;
+    }
+    ClearPropertyValue(armour, reinterpret_cast<uint8_t*>(willie) + PropertyOffset(passport) + PropertyOffset(eq) + PropertyOffset(armour));
+    HSM_LOG("adapter: %s spawned without armour (giant)", ObjectName(willie).c_str());
 }
 
 // The tier's build on the spawned fighter's own copy of the passport (never the save or the generator's). The Weight
@@ -1088,10 +1110,10 @@ static void LogAppearance(UObject* w) {
 UObject* Adapter::SpawnFighter(const SpawnOptions& o) {
     const auto t0 = std::chrono::steady_clock::now();   // the line below says what the spawn took (round restarts: one a frame)
     UClass* willie = FindClass(o.fighterClass ? o.fighterClass : kWillieClass);   // Zombies' bots: the zombie class (match/hsm_fighter_class.h)
-    if (!willie && o.fighterClass && std::string(o.fighterClass) == kZombieClass) {
-        // Infection on an arena map: nothing there references the zombie Willie yet (pre24 tester feedback).
-        willie = LoadClassBlocking("/Game/Character/Blueprints/Willie_BP_Zombie.Willie_BP_Zombie_C");
-        HSM_LOG("adapter: zombie class %s", willie ? "loaded" : "could not be loaded; spawning the stock fighter");
+    if (!willie && FighterClassPath(o.fighterClass)) {
+        // Infection on an arena map: nothing there references the zombie Willie yet (pre24 tester feedback); a class's Body the same (#3780).
+        willie = LoadClassBlocking(FighterClassPath(o.fighterClass));
+        HSM_LOG("adapter: %s %s", o.fighterClass, willie ? "loaded" : "could not be loaded; spawning the stock fighter");
         if (!willie) willie = FindClass(kWillieClass);
     }
     UClass* aiCtrl = o.brain && !o.stockBrain ? FindClass("AIController") : nullptr;
@@ -1969,16 +1991,14 @@ bool ReadableMem(const void* p, size_t len) {
     }
     return true;
 }
-constexpr size_t kArrayInner = 0x70;     // FArrayProperty::Inner follows FProperty (0x70 bytes in this build; mod_maps.cpp)
 struct ScriptArray { const uint8_t* data; int32_t num, max; };
 // A TArray property of one-byte elements (an enum or byte array) as "1,3"; "?" when it is not what it should be.
 std::string ByteArrayText(UObject* o, const char* name) {
     FProperty* p = FindProperty(ClassOf(o), name);
     if (!p) return "none";
     if (PropertyType(p) != "ArrayProperty" || PropertySize(p) != int32_t(sizeof(ScriptArray))) return "?";
-    const void* const* slot = reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(p) + kArrayInner);
-    if (!ReadableMem(slot, sizeof(void*)) || !*slot || !ReadableMem(*slot, 0x80)) return "?";
-    const FProperty* inner = static_cast<const FProperty*>(*slot);
+    const FProperty* inner = ArrayInner(p);
+    if (!inner) return "?";
     const std::string innerType = PropertyType(inner);
     if (PropertySize(inner) != 1 || (innerType != "ByteProperty" && innerType != "EnumProperty")) return "?";
     const ScriptArray* a = reinterpret_cast<const ScriptArray*>(reinterpret_cast<const uint8_t*>(o) + PropertyOffset(p));
@@ -2178,9 +2198,8 @@ EventList FindEventList(UObject* gi) {
     for (UObject* o : holders) {
         FProperty* p = o ? FindProperty(ClassOf(o), "Available Combat Events") : nullptr;
         if (!p || PropertyType(p) != "ArrayProperty" || PropertySize(p) != int32_t(sizeof(ScriptArray))) continue;
-        const void* const* slot = reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(p) + kArrayInner);
-        if (!ReadableMem(slot, sizeof(void*)) || !*slot || !ReadableMem(*slot, 0x80)) continue;
-        const FProperty* inner = static_cast<const FProperty*>(*slot);
+        const FProperty* inner = ArrayInner(p);
+        if (!inner) continue;
         const int32_t stride = PropertySize(inner);
         if (PropertyType(inner) != "StructProperty" || stride <= 0 || stride > 4096) continue;
         const ScriptArray* a = reinterpret_cast<const ScriptArray*>(reinterpret_cast<const uint8_t*>(o) + PropertyOffset(p));
@@ -2195,9 +2214,9 @@ std::string EventListWhy(UObject* o) {
     FProperty* p = o ? FindProperty(ClassOf(o), "Available Combat Events") : nullptr;
     if (!p) return "property missing";
     if (PropertyType(p) != "ArrayProperty" || PropertySize(p) != int32_t(sizeof(ScriptArray))) return "not an array";
-    const void* const* slot = reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(p) + kArrayInner);
-    if (!ReadableMem(slot, sizeof(void*)) || !*slot || !ReadableMem(*slot, 0x80)) return "inner property unreadable";
-    if (PropertyType(static_cast<const FProperty*>(*slot)) != "StructProperty") return "inner not a struct";
+    const FProperty* inner = ArrayInner(p);
+    if (!inner) return ArrayInnerWhy(p);
+    if (PropertyType(inner) != "StructProperty") return "inner not a struct";
     const ScriptArray* a = reinterpret_cast<const ScriptArray*>(reinterpret_cast<const uint8_t*>(o) + PropertyOffset(p));
     if (!ReadableMem(a, sizeof *a)) return "array unreadable";
     return "num=" + std::to_string(a->num);
@@ -2225,9 +2244,11 @@ void LogEventHolders(UObject* gi) {
             tierText.c_str(), FindInstances(kGameManagerClass).empty() ? "missing" : "present");
 }
 // A text-like member of the event struct, as a name: the Scenario Name if it has one, else the first text, string or name member.
-std::string EventName(const uint8_t* element, const std::vector<FProperty*>& members) {
+// Members that do not fit in the element's stride (a struct found by name that is not the array's) are skipped.
+std::string EventName(const uint8_t* element, int32_t stride, const std::vector<FProperty*>& members) {
     const FProperty* pick = nullptr;
     for (const FProperty* m : members) {
+        if (PropertyOffset(m) < 0 || PropertySize(m) <= 0 || int64_t(PropertyOffset(m)) + PropertySize(m) > stride) continue;
         const std::string t = PropertyType(m);
         if (t != "TextProperty" && t != "StrProperty" && t != "NameProperty") continue;
         if (!pick) pick = m;
@@ -2241,6 +2262,52 @@ std::string EventName(const uint8_t* element, const std::vector<FProperty*>& mem
     return ReadableMem(at, 16) ? ReadFString(at) : std::string();
 }
 }  // namespace
+
+std::string Adapter::PaintQueueCensus() {
+    static UObject* queue = nullptr;
+    static int32_t queueIndex = -1;
+    static bool membersLogged = false;
+    static uint64_t nextLookMs = 0;
+    if (!queue || !StillValid(queue, queueIndex)) {   // one per process (a game-instance subsystem holds it); found again if not
+        queue = nullptr;
+        const uint64_t now = GetTickCount64();
+        if (now < nextLookMs) return {};
+        nextLookMs = now + 60000;                       // a whole-object scan: at most once a minute while it is missing
+        const std::vector<UObject*> found = FindInstances("VertexPaintDetectionTaskQueue");
+        for (UObject* o : found) if (o && !IsDefaultObject(o)) { queue = o; queueIndex = ObjectIndex(o); break; }
+        if (!queue) return {};
+    }
+    const UObject* cls = reinterpret_cast<const UObject*>(ClassOf(queue));
+    const int32_t size = ParamsSize(reinterpret_cast<const UFunction*>(cls));   // UStruct::PropertiesSize, as for a function
+    const std::vector<FProperty*> props = StructProperties(cls);
+    if (!membersLogged) {
+        membersLogged = true;
+        std::string m;
+        for (const FProperty* p : props) {
+            char at[16];
+            std::snprintf(at, sizeof at, "@0x%X", unsigned(PropertyOffset(p)));
+            m += (m.empty() ? "" : ", ") + PropertyName(p) + ":" + PropertyType(p) + at;
+        }
+        HSM_LOG("paint queue: %s, %d bytes; members: %s", ObjectName(queue).c_str(), size, m.empty() ? "(none)" : m.c_str());
+    }
+    std::string out = " | paint queue:";
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(queue);
+    for (const FProperty* p : props) {
+        if (PropertyType(p) != "MapProperty") continue;
+        const int32_t off = PropertyOffset(p);
+        // FScriptMap begins with its FScriptSparseArray: Data {ptr, Num, Max}, a 0x20-byte TBitArray, FirstFreeIndex,
+        // NumFreeIndices (0x34). Live entries = Num - NumFreeIndices.
+        int32_t num = 0, max = 0, freeCount = 0;
+        if (off < 0 || off + 0x38 > size || !ReadableMem(base + off, 0x38)) continue;
+        std::memcpy(&num, base + off + 0x8, 4); std::memcpy(&max, base + off + 0xC, 4); std::memcpy(&freeCount, base + off + 0x34, 4);
+        const bool sane = num >= 0 && max >= num && max < (1 << 24) && freeCount >= 0 && freeCount <= num;
+        out += " " + PropertyName(p) + " " + (sane ? std::to_string(num - freeCount) : std::string("?"));
+    }
+    int32_t counter = 0;   // the task id, 1..99,999 then back to 1 (AddTask, cmp eax,0x186A0)
+    if (size >= 0x1BC && ReadableMem(base + 0x1B8, 4)) std::memcpy(&counter, base + 0x1B8, 4);
+    out += ", id counter " + std::to_string(counter);
+    return out;
+}
 
 int Adapter::CareerArrayNum(const char* field) {
     UObject* gi = GameInstance();
@@ -2256,6 +2323,24 @@ bool Adapter::GenerateTourneyChampion(int tier) {
     Call c(managers.front(), "Generate Random Characters");
     c.set<int32_t>("Amount of Characters to Spawn", 1).setReal("Equipment Budget", hsm::TourneyChampionBudget(tier))
      .set<bool>("Champion", true).set<uint8_t>("Tier", uint8_t(std::clamp(tier, 0, hsm::kTopRank)));
+    return c.valid() && c.invoke();
+}
+
+bool Adapter::SpawnCareerFoe(const FVector& awayFrom) {
+    UObject* best = nullptr;
+    double bestD = -1;
+    for (UObject* a : FindInstances(kSpawnerClass)) {
+        if (IsGarbage(a) || BeingDestroyed(a)) continue;
+        bool player = true, merc = true;
+        if (!GetBool(a, "Spawn Player", player) || !GetBool(a, "Spawn Mercenary", merc) || player || merc) continue;
+        const FVector v = ActorLocation(a);
+        if (std::fabs(v.x) + std::fabs(v.y) + std::fabs(v.z) <= 1.0) continue;   // destroyed: its root gone
+        const double d = (v.x - awayFrom.x) * (v.x - awayFrom.x) + (v.y - awayFrom.y) * (v.y - awayFrom.y);
+        if (d > bestD) { bestD = d; best = a; }
+    }
+    if (!best) return false;
+    Call c(best, "Spawn Willies");
+    c.set<int32_t>("NPC Amount", 1);
     return c.valid() && c.invoke();
 }
 
@@ -2284,7 +2369,7 @@ std::vector<std::string> Adapter::OfferedFights(bool freshVisit) {
                 m.empty() ? "(struct not found)" : m.c_str());
     }
     for (int32_t i = 0; i < list.num; ++i) {
-        std::string n = EventName(list.data + size_t(i) * size_t(list.stride), members);
+        std::string n = EventName(list.data + size_t(i) * size_t(list.stride), list.stride, members);
         out.push_back(n.empty() ? "Fight " + std::to_string(i + 1) : n);
     }
     return out;
@@ -2711,8 +2796,13 @@ std::vector<UObject*> Adapter::LooseArmor() {
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* o = ObjectAt(i);
         if (!o || IsDefaultObject(o) || IsGarbage(o)) continue;
-        auto it = armorClass.find(ClassOf(o));
-        if (it == armorClass.end()) it = armorClass.emplace(ClassOf(o), IsA(o, master) && ArmorClass(ClassOf(o))).first;
+        UClass* const cls = ClassOf(o);
+        auto it = armorClass.find(cls);
+        if (it == armorClass.end()) {   // #4373: a stale object's class pointer is no class; test it before walking its supers
+            const bool live = LiveClass(cls);
+            if (!live) HSM_LOG("adapter: loose armour scan skipped object %d: its class %p is not a live class", i, static_cast<const void*>(cls));
+            it = armorClass.emplace(cls, live && IsA(o, master) && ArmorClass(cls)).first;
+        }
         if (!it->second || (destroyAware_ && BeingDestroyed(o))) continue;
         Call parent(o, "GetAttachParentActor");
         if (parent.invoke() && !parent.get<UObject*>("ReturnValue")) out.push_back(o);
@@ -3303,9 +3393,13 @@ UObject* Adapter::SpawnAbyssNpc(const FVector& at, int tier) {
     return npc;
 }
 
-UObject* Adapter::SpawnBot(int rank, const FVector& at, double yawDeg, int teamInt) {
+UObject* Adapter::SpawnBot(int rank, const FVector& at, double yawDeg, int teamInt, bool zombie) {
     UClass* gen = FindClass("BP_Generator_Characters_Random_C");
-    UClass* willie = FindClass(kWillieClass);
+    // Zombies off the Abyss (#1349): the Abyss's Spawn NPC, done here: the generator rolls a zombie for the zombie Willie and
+    // the body spawns as it (Abyss_Map_Open_EA.cpp:213-225).
+    UClass* willie = zombie ? FindClass(kZombieClass) : FindClass(kWillieClass);
+    if (zombie && !willie) willie = LoadClassBlocking("/Game/Character/Blueprints/Willie_BP_Zombie.Willie_BP_Zombie_C");
+    if (zombie && !willie) { static bool warned = false; if (!warned) { warned = true; HSM_LOG("adapter: the zombie class could not be loaded; the waves are plain fighters"); } willie = FindClass(kWillieClass); zombie = false; }
     if (!gen || !willie) { HSM_LOG("adapter: bot generator not loaded"); return nullptr; }
     FTransform t; t.translation = at;
     Call begin(statics_, "BeginDeferredActorSpawnFromClass");
@@ -3321,11 +3415,12 @@ UObject* Adapter::SpawnBot(int rank, const FVector& at, double yawDeg, int teamI
     Call make(g, "Generate Character");
     // Faction (build 26568321): 1 is the plain arena fighter, whose gear follows Tier. 0 pins the tier to 0 in the Abyss's
     // game mode, and 4 and 5 are the generator's special kits.
-    make.set<UClass*>("Actor Class", willie).set<uint8_t>("Nationality", 0).set<uint8_t>("Faction", 1).set<uint8_t>("Tier", uint8_t(std::clamp(rank, 0, 7)))
+    make.set<UClass*>("Actor Class", willie).set<uint8_t>("Nationality", 0).set<uint8_t>("Faction", zombie ? 0 : 1).set<uint8_t>("Tier", uint8_t(std::clamp(rank, 0, 7)))
         .set<bool>("Is Mercenary", false).set<bool>("Ignore Budget", false);
     UObject* bot = nullptr;
     if (make.invoke()) {
         SpawnOptions o; o.at = at; o.yawDeg = yawDeg; o.teamInt = teamInt; o.brain = true; o.stockBrain = true; o.bot = true;
+        if (zombie) o.fighterClass = kZombieClass;
         o.passport = make.paramPtr("Character Passport");
         bot = o.passport ? SpawnFighter(o) : nullptr;
     }

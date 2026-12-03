@@ -5,6 +5,7 @@
 // whose attacker is its victim, and one message type decoded as another.
 #include "hsm_owner.h"
 #include "session/hsm_lease.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -169,6 +170,32 @@ static VitalsMsg SomeVitals() {
     return v;
 }
 
+// Rev 56: the owner's Vitals ride in the pose's datagram.
+static void TestPoseCarriesVitals() {
+    PoseMsg m; m.entity = 9; m.epoch = 3; m.rootX = 1.f; m.yawDeg = 90.f;
+    sync::PoseFrame pf{}; pf.tsMs = 1234;
+    m.pose = sync::EncodePose(pf);
+    VitalsMsg v = SomeVitals(); v.epoch = 3;
+    const auto both = Encode(m, &v);
+    CHECK(both.size() == kPoseMsgHeaderBytes + m.pose.size() + kVitalsMsgBytes);
+    CHECK(Encode(v).size() == kVitalsMsgBytes);
+    PoseMsg o; sync::PoseFrame f;
+    CHECK(DecodePoseFrame(both.data(), both.size(), o, f) && o.entity == 9 && f.tsMs == 1234);
+    CHECK(Decode(both.data(), both.size(), o) && o.pose == m.pose);   // the payload alone, not the trailer
+    VitalsMsg ov;
+    CHECK(PoseVitals(both.data(), both.size(), ov) && ov.entity == 9 && ov.health == 77.5f && ov.severed == 0x81);
+    const auto plain = Encode(m);
+    CHECK(DecodePoseFrame(plain.data(), plain.size(), o, f) && !PoseVitals(plain.data(), plain.size(), ov));
+    VitalsMsg other = v; other.entity = 8;   // another fighter's Vitals: refused
+    auto b = Encode(m, &other); CHECK(!DecodePoseEnvelope(b.data(), b.size(), o));
+    other = v; other.epoch = 4;              // another epoch: refused
+    b = Encode(m, &other); CHECK(!DecodePoseEnvelope(b.data(), b.size(), o));
+    b = both; b.pop_back();                  // a cut trailer: refused
+    CHECK(!DecodePoseEnvelope(b.data(), b.size(), o) && !PoseVitals(b.data(), b.size(), ov));
+    b = both; b.push_back(0);                // trailing junk after the Vitals: refused
+    CHECK(!DecodePoseEnvelope(b.data(), b.size(), o));
+}
+
 static void TestVitals() {
     const VitalsMsg v = SomeVitals();
     const auto bytes = Encode(v);
@@ -178,8 +205,20 @@ static void TestVitals() {
     for (size_t i = 0; i < o.partHealth.size(); ++i) CHECK(o.partHealth[i] == v.partHealth[i]);
     CHECK(o.severed == 0x81 && o.dislocated == 0x3);
     CHECK(o.state == (kVitalsStateDowned | kVitalsStateStance | kVitalsStateGiveUp) && o.weaponSkill == 0.75f);
-    CHECK(o.neckHealth == 62.f && o.backHealth == 41.f && o.noiseAgo == 0.3f);
-    CHECK(o.noise == 0.4f && o.light == 0.9f && o.moveDislocation == 35.f && o.exhaustion == 12.f);
+    // Rev 56: half floats, 11 significant bits (0.3, 0.4 and 0.9 are not exact in binary16).
+    auto near = [](float a, float b) { return std::fabs(a - b) <= std::fabs(b) / 1024.f; };
+    CHECK(o.neckHealth == 62.f && o.backHealth == 41.f && near(o.noiseAgo, 0.3f));
+    CHECK(near(o.noise, 0.4f) && near(o.light, 0.9f) && o.moveDislocation == 35.f && o.exhaustion == 12.f);
+    CHECK(bytes.size() == 4 + 3 + 19 * 2 + 8 + 1);
+    {   // range: clamped at +-65504, signs and zero kept, subnormals close
+        VitalsMsg x = v; x.health = 1e9f; x.stamina = -0.f; x.bleeding = -123.456f; x.noise = 1e-6f;
+        const auto b = Encode(x); VitalsMsg y;
+        CHECK(Decode(b.data(), b.size(), y) && y.health == 65504.f && y.stamina == 0.f && near(y.bleeding, -123.456f) && std::fabs(y.noise - 1e-6f) < 6e-8f);
+        for (float f = -70000.f; f < 70000.f; f += 13.37f) {
+            const float r = half::ToFloat(half::FromFloat(f)), want = std::clamp(f, -65504.f, 65504.f);
+            CHECK(std::fabs(r - want) <= std::fabs(want) / 2048.f + 1e-7f);
+        }
+    }
     auto bad = [](VitalsMsg m) { const auto b = Encode(m); VitalsMsg x; return !Decode(b.data(), b.size(), x); };
     VitalsMsg m = v; m.entity = 0; CHECK(bad(m));
     m = v; m.entity = uint8_t(kMaxWillies + 1); CHECK(bad(m));
@@ -255,6 +294,7 @@ int main() {
     TestPoseRejects();
     TestPoseAdmissionAndFrameDecode();
     TestVitals();
+    TestPoseCarriesVitals();
     TestClaims();
     std::printf(g_fail ? "%d FAILED\n" : "all owner protocol tests passed\n", g_fail);
     return g_fail ? 1 : 0;

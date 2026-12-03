@@ -137,8 +137,8 @@ public:
     void Clear() { size_ = 0; head_ = 0; }
     size_t Size() const { return size_; }
     bool Empty() const { return size_ == 0; }
-    T& At(size_t i) { return buf_[(head_ + i) % Cap]; }
-    const T& At(size_t i) const { return buf_[(head_ + i) % Cap]; }
+    T& At(size_t i) { return buf_[Wrap(head_ + i)]; }
+    const T& At(size_t i) const { return buf_[Wrap(head_ + i)]; }
     T& Front() { return At(0); }
     const T& Front() const { return At(0); }
     T& Back() { return At(size_ - 1); }
@@ -175,6 +175,8 @@ public:
     }
 
 private:
+    // head_ < Cap and i <= Cap, so one subtraction wraps (no division for a Cap that is not a power of two).
+    static size_t Wrap(size_t j) { return j >= Cap ? j - Cap : j; }
     std::array<T, Cap> buf_{};
     size_t head_ = 0, size_ = 0;
 };
@@ -188,7 +190,7 @@ public:
     static constexpr size_t kOffsetCap = 512;
     static constexpr size_t kJitterCap = 1024;
 
-    void Reset() { win_.Clear(); late_.Clear(); offset_.reset(); j95_ = 0.0; }
+    void Reset() { win_.Clear(); late_.Clear(); nSorted_ = 0; winMin_ = std::numeric_limits<double>::infinity(); offset_.reset(); j95_ = 0.0; }
     bool HasOffset() const { return offset_.has_value(); }
     double Offset() const { return offset_.value_or(0.0); }
     double J95() const { return j95_; }
@@ -198,25 +200,56 @@ public:
 
     // poseplay.rs Clock::observe(), poseplay.rs:264-283.
     void Observe(double rx, double ts) {
+        // The window's minimum, kept as samples come and go: a rescan only when the sample leaving was the minimum.
+        bool rescan = win_.Size() == kOffsetCap && win_.Front().second == winMin_;   // PushBack overwrites the oldest
         win_.PushBack({ rx, rx - ts });
-        while (win_.Size() > 8 && rx - win_.Front().first > kPlayClockWindowMs) win_.PopFront();
-        double mn = std::numeric_limits<double>::infinity();
-        for (size_t i = 0; i < win_.Size(); ++i) mn = std::min(mn, win_.At(i).second);
+        winMin_ = std::min(winMin_, rx - ts);
+        while (win_.Size() > 8 && rx - win_.Front().first > kPlayClockWindowMs) {
+            rescan = rescan || win_.Front().second == winMin_;
+            win_.PopFront();
+        }
+        if (rescan) {
+            winMin_ = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < win_.Size(); ++i) winMin_ = std::min(winMin_, win_.At(i).second);
+        }
+        const double mn = winMin_;
         offset_ = mn;
+        if (late_.Size() == kJitterCap) SortedErase(late_.Front().second);   // PushBack overwrites the oldest
         late_.PushBack({ rx, rx - ts - mn });
-        while (late_.Size() > 8 && rx - late_.Front().first > kPlayJitterWindowMs) late_.PopFront();
+        SortedInsert(late_.Back().second);
+        while (late_.Size() > 8 && rx - late_.Front().first > kPlayJitterWindowMs) {
+            SortedErase(late_.Front().second);
+            late_.PopFront();
+        }
         const size_t n = late_.Size();
-        std::array<double, kJitterCap> tmp{};
-        for (size_t i = 0; i < n; ++i) tmp[i] = std::max(0.0, late_.At(i).second);
         size_t k = static_cast<size_t>(std::ceil(static_cast<double>(n) * quantile_));
         k = std::clamp<size_t>(k, 1, n) - 1;
-        std::nth_element(tmp.begin(), tmp.begin() + static_cast<long>(k), tmp.begin() + static_cast<long>(n));
-        j95_ = tmp[k];
+        j95_ = sorted_[k];   // the k-th smallest lateness (clamped at 0) in the window
     }
 
 private:
+    // late_'s values, max(0, lateness), kept sorted as late_ changes: the quantile is one read instead of a copy and
+    // nth_element over the whole window (~480 samples at 60 Hz) every pose.
+    void SortedInsert(double v) {
+        v = std::max(0.0, v);
+        const size_t at = static_cast<size_t>(std::upper_bound(sorted_.begin(), sorted_.begin() + static_cast<long>(nSorted_), v) - sorted_.begin());
+        std::copy_backward(sorted_.begin() + static_cast<long>(at), sorted_.begin() + static_cast<long>(nSorted_),
+                           sorted_.begin() + static_cast<long>(nSorted_ + 1));
+        sorted_[at] = v;
+        ++nSorted_;
+    }
+    void SortedErase(double v) {
+        v = std::max(0.0, v);
+        const auto it = std::lower_bound(sorted_.begin(), sorted_.begin() + static_cast<long>(nSorted_), v);
+        if (it == sorted_.begin() + static_cast<long>(nSorted_) || *it != v) return;   // never: every value went in
+        std::copy(it + 1, sorted_.begin() + static_cast<long>(nSorted_), it);
+        --nSorted_;
+    }
     Ring<std::pair<double, double>, kOffsetCap> win_;   // (rx, rx - ts)
     Ring<std::pair<double, double>, kJitterCap> late_;  // (rx, lateness above the offset at that moment)
+    std::array<double, kJitterCap> sorted_{};
+    size_t nSorted_ = 0;
+    double winMin_ = std::numeric_limits<double>::infinity();   // min of win_'s second
     std::optional<double> offset_;
     double j95_ = 0.0;
     double quantile_ = kPlayJitterQuantile;
@@ -228,47 +261,15 @@ inline constexpr size_t kBoneSlots = static_cast<size_t>(kPoseBones);      // 23
 inline constexpr size_t kWeaponSlots = static_cast<size_t>(kPoseWeapons);  // 2
 inline constexpr size_t kTotalSlots = kBoneSlots + kWeaponSlots;           // 25 playback slots (blend_step operates on these)
 
-// Flattened bone+weapon pose/velocity, used only by the blend step (poseplay.rs SLOTS, poseplay.rs:35).
-struct SlotState {
-    std::array<V3, kTotalSlots> pos{};
-    std::array<Q4, kTotalSlots> rot{};
-    std::array<V3, kTotalSlots> vel{};
-    std::array<V3, kTotalSlots> angVel{};
-    std::array<bool, kTotalSlots> present{};  // bones: always true; weapons: WeaponSample::present
+// Slot i of a PoseFrame in place (bones, then weapons), for the blend step, so Sample does not copy every slot out and back.
+struct FrameSlots {
+    PoseFrame& f;
+    V3& Pos(size_t i) const { return i < kBoneSlots ? f.bones[i].pos : f.weapons[i - kBoneSlots].pos; }
+    Q4& Rot(size_t i) const { return i < kBoneSlots ? f.bones[i].rot : f.weapons[i - kBoneSlots].rot; }
+    V3& Vel(size_t i) const { return i < kBoneSlots ? f.bones[i].vel : f.weapons[i - kBoneSlots].vel; }
+    V3& AngVel(size_t i) const { return i < kBoneSlots ? f.bones[i].angVelDeg : f.weapons[i - kBoneSlots].angVelDeg; }
+    bool Present(size_t i) const { return i < kBoneSlots || f.weapons[i - kBoneSlots].present; }
 };
-
-inline void ExtractSlots(const PoseFrame& f, SlotState& s) {
-    for (size_t i = 0; i < kBoneSlots; ++i) {
-        s.pos[i] = f.bones[i].pos;
-        s.rot[i] = f.bones[i].rot;
-        s.vel[i] = f.bones[i].vel;
-        s.angVel[i] = f.bones[i].angVelDeg;
-        s.present[i] = true;
-    }
-    for (size_t w = 0; w < kWeaponSlots; ++w) {
-        const size_t i = kBoneSlots + w;
-        s.pos[i] = f.weapons[w].pos;
-        s.rot[i] = f.weapons[w].rot;
-        s.vel[i] = f.weapons[w].vel;
-        s.angVel[i] = f.weapons[w].angVelDeg;
-        s.present[i] = f.weapons[w].present;
-    }
-}
-inline void WriteBackSlots(const SlotState& s, PoseFrame& f) {
-    for (size_t i = 0; i < kBoneSlots; ++i) {
-        f.bones[i].pos = s.pos[i];
-        f.bones[i].rot = s.rot[i];
-        f.bones[i].vel = s.vel[i];
-        f.bones[i].angVelDeg = s.angVel[i];
-    }
-    for (size_t w = 0; w < kWeaponSlots; ++w) {
-        const size_t i = kBoneSlots + w;
-        f.weapons[w].pos = s.pos[i];
-        f.weapons[w].rot = s.rot[i];
-        f.weapons[w].vel = s.vel[i];
-        f.weapons[w].angVelDeg = s.angVel[i];
-    }
-}
 
 // Blend correction state. poseplay.rs Blend, poseplay.rs:289-301.
 struct BlendState {
@@ -377,9 +378,46 @@ inline void InterpolateFrame(const PoseFrame& a, const PoseFrame& b, double at, 
 
 // Bounded-memory jitter buffer + sampler for one peer's PoseFrame stream. Pure: no engine types,
 // no exceptions, no heap allocation (the frame ring is a fixed-capacity array member).
+// Protocol rev 56 (pose codec v3) sends velocities only for kPoseSendsVel's bodies. The rest are rebuilt from the
+// buffered neighbours: central difference across the frames either side, one-sided at the ends of the buffer, nothing
+// across a gap longer than kPlayRebuildMaxSpanMs (the body keeps the velocity it decoded with, zero).
+inline constexpr double kPlayRebuildMaxSpanMs = 150.0;
+
+namespace ppdetail {
+// World angular velocity (deg/s) that turns qA into qB in `seconds`: qB = dq * qA.
+inline V3 AngVelBetween(const Q4& qA, const Q4& qB, double seconds) {
+    Q4 dq = QNorm(QMul(qB, QConj(qA)));
+    if (dq.w < 0) dq = Q4{ -dq.x, -dq.y, -dq.z, -dq.w };
+    const double s = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+    if (s < 1e-12 || seconds <= 0) return V3{};
+    const double angDeg = 2.0 * std::atan2(s, dq.w) * (180.0 / 3.14159265358979323846);
+    const double k = angDeg / (s * seconds);
+    return V3{ dq.x * k, dq.y * k, dq.z * k };
+}
+// Rebuilds the velocities of `cur`'s bodies that the codec does not send, from `prev` and/or `next` (either may be null).
+inline void RebuildVelocities(const PoseFrame* prev, PoseFrame& cur, const PoseFrame* next) {
+    const double tc = static_cast<double>(cur.tsMs);
+    if (prev && (tc - static_cast<double>(prev->tsMs) <= 0 || tc - static_cast<double>(prev->tsMs) > kPlayRebuildMaxSpanMs)) prev = nullptr;
+    if (next && (static_cast<double>(next->tsMs) - tc <= 0 || static_cast<double>(next->tsMs) - tc > kPlayRebuildMaxSpanMs)) next = nullptr;
+    if (!prev && !next) return;
+    const PoseFrame& a = prev ? *prev : cur;
+    const PoseFrame& b = next ? *next : cur;
+    const double dt = (static_cast<double>(b.tsMs) - static_cast<double>(a.tsMs)) / 1000.0;
+    if (dt <= 0) return;
+    for (int i = 0; i < kPoseBones; ++i) {
+        if (!kPoseHasBody[i] || kPoseSendsVel[i]) continue;
+        cur.bones[i].vel = Scale(Sub(b.bones[i].pos, a.bones[i].pos), 1.0 / dt);
+        cur.bones[i].angVelDeg = AngVelBetween(a.bones[i].rot, b.bones[i].rot, dt);
+    }
+}
+}  // namespace ppdetail
+
 class PosePlayer {
 public:
     PosePlayer() { Reset(); }
+
+    // On for frames from the wire (pose codec v3): rebuild the velocities it does not carry. Off: frames keep theirs.
+    void SetRebuildVelocities(bool on) { rebuildVel_ = on; }
 
     // Buffers `f` (sender clock f.tsMs) as received at local time rxMs. Returns false for an exact
     // duplicate (a buffered frame with the same tsMs) or a frame at/before the already-sampled
@@ -428,6 +466,7 @@ public:
             }
             frames_.InsertAt(pos, f);
         }
+        if (rebuildVel_) RebuildAround(f.tsMs);
         UpdateDelay();
         return true;
     }
@@ -448,18 +487,15 @@ public:
         const double at = pt + lead;
         const double senderNow = now - offset;
 
-        PoseFrame raw{};
+        PoseFrame& raw = target;   // written only past the early return above, as before
+        raw = PoseFrame{};
         ppdetail::Mode mode;
         double dtPastNewest = 0.0;
         SampleFramesInto(at, senderNow, lead, raw, mode, dtPastNewest);
 
-        ppdetail::SlotState slots;
-        ppdetail::ExtractSlots(raw, slots);
-        BlendStep(slots, mode == ppdetail::Mode::Stale, mode == ppdetail::Mode::Interp, at, lead);
-        ppdetail::WriteBackSlots(slots, raw);
+        BlendStep(ppdetail::FrameSlots{raw}, mode == ppdetail::Mode::Stale, mode == ppdetail::Mode::Interp, at, lead);
 
         raw.tsMs = static_cast<uint32_t>(std::llround(std::clamp(at, 0.0, static_cast<double>(std::numeric_limits<uint32_t>::max()))));
-        target = raw;
         if (info) {
             info->extrapolated = (mode == ppdetail::Mode::Extrap);
             info->stale = (mode == ppdetail::Mode::Stale);
@@ -496,6 +532,16 @@ public:
     size_t size() const { return frames_.Size(); }
 
 private:
+    void RebuildAround(uint32_t tsMs) {
+        size_t at = frames_.Size();
+        for (size_t i = 0; i < frames_.Size(); ++i)
+            if (frames_.At(i).tsMs == tsMs) { at = i; break; }
+        if (at == frames_.Size()) return;
+        const size_t lo = at > 0 ? at - 1 : 0, hi = std::min(at + 1, frames_.Size() - 1);
+        for (size_t j = lo; j <= hi; ++j)
+            ppdetail::RebuildVelocities(j > 0 ? &frames_.At(j - 1) : nullptr, frames_.At(j), j + 1 < frames_.Size() ? &frames_.At(j + 1) : nullptr);
+    }
+
     double margin_ = kPlayDelayMarginMs;
     using FrameRing = ppdetail::Ring<PoseFrame, kPlayKeepFrames>;
 
@@ -572,41 +618,56 @@ private:
 
     // Correction blending: a late frame that changed the trajectory shown while extrapolating or
     // holding becomes a decaying offset instead of a pop. poseplay.rs blend_step(), poseplay.rs:508-557.
-    void BlendStep(ppdetail::SlotState& s, bool isStale, bool isInterp, double at, double leadMs) {
+    void BlendStep(const ppdetail::FrameSlots& s, bool isStale, bool isInterp, double at, double leadMs) {
         const double newestTs = static_cast<double>(frames_.Back().tsMs);
         const uint32_t cutNow = cutCounter_;
-        const ppdetail::BlendState prev = blend_;
+        // The previous step's state is read in place (slot i before slot i is overwritten), not copied.
+        ppdetail::BlendState& prev = blend_;
+        const bool prevValid = blend_.valid;
         blend_.valid = false;
         if (isStale) return;  // blend is dropped across a stale gap, poseplay.rs:512
 
-        std::array<V3, ppdetail::kTotalSlots> off{};
-        std::array<Q4, ppdetail::kTotalSlots> qoff{};
-        qoff.fill(Q4{ 0.0, 0.0, 0.0, 1.0 });
-        if (prev.valid && prev.cut == cutNow) {
+        std::array<V3, ppdetail::kTotalSlots>& off = blend_.offPos;
+        std::array<Q4, ppdetail::kTotalSlots>& qoff = blend_.offRot;
+        if (prevValid && prev.cut == cutNow) {
             const double dt = std::max(at - prev.at, 0.0);
             const double k = std::exp(-dt / kPlayBlendTauMs);
             const bool jump = !prev.prevInterp && newestTs > prev.newestTs && (prev.at - prev.lead - prev.newestTs) > kPlayV2ExtrapOkMs;
             for (size_t i = 0; i < ppdetail::kTotalSlots; ++i) {
-                if (!(s.present[i] && prev.mask[i])) continue;
+                const V3 offWas = prev.offPos[i];
+                const Q4 qoffWas = prev.offRot[i];
+                off[i] = V3{};
+                qoff[i] = Q4{ 0.0, 0.0, 0.0, 1.0 };
+                if (!(s.Present(i) && prev.mask[i])) continue;
                 if (jump) {
-                    const V3 d = ppdetail::Sub(ppdetail::Add(prev.shownPos[i], ppdetail::Scale(prev.rawVelLin[i], dt / 1000.0)), s.pos[i]);
+                    const V3 d = ppdetail::Sub(ppdetail::Add(prev.shownPos[i], ppdetail::Scale(prev.rawVelLin[i], dt / 1000.0)), s.Pos(i));
                     if (ppdetail::Len3(d) > kPlayBlendMaxUu) continue;
                     off[i] = d;
-                    qoff[i] = ppdetail::QNorm(ppdetail::QMul(prev.shownRot[i], ppdetail::QConj(s.rot[i])));
+                    qoff[i] = ppdetail::QNorm(ppdetail::QMul(prev.shownRot[i], ppdetail::QConj(s.Rot(i))));
                 } else {
-                    off[i] = ppdetail::Scale(prev.offPos[i], k);
-                    qoff[i] = ppdetail::Nlerp(Q4{ 0.0, 0.0, 0.0, 1.0 }, prev.offRot[i], k);
+                    off[i] = ppdetail::Scale(offWas, k);
+                    qoff[i] = ppdetail::Nlerp(Q4{ 0.0, 0.0, 0.0, 1.0 }, qoffWas, k);
                 }
             }
+        } else {
+            off.fill(V3{});
+            qoff.fill(Q4{ 0.0, 0.0, 0.0, 1.0 });
         }
 
-        const std::array<V3, ppdetail::kTotalSlots> rawVelLin = s.vel;
-        const std::array<V3, ppdetail::kTotalSlots> rawVelAng = s.angVel;
         for (size_t i = 0; i < ppdetail::kTotalSlots; ++i) {
-            if (!s.present[i]) continue;
-            s.pos[i] = ppdetail::Add(s.pos[i], off[i]);
-            s.vel[i] = ppdetail::Sub(s.vel[i], ppdetail::Scale(off[i], 1000.0 / kPlayBlendTauMs));
-            if (qoff[i].w < 0.999999) s.rot[i] = ppdetail::QNorm(ppdetail::QMul(qoff[i], s.rot[i]));
+            blend_.rawVelLin[i] = s.Vel(i);
+            blend_.rawVelAng[i] = s.AngVel(i);
+            const bool present = s.Present(i);
+            blend_.mask[i] = present;
+            if (present) {
+                V3& pos = s.Pos(i);
+                Q4& rot = s.Rot(i);
+                pos = ppdetail::Add(pos, off[i]);
+                s.Vel(i) = ppdetail::Sub(s.Vel(i), ppdetail::Scale(off[i], 1000.0 / kPlayBlendTauMs));
+                if (qoff[i].w < 0.999999) rot = ppdetail::QNorm(ppdetail::QMul(qoff[i], rot));
+            }
+            blend_.shownPos[i] = s.Pos(i);
+            blend_.shownRot[i] = s.Rot(i);
         }
 
         blend_.valid = true;
@@ -615,13 +676,6 @@ private:
         blend_.newestTs = newestTs;
         blend_.cut = cutNow;
         blend_.prevInterp = isInterp;
-        blend_.mask = s.present;
-        blend_.shownPos = s.pos;
-        blend_.shownRot = s.rot;
-        blend_.rawVelLin = rawVelLin;
-        blend_.rawVelAng = rawVelAng;
-        blend_.offPos = off;
-        blend_.offRot = qoff;
     }
 
     FrameRing frames_;
@@ -629,6 +683,7 @@ private:
     double delay_ = kPlayDelayStartMs;
     uint32_t cutCounter_ = 0;
     bool cutPending_ = true;
+    bool rebuildVel_ = false;
     bool havePt_ = false;
     double pt_ = 0.0;
     ppdetail::BlendState blend_;

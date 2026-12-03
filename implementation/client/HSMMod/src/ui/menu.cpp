@@ -173,7 +173,7 @@ struct State {
     Panel pill, pillFrame;
     // Not in a lobby: HOST on the left, the browser on the right. In one: players and chat left, the tabs right.
     Box mainRow, idleLeft, inLeft, idleRight, inRight, settingsView;
-    HostView hostFriends, hostPublic;
+    HostView hostFriends, hostPublic, hostSolo;
     Flat refresh, invite, readyUp, balance, shuffle, leave, close, settingsOpen;   // shuffle: SHUFFLE NOW (Lobby::ShuffleTeamsNow); close: the footer's bottom-left button (FooterFor)
     std::array<Flat, 1 + kWeaponTypeCount> weaponChips;   // the Weapons row's ticks: Any, then the game's types 1..7 (SettingRow::chips)
     std::array<Box, 2> weaponChipRows;
@@ -190,6 +190,10 @@ struct State {
     std::array<Flat, kSectionCount> subTabs;   // RULES: MATCH | COMBAT | TEAMS | GEAR | WORLD, the ones the mode has rows in
     Box subTabRow;
     LobbySection rulesTab = LobbySection::Match;
+    std::array<Flat, kModeSectionCount> modeTabs;   // MODE: VERSUS | TEAMS | PARTY | CO-OP (#4398), as RULES has its sub-tabs
+    std::array<Grid, kModeSectionCount> modeGrids;
+    ModeSection modeTab = ModeSection::Versus;
+    int modePicked = -2;                     // the picked card last drawn: a new pick (the host's too) opens its sub-tab
     std::array<Box, kSectionCount> sections;
     Text noMaps;
     bool settingsShown = false;
@@ -224,9 +228,11 @@ struct State {
     NameRow lobbyName;                       // the host's lobby name row in the lobby (SET / CLEAR); only the host sees it
     NameRow nickname;                        // SETTINGS: the nickname the other players see instead of the Steam name
     Flat hideToggle;                         // SETTINGS: HIDE PLAYER NAMES: ON/OFF
+    Flat joinSoundToggle;                    // SETTINGS: JOIN SOUND: ON/OFF (join_sound, #4435)
     Text hideNote;
     Flat myRegion;                           // SETTINGS: MY REGION: AUTO (NA EAST); steps Auto, NA East ... (Session::SetRegionPick); without the lists
     Flat myRegionPlate, lookPlate;           // SETTINGS: MY REGION and MENU LOOK as dropdowns (the buttons are then not made)
+    Flat hudSizePlate, hudSizeToggle;        // SETTINGS: HUD SIZE as a list, or a button stepping it (no list layer)
     Text myRegionNote;
     Box chatBox;                             // the lobby chat: CHAT, the last lines, the text box and SEND (only in a lobby)
     Box chatScroll;
@@ -480,13 +486,14 @@ void BuildChat(Box& left) {
     g.chatBox.Show(false);
 }
 
-// Not in a lobby, left: the two ways to host, big, and what comes next.
+// Not in a lobby, left: the three ways to host, big, and what comes next.
 void BuildIdleLeft() {
     Box& col = g.idleLeft;
     Section(col, "HOST A LOBBY", 0);
     g.hostFriends = MakeHost("HOST FOR FRIENDS", "Friends join through Steam or your invite. It is not listed for anyone else.");
     g.hostPublic = MakeHost("HOST PUBLIC", "Listed in the public lobbies for anyone with the mod.");
-    for (HostView* h : {&g.hostFriends, &g.hostPublic})
+    g.hostSolo = MakeHost("PLAY SOLO", "Just you, with every mode and map. Nobody can find it; an invite still lets a friend in.");   // #1349
+    for (HostView* h : {&g.hostFriends, &g.hostPublic, &g.hostSolo})
         if (h->card) AddToVerticalBox(col, h->card.button, 10).Align(HAlign::Fill, VAlign::Fill);
     g.idleHint = NewText("Host a lobby or join one to choose the mode and the map.", style::type::kBody, style::kMenuDim);
     if (g.idleHint) { g.idleHint.Wrap(true); AddToVerticalBox(col, g.idleHint, 18); }
@@ -789,17 +796,20 @@ void BuildPassword(Canvas& root) {
     g.pw.Show(false);
 }
 
-// MODE tab: the cards two to a row, in their groups (VERSUS, CO-OP).
+// MODE tab: the sub-tabs (VERSUS, TEAMS, PARTY, CO-OP; #4398), and the chosen one's cards, two to a row. Every card is made
+// here, in its sub-tab's grid, and Draw shows the chosen sub-tab's.
 void BuildModeTab(Box& page) {
-    Grid versus = g.kit.MakeGrid(), coop = g.kit.MakeGrid();
-    if (!versus || !coop) return;
-    Section(page, "VERSUS", 0);
-    versus.SlotPadding({4, 4, 4, 4});
-    AddToVerticalBox(page, versus, 6);
-    Section(page, "CO-OP", 16);
-    coop.SlotPadding({4, 4, 4, 4});
-    AddToVerticalBox(page, coop, 6);
-    int32_t at[2] = {0, 0};
+    Box tabRow = g.kit.MakeRow();
+    if (tabRow) AddToVerticalBox(page, tabRow, 0);
+    for (size_t sct = 0; sct < kModeSectionCount; ++sct) {
+        g.modeTabs[sct] = MakeFlat(ModeSectionName(ModeSection(sct)), style::type::kBody, {14, 6, 14, 6});
+        if (tabRow) AddFlatH(tabRow, g.modeTabs[sct], 8);
+        g.modeGrids[sct] = g.kit.MakeGrid();
+        if (!g.modeGrids[sct]) continue;
+        g.modeGrids[sct].SlotPadding({4, 4, 4, 4});
+        AddToVerticalBox(page, g.modeGrids[sct], sct == 0 ? 10 : 0);
+    }
+    std::array<int32_t, kModeSectionCount> at{};
     for (size_t i = 0; i < kModeCardCount; ++i) {
         ModeView v;
         Box body = g.kit.MakeColumn();
@@ -809,10 +819,10 @@ void BuildModeTab(Box& page) {
             AddToVerticalBox(body, v.name, 0); AddToVerticalBox(body, v.blurb, 4);
             v.card = MakeCard(body, {14, 10, 14, 12});
         }
-        const int grp = ModeGroupAt(i) == ModeGroup::Coop ? 1 : 0;
-        Grid& grid = grp ? coop : versus;
-        if (v.card) grid.Add(v.card.button, at[grp] / 2, at[grp] % 2).Align(HAlign::Fill, VAlign::Fill);
-        ++at[grp];
+        const size_t sct = size_t(ModeSectionAt(i));
+        Grid& grid = g.modeGrids[sct];
+        if (v.card && grid) grid.Add(v.card.button, at[sct] / 2, at[sct] % 2).Align(HAlign::Fill, VAlign::Fill);
+        ++at[sct];
         g.modes.push_back(v);                   // kept even if empty: g.modes[i] is the scene's modes[i]
     }
 }
@@ -1231,6 +1241,16 @@ void BuildSettingsView(Box& col) {
     AddFlat(col, g.hideToggle, 8);
     g.hideNote = NewText("On your screen only. For streams and clips.", style::type::kHint, style::kMenuDim);
     if (g.hideNote) { g.hideNote.Wrap(true); AddToVerticalBox(col, g.hideNote, 8); }
+    // JOIN SOUND: the sound when a player joins your lobby (#4435); it was only in HSMMod.ini.
+    Section(col, "JOIN SOUND", 28);
+    g.joinSoundToggle = MakeFlat("JOIN SOUND: ON", style::type::kRow);
+    AddFlat(col, g.joinSoundToggle, 8);
+    if (Text note = NewText("A sound when a player joins your lobby.", style::type::kHint, style::kMenuDim)) { note.Wrap(true); AddToVerticalBox(col, note, 8); }
+    // HUD SIZE (#4235): the match HUD, chat, notices and fighter card bigger or smaller; used at once.
+    Section(col, "HUD SIZE", 28);
+    if (g.drops) g.hudSizePlate = AddPlate(col, 8);
+    if (!g.hudSizePlate.card) { g.hudSizeToggle = MakeFlat("HUD SIZE: 100%", style::type::kRow); AddFlat(col, g.hudSizeToggle, 8); }
+    if (Text note = NewText("The match HUD, the chat, the notices and the fighter card.", style::type::kHint, style::kMenuDim)) { note.Wrap(true); AddToVerticalBox(col, note, 8); }
     // MENU LOOK: the game's own art (the default), dark, or the earlier look. The widgets are built once, so it takes effect at the next start.
     Section(col, "MENU LOOK", 28);
     g.look = style::CurrentMenuLook();
@@ -1433,6 +1453,7 @@ LobbyLocal Local(game::Lobby& lobby, const std::vector<JoinedBuild>& joined) {
     l.phase = PhaseOf(lobby.state());
     l.host = lobby.IsHost();
     l.publicLobby = lobby.type() == steam::LobbyType::Public;
+    l.soloLobby = lobby.type() == steam::LobbyType::Private;
     l.myName = steam::PersonaName(steam::MySteamId());
     l.status = lobby.status();
     l.version = game::kModVersion;
@@ -1581,7 +1602,7 @@ void Draw(const LobbyScene& s) {
     g.leave.card.button.Show(foot.leave);
     g.invite.card.button.Show(foot.invite);
 
-    for (HostView* h : {&g.hostFriends, &g.hostPublic}) Live(h->card, s.idle);
+    for (HostView* h : {&g.hostFriends, &g.hostPublic, &g.hostSolo}) Live(h->card, s.idle);
     g.idleHint.Show(!s.in);
     Live(g.refresh.card, s.idle);
     for (size_t i = 0; i < g.chips.size(); ++i) {
@@ -1650,6 +1671,17 @@ void Draw(const LobbyScene& s) {
         v.blurb.Set(m.hint.empty() ? m.description : m.description + "\n" + m.hint);   // a card the player count rules out says why
         v.card.selected = m.selected;
         Dimmed(v.card, m.enabled);         // a click on a card the player cannot use says why (HandleClicks)
+    }
+    {   // MODE: the sub-tabs; a new pick (mine or the host's) opens the picked mode's
+        int picked = -1;
+        for (size_t i = 0; i < s.modes.size(); ++i) if (s.modes[i].selected) picked = int(i);
+        if (picked != g.modePicked) { g.modePicked = picked; if (picked >= 0) g.modeTab = s.modes[size_t(picked)].section; }
+        for (size_t sct = 0; sct < kModeSectionCount; ++sct) {
+            const bool on = ModeSection(sct) == g.modeTab;
+            Flat& t = g.modeTabs[sct];
+            if (t.card) { t.card.selected = on; t.label.Color(on ? style::kMenuOnPicked : style::kMenuText); }
+            if (g.modeGrids[sct]) g.modeGrids[sct].Show(on);
+        }
     }
     const std::vector<LobbySection> subs = RulesTabs(s);   // RULES: a sub-tab for each section the mode has rows in
     g.rulesTab = ClampRulesTab(subs, g.rulesTab);
@@ -2330,6 +2362,11 @@ void HandleClicks(Session& session) {
     g.hideToggle.label.Color(hide ? style::kMenuOnPicked : style::kMenuText);
     g.hideToggle.card.selected = hide;
     if (act(Clicked(g.hideToggle.card), g.settingsShown)) session.SetHideNames(!hide);
+    const bool joinSound = session.JoinSound();
+    g.joinSoundToggle.label.Set(joinSound ? "JOIN SOUND: ON" : "JOIN SOUND: OFF");
+    g.joinSoundToggle.label.Color(joinSound ? style::kMenuOnPicked : style::kMenuText);
+    g.joinSoundToggle.card.selected = joinSound;
+    if (act(Clicked(g.joinSoundToggle.card), g.settingsShown)) session.SetJoinSound(!joinSound);
     if (act(Clicked(g.myRegion.card), g.settingsShown)) session.SetRegionPick(NextRegion(session.RegionPick()));
     if (g.myRegionPlate.card) {                     // MY REGION: Auto and the six regions in a list
         const uint32_t owner = dropdown_owner::kMyRegion;
@@ -2346,6 +2383,18 @@ void HandleClicks(Session& session) {
             HSM_LOG("ui: menu look set to %s for the next start%s", UiStyleName(g.look), g.lookSaved ? "" : " (HSMMod.ini could not be written)");
         };
         if (g.lookToggle.card && act(Clicked(g.lookToggle.card), g.settingsShown)) setLook(style::NextMenuLook(g.look));
+        auto setHudSize = [](int pct) { SetHudSize(pct, "ui"); };   // HUD SIZE: live, and kept in HSMMod.ini
+        if (g.hudSizeToggle.card && act(Clicked(g.hudSizeToggle.card), g.settingsShown))
+            setHudSize(style::HudSizePicked((style::HudSizeChoiceAt(style::HudSize()) + 1) % style::kHudSizeCount));
+        g.hudSizeToggle.label.Set("HUD SIZE: " + style::HudSizeName(style::HudSize()));
+        if (g.hudSizePlate.card) {
+            const uint32_t owner = dropdown_owner::kHudSize;
+            if (act(Clicked(g.hudSizePlate.card), g.settingsShown))
+                g.drops.Open(owner, "HUD SIZE", g.hudSizePlate.card.button, style::HudSizeChoices(), style::HudSizeChoiceAt(style::HudSize()));
+            size_t pick = 0;
+            if (g.drops.TakePick(owner, pick) && g.settingsShown) setHudSize(style::HudSizePicked(pick));
+            PaintPlate(g.hudSizePlate, style::HudSizeName(style::HudSize()), g.drops.IsOpen(owner), true);
+        }
         if (g.lookPlate.card) {                     // MENU LOOK: the three looks in a list
             const uint32_t owner = dropdown_owner::kMenuLook;
             if (act(Clicked(g.lookPlate.card), g.settingsShown))
@@ -2519,6 +2568,7 @@ void HandleClicks(Session& session) {
     // Not in a lobby: hosting, the browser and its filters.
     if (act(Clicked(g.hostFriends.card), s.idle)) lobby.Host(steam::LobbyType::FriendsOnly);
     if (act(Clicked(g.hostPublic.card), s.idle)) lobby.Host(steam::LobbyType::Public);
+    if (act(Clicked(g.hostSolo.card), s.idle)) lobby.Host(steam::LobbyType::Private);   // #1349: single player with the mod's modes
     if (act(Clicked(g.refresh.card), s.idle)) lobby.RefreshList();
     auto setFilter = [&](const BrowserFilter& next) {
         const LobbyDistance was = DistanceFor(g.filter);
@@ -2551,6 +2601,8 @@ void HandleClicks(Session& session) {
     for (size_t i = 0; i < kTabCount; ++i) if (act(Clicked(g.tabs[i].card), s.in && TabShown(i, ClassesTabShown(s)))) { g.tab = i; g.classShown = false; }
     for (size_t sct = 0; sct < kSectionCount; ++sct)   // RULES: the sub-tabs
         if (act(Clicked(g.subTabs[sct].card), s.in && g.tab == kRulesTab && !g.settingsShown && !g.classShown)) g.rulesTab = LobbySection(sct);
+    for (size_t sct = 0; sct < kModeSectionCount; ++sct)   // MODE: the sub-tabs
+        if (act(Clicked(g.modeTabs[sct].card), s.in && g.tab == kModeTab && !g.settingsShown && !g.classShown)) g.modeTab = ModeSection(sct);
 
     MatchConfig c = lobby.config();
     int teams = PicksTeams(c.format) ? TeamCount(c.format, c.teams) : 0;
@@ -2683,12 +2735,12 @@ void HandleClicks(Session& session) {
     // Paint after the polls (a card's Hovered() is the one its Clicked() just saw).
     for (Flat& f : g.weaponChips) Paint(f.card);
     for (Flat* f : {&g.refresh, &g.invite, &g.readyUp, &g.balance, &g.shuffle, &g.leave, &g.close, &g.settingsOpen, &g.reportOpen,
-                    &g.reportSend, &g.reportCancel, &g.chatSend, &g.helpToggle, &g.lookToggle, &g.updateNow, &g.hideToggle, &g.myRegion, &g.myRegionPlate, &g.lookPlate}) Paint(f->card);
+                    &g.reportSend, &g.reportCancel, &g.chatSend, &g.helpToggle, &g.lookToggle, &g.updateNow, &g.hideToggle, &g.joinSoundToggle, &g.myRegion, &g.myRegionPlate, &g.lookPlate, &g.hudSizeToggle}) Paint(f->card);
     for (Flat& f : g.subTabs) Paint(f.card);
     for (Flat& f : g.gearTierChips) Paint(f.card);
     for (Flat& f : g.startTierChips) Paint(f.card);
     for (Flat& f : g.chips) Paint(f.card);
-    for (HostView* h : {&g.hostFriends, &g.hostPublic}) Paint(h->card);
+    for (HostView* h : {&g.hostFriends, &g.hostPublic, &g.hostSolo}) Paint(h->card);
     for (BrowserView& v : g.rows) Paint(v.card);
     for (MemberView& v : g.members) Paint(v.card);
     for (ModeView& v : g.modes) Paint(v.card);

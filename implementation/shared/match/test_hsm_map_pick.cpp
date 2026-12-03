@@ -27,7 +27,7 @@ int main() {
         for (const MapRow& r : MapRows(f, "")) CHECK(!r.shown || r.selected || MapAt(r.index).pick);
     }
     CHECK(EffectiveMap(Format::FreeForAll, "Abyss_Map_Open_EA") != size_t(FindMap("Abyss_Map_Open_EA") - kMaps));
-    CHECK(EffectiveMap(Format::Zombies, "Map_Arena_Yard") == size_t(FindMap("Abyss_Map_Open_EA") - kMaps));
+    CHECK(EffectiveMap(Format::Zombies, "Map_Arena_Yard") == size_t(FindMap("Map_Arena_Yard") - kMaps));
     if (!g_fail) std::printf("test_hsm_map_pick: all passed\n");
     return g_fail ? 1 : 0;
 }

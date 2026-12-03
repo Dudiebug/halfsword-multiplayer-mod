@@ -58,6 +58,7 @@ public:
         const char* fighterClass = nullptr;           // nullptr = the stock Willie_BP_C; else the actor class to spawn as (match/hsm_fighter_class.h: the Zombies format's bots)
         bool careerBody = false;                      // keep the body the passport carries (a career's injuries, session/hsm_career.h CareerBodyAtSpawn); off: the fighter starts whole
         bool bare = false;                            // no equipment at all on this body (a role's: Hide and Seek's hiders), as SetBare does for every body
+        bool noArmour = false;                        // no armour on this body, its weapons kept (a role's: the Giants, match/hsm_roles.h)
     };
     ue::UObject* SpawnFighter(const SpawnOptions& o);
     void KeepRemoteFighter(ue::UObject* willie, float yawDeg, float pitchDeg);   // per tick on the host
@@ -403,7 +404,7 @@ public:
     ue::UObject* RespawnLocalPlayer(const SpawnOptions& o);
     // Host: a stock NPC fighter with a passport from the game's random generator (Enum_Ranks tier 0..7).
     ue::UObject* SpawnAbyssNpc(const ue::FVector& at, int tier);   // the Abyss level's own enemy spawner at Enum_Ranks `tier`; null elsewhere
-    ue::UObject* SpawnBot(int rank, const ue::FVector& at, double yawDeg, int teamInt);
+    ue::UObject* SpawnBot(int rank, const ue::FVector& at, double yawDeg, int teamInt, bool zombie = false);   // zombie: the zombie Willie (Zombies off the Abyss)
     int DropHeldWeapons(ue::UObject* willie);   // real weapons out of both hands, as a dropped weapon leaves; fists stay
     // The Willie's own passport serialized like ExportPassport (bots are relayed as blobs too).
     bool ExportPassportOf(ue::UObject* willie, std::vector<uint8_t>& out);
@@ -464,9 +465,17 @@ public:
     int CareerGameMode();                                     // GI "Current Game Mode enum", -1 unreadable
     int CareerCombatMode();                                   // GI "Current Combat Mode", -1 unreadable
     bool SkipTimeStep();                                      // GI "Skip Time Event" at no price: the time of day one step on
+    // Crash family E1 (exe+0x4A872B7, KNOWN_ISSUES): the vertex-paint plugin's task queue as " | paint queue: <map> N, ...,
+    // id counter C" for the census line; "" when the queue is not there. Read only. The first call logs the queue's members.
+    std::string PaintQueueCensus();
     int CareerArrayNum(const char* field);                    // the length of a GI array (e.g. "Available Combatants"), -1 unreadable
     // A Tourney's final round: the level's game manager generates the champion into Available Combatants (UI_NextFIght NF:97).
     bool GenerateTourneyChampion(int tier);
+    // Scale fights (shared/session/hsm_coop_foes.h): one more career opponent from the level's own foe spawner, the way the stock
+    // spawn brings one (BP_SpawnerPoint_Willies Spawn Willies: drawn from Available Combatants, Team Int 2, Enemy Count + 1).
+    // Only a kept spawner that spawns neither the player nor a mercenary; the farthest from `awayFrom`. One a frame per spawner
+    // (its Delay(0)). False when the level has no such spawner or the call failed.
+    bool SpawnCareerFoe(const ue::FVector& awayFrom);
 
 private:
     struct Parked {
@@ -503,6 +512,7 @@ private:
     bool CopyPassport(ue::UObject* willie, const SpawnOptions& o, double& height);
     void ApplyBuild(ue::UObject* willie, ue::FProperty* passport, bool bot, double roleWeight);
     void StripEquipment(ue::UObject* willie, ue::FProperty* passport);
+    void StripArmour(ue::UObject* willie, ue::FProperty* passport);   // the passport's armour map alone (a Giant)
     void WholeBody(uint8_t* passport, bool heal);   // a passport value's saved blood dropped and, with heal, its body made whole
     struct ClassKick { ue::UObject* who; int32_t index; double kick; double atMs; };
     std::vector<ClassKick> classKicks_;

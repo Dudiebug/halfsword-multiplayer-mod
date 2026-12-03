@@ -194,7 +194,9 @@ inline int CareerBlockState(const uint8_t* d, size_t n) {
 // check them: a career carries far more than a passport (CheckPassportSave is the one for peers' bytes). They are walked
 // for one thing, the career block (CareerBlockState): a save written outside Play Mode 0 has none, and passing it would
 // replace the career with a file that holds no career ("no career block"). A walk that cannot follow the tags does not refuse.
-constexpr size_t kMaxCareerSaveBytes = size_t(32) << 20;
+// The size cap only refuses garbage: careers grow 0.3-0.8 MB a fight (the game's own save), and 32 MB refused every save of a
+// long career after it (a 0.8.3 player's 33.5 MB career: "the game's file is refused (size)" at each Tavern visit, progress lost).
+constexpr size_t kMaxCareerSaveBytes = size_t(256) << 20;
 inline bool CheckCareerSave(const uint8_t* d, size_t n, std::string* why = nullptr, size_t maxBytes = kMaxCareerSaveBytes) {
     auto fail = [why](const char* w) { if (why) *why = w; return false; };
     if (!d || n < 64 || n > maxBytes) return fail("size");

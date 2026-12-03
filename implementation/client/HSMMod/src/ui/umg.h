@@ -81,7 +81,8 @@ public:
     void Show(bool on);                       // on: the visibility it was made with; off: Collapsed
     void Visibility(Vis v);
     void Opacity(float a);                    // render opacity, children included
-    void Scale(float s);                      // render scale about the centre
+    void Scale(float s);                      // render scale about the pivot (the centre unless Pivot moved it)
+    void Pivot(Vec2 p);                       // the render transform's pivot, 0..1 of the widget's own size
     void Enabled(bool on);
 protected:
     friend class Kit;
@@ -93,6 +94,7 @@ protected:
     Sent<uint8_t> vis_;
     Sent<float> opacity_;
     Sent<Vec2> scaleSent_;
+    Sent<Vec2> pivotSent_;
     Sent<uint8_t> enabled_;
 };
 

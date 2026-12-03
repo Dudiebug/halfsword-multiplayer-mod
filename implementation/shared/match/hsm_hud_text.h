@@ -352,6 +352,11 @@ inline std::string HideSeekLine(const MatchInfo& m, uint8_t myEntity) {
     if (m.fuseLeftMs) return std::string(seeker ? "WAIT " : hider ? "HIDE " : "HIDING ") + Seconds(m.fuseLeftMs) + " s";
     return seeker ? "SEEK" : hider ? "STAY HIDDEN" : "SEEKING";
 }
+// One Crossbow's Head start (#776): "WAIT 4 s" for the crossbow's holder, "RUN 4 s" for the others, while it runs.
+inline std::string HeadStartLine(const MatchInfo& m, uint8_t myEntity) {
+    if (!IsOneCrossbow(Format(m.format)) || !CombatPhase(MatchPhase(m.phase)) || !m.tagIt || !m.fuseLeftMs) return {};
+    return std::string(m.tagIt == myEntity ? "WAIT " : "RUN ") + Seconds(m.fuseLeftMs) + " s";
+}
 // Crypts (#3199): the gather pill on this machine, from the host's clock and what its player is doing. Empty with no gather.
 // Looting: "CRYPTS 12:34 - gather your kit"; after a death, an exit or a late join: "Kit kept, waiting 4:10"; while the
 // last kits come in: "Battle starting". Together (one shared crypt): "CRYPTS 12:34 - loot together, then fight in

@@ -76,6 +76,7 @@
 #include "match/hsm_emoji.h"
 #include "match/hsm_fighter_class.h"
 #include "match/hsm_bench_pawn.h"
+#include "session/hsm_presence.h"
 #include "match/hsm_bot_watchdog.h"
 #include "match/hsm_foreign_purge.h"
 #include "match/hsm_giveup_action.h"
@@ -100,6 +101,7 @@
 #include "match/hsm_strip.h"
 #include "match/hsm_kept_kit.h"
 #include "net/report_client.h"
+#include "net/discord_presence.h"
 #include "net/update_check.h"
 #include "net/steam_transport.h"
 #include "net/transport.h"
@@ -121,6 +123,7 @@
 #include <tuple>
 #include "session/hsm_build.h"
 #include "session/hsm_career.h"
+#include "session/hsm_coop_foes.h"
 #include "session/hsm_combat.h"
 #include "session/hsm_gvas.h"
 #include "session/hsm_director.h"
@@ -179,6 +182,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <deque>
 #include <atomic>
@@ -1541,7 +1545,7 @@ public:
         TickLaps laps(*this);
         if (steamMode()) { lobby_.Tick(); game::modpack::Tick(lobby_); game::modrules::LobbyTick(lobby_); }
         game::modrules::HoldTick(lobby_);   // HS Enhancer's keys held while joining, or in, a lobby that blocks it
-        if (steamMode()) RegionTick();
+        if (steamMode()) { RegionTick(); PresenceTick(); }
         if (steamMode()) MigrationTick();
         if (SteamServer()) ServerLobbyTick();
         // Level change first: everything after this point must use the current world, never the old game mode.
@@ -1895,6 +1899,7 @@ public:
                       total, stand, dead, fallen, out, double(bleeding), weapons, ObjectCount(), timelinesBlocked_, scanMs);
         timelinesBlocked_ = 0;
         std::string line = b;
+        line += adapter_.PaintQueueCensus();   // crash family E1: does the paint map keep growing until the counter wraps?
         VitalsMsg mine;
         if (UObject* me = adapter_.PlayerWillie(0); me && adapter_.ReadVitals(me, 0, mine)) {
             std::snprintf(b, sizeof b, " | mine:%s%s%s health %.0f bleeding %.2f", (mine.flags & 1) ? " dead" : "",
@@ -2267,8 +2272,12 @@ public:
         if (voters.size() < 2) { HSM_LOG("progression: no vote (%s): nobody else is here", why); return false; }
         if (!progVote_.Begin(names.size(), voters, now, now * 2654435761u + progSeq_ + 1)) return false;
         ++progSeq_;
-        progNames_.clear();
-        for (const std::string& n : names) progNames_.push_back(FightNameForWire(n));
+        progNames_.clear(); progStockNames_.clear();
+        const bool scale = !lobby_.config().scaleFightsOff;   // Scale fights: a Duel for two is listed as the Doubles it becomes
+        for (const std::string& n : names) {
+            progNames_.push_back(FightNameForWire(CoopFightName(n, scale, int(roster_.size()))));
+            progStockNames_.push_back(FightNameForWire(n));
+        }
         HSM_LOG("progression: vote %u started (%s): %zu voter(s), %zu fights", unsigned(progSeq_), why, voters.size(), names.size());
         ProgVoteBroadcast(now, true);
         return true;
@@ -2297,7 +2306,7 @@ public:
         HSM_LOG("progression: vote %u: '%s' wins (%s)", unsigned(progSeq_), res.name.c_str(), ProgWinText(r.how));
         std::string how;
         if (adapter_.StartOfferedFight(r.winner, how)) { HSM_LOG("progression: started '%s' through %s", res.name.c_str(), how.c_str()); return; }
-        ui::Notify(notices::Plain(NoticeKind::Warn, "VOTE", ProgStartByHandLine(res.name), "vote-start"));
+        ui::Notify(notices::Plain(NoticeKind::Warn, "VOTE", ProgStartByHandLine(progStockNames_[r.winner]), "vote-start"));   // the Fencer lists the stock name
         HSM_LOG("progression: could not start '%s' through the game (%s); the host was told to start it from the Fencer", res.name.c_str(), how.c_str());
     }
 
@@ -2545,6 +2554,7 @@ public:
         const bool modReason = why == RejectReason::ModBuild || why == RejectReason::ModsNotAllowed || why == RejectReason::ModifiedClient;
         const std::string text = modReason && !detail.empty() ? detail
                                : why == RejectReason::BadRevision ? VersionRefusalText(detail, game::kModVersion)   // detail: the host's version (#3073)
+                               : why == RejectReason::Full && detail == "held" ? std::string("The session is full: a seat is held for a player who dropped. Try again in a minute.")
                                : std::string(msg);
         HSM_LOG("client: rejected by the host (reason %d%s%s); leaving", int(why), detail.empty() ? "" : ": ", detail.c_str());
         const bool fight = InFightLevel();
@@ -2598,7 +2608,8 @@ public:
         cfg_.voice = r != voice::Reach::Off;
         if (r != voice::Reach::Off) cfg_.voiceReach = r;
         HSM_LOG("voice: voice chat set to %s from the menu", voice::ReachIni(r));
-        if (!SaveIniValues({{"voice", cfg_.voice ? "1" : "0"}, {"voice_reach", voice::ReachIni(cfg_.voiceReach)}}))
+        if (!SaveIniValues({{"voice", cfg_.voice ? "1" : "0"}, {"voice_reach", voice::ReachIni(cfg_.voiceReach)},
+                            {"voice_mode", voice::MicIni(cfg_.voiceMic)}, {"voice_moved", "1"}}))   // the player's own choice from now on (#1431)
             HSM_LOG("voice: could not write voice/voice_reach to HSMMod.ini");
         if (r == voice::Reach::Off) for (uint8_t e = 1; e < voice::kMaxSpeakers; ++e) voice_.Forget(e);
     }
@@ -2612,7 +2623,7 @@ public:
         cfg_.voiceDevice = v.device;
         voice_.Configure(VoiceSettingsFromConfig());
         voiceConfigured_ = true;
-        if (!SaveIniValues({{"voice_mode", voice::MicIni(cfg_.voiceMic)},
+        if (!SaveIniValues({{"voice_mode", voice::MicIni(cfg_.voiceMic)}, {"voice", cfg_.voice ? "1" : "0"}, {"voice_moved", "1"},
                             {"voice_cut", cfg_.voiceCut ? "1" : "0"},
                             {"voice_device", cfg_.voiceDevice},
                             {"voice_level_db", std::to_string(int(cfg_.voiceLevelDb))},
@@ -2969,6 +2980,13 @@ public:
         HSM_LOG("names: HIDE PLAYER NAMES %s", on ? "on" : "off");
         if (!SaveIniValues({{"hide_names", on ? "1" : "0"}})) HSM_LOG("names: could not write hide_names to HSMMod.ini");
     }
+    bool JoinSound() const override { return cfg_.joinSound; }
+    void SetJoinSound(bool on) override {   // #4435: the join sound's switch on the SETTINGS page, as well as in HSMMod.ini
+        cfg_.joinSound = on;
+        HSM_LOG("lobby: JOIN SOUND %s", on ? "on" : "off");
+        if (on) adapter_.PlayUiSound("ButtonSound");   // what it sounds like
+        if (!SaveIniValues({{"join_sound", on ? "1" : "0"}})) HSM_LOG("lobby: could not write join_sound to HSMMod.ini");
+    }
     std::string LobbyName() const override { return cfg_.lobbyName; }
     std::string SetLobbyName(const std::string& typed) override {
         const std::string clean = CleanLobbyName(typed);
@@ -2994,6 +3012,35 @@ public:
     }
     // Auto: the nearest Steam relay data centre by direct ping (session/hsm_region.h). Steam measures them a few seconds after it
     // starts: ask every 3 s until the answer is clear, then once a minute. Logged when the answer changes.
+    // Steam rich presence (#4162): what friends read beside my name, and the lobby as a player group. Every 2 s, sent on change.
+    uint32_t presenceAt_ = 0;
+    std::string presenceSent_, presenceGroup_;
+    int64_t presenceJoinedUnix_ = 0;   // when this machine entered the lobby (Discord presence timer)
+    void PresenceTick() {
+        const uint32_t now = NowMs();
+        if (now - presenceAt_ < 2000) return;
+        presenceAt_ = now;
+        PresenceState p;
+        p.inLobby = lobby_.InLobby();
+        if (p.inLobby) {
+            p.host = lobby_.IsHost();
+            p.players = lobby_.PlayerCount(); p.maxPlayers = lobby_.MaxPlayers();
+            p.mode = lobby_.Progression() ? std::string("Progression (co-op)") : ModeNameFor(lobby_.config(), p.players, p.maxPlayers);
+            p.fighting = InFightLevel();
+            if (const MapInfo* m = p.fighting ? FindMap(currentLevel_) : nullptr) p.map = m->display;
+        }
+        const std::string line = PresenceStatus(p);
+        if (p.inLobby && !presenceJoinedUnix_) presenceJoinedUnix_ = int64_t(std::time(nullptr));   // Discord's elapsed timer: since the lobby was joined
+        if (!p.inLobby) presenceJoinedUnix_ = 0;
+        discord::Set(DiscordActivityFor(p, presenceJoinedUnix_));                                      // #4162: the worker sends only a change
+        const std::string group = p.inLobby ? std::to_string(lobby_.id()) : std::string();
+        if (line == presenceSent_ && group == presenceGroup_) return;
+        if (!line.empty()) steam::SetRichPresence("status", line);   // Leave clears it
+        steam::SetRichPresence("steam_player_group", group);
+        steam::SetRichPresence("steam_player_group_size", group.empty() ? std::string() : std::to_string(p.players));
+        if (line != presenceSent_) HSM_LOG("steam: presence \"%s\"", line.c_str());
+        presenceSent_ = line; presenceGroup_ = group;
+    }
     void RegionTick() {
         if (cfg_.region != Region::Auto) return;
         const uint32_t now = NowMs();
@@ -4850,6 +4897,7 @@ private:
     uint32_t nextClassStats_ = 0;
     std::string loggedClassStats_;
     bool warnedClassReplica_ = false;
+    bool toldClassesOff_ = false;   // #4580: the Classes-off notice, once per lobby
     void ClassStatsTick() {
         const uint32_t now = NowMs();
         if (!ClassRunsOnMyFighter(HostPhysics(), IsHost(), MyFighterHanded())) {
@@ -4864,6 +4912,13 @@ private:
         warnedClassReplica_ = false;
         const std::optional<ClassSheet> picked = ResolveClass(cfg_.className, cfg_.classCustom);
         const std::optional<ClassSheet> chaos = ChaosSheetOf(MyEntity());   // Chaos (#2151): the round's own stats, in place of a picked class
+        // #4580: a picked class is dropped without a word in a lobby whose Classes row is Off; say so once per lobby.
+        if (!lobby_.InLobby()) toldClassesOff_ = false;
+        else if (picked && !chaos && !lobby_.InClassesLobby() && !toldClassesOff_) {
+            toldClassesOff_ = true;
+            ui::Notify(notices::Id::ClassesOffHere);
+            HSM_LOG("classes: this lobby's Classes row is off; my class %s is not used here", cfg_.className.c_str());
+        }
         const bool applies = !chaos && picked && !ClassesOff() && ClassProblems(*picked, UnrestrictedHere(), PowerLimitHere()).empty() && ClassAppliesHere(lobby_.InLobby(), lobby_.InClassesLobby());
         UObject* const me = adapter_.PlayerWillie(0);
         if (applies && picked->noPain) adapter_.ClearPain(me);
@@ -5395,7 +5450,7 @@ private:
     // arrives against its execution time (input margin) and how often a frame would have had to be predicted. That is
     // what input-driven stand-ins (docs/PLAN_COMPETITIVE_NETCODE.md Phase 4) would face; stand-ins are still driven by the pose stream.
     void SendInputBatch(uint8_t entity, const InputFrame& f) {
-        if (HostPhysics() || !entity || !net_ || !streams_.Started()) return;
+        if (!cfg_.inputTimeline || HostPhysics() || !entity || !net_ || !streams_.Started()) return;   // input_timeline: off by default
         const InputBatch b = inputBatch_.Add(entity, f, streams_.ClockMs(game::SteadyNowMs()), matchDelayMs_);
         const std::vector<uint8_t> bytes = Encode(b);
         if (IsHost()) net_->Broadcast(kChanUnreliable, bytes, false);
@@ -5846,6 +5901,14 @@ private:
             // A hand-off: a stream of another epoch than the lease's for that fighter is a straggler from before a switch.
             if (!DecodePoseFrame(d, n, m, frame) || !MayStream(peer.slot, m.entity, leases_.holders()) || m.epoch != leases_.Epoch(m.entity)) { ++streamsDropped_; return; }
             standIns_.OnPose(m, frame, ArrivalMs(ev));
+            VitalsMsg v;   // rev 56: the Vitals riding in the pose (same entity and epoch, checked by the decoder)
+            if (PoseVitals(d, n, v)) {
+                standIns_.OnVitals(v);
+                gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
+                severs_.OnVitals(v, game::SteadyNowMs());
+                NoteVitals(v);
+                VoiceVitals(v);
+            }
         } else {
             VitalsMsg v;
             if (!Decode(d, n, v) || !MayStream(peer.slot, v.entity, leases_.holders()) || v.epoch != leases_.Epoch(v.entity)) { ++streamsDropped_; return; }
@@ -5856,11 +5919,27 @@ private:
             VoiceVitals(v);
         }
         // A client that hears this sender directly (its MeshHeard mask) is skipped; with mesh off every mask is 0 and all get it.
-        const std::vector<uint8_t> all = ConnectedSlots();
-        const std::vector<uint8_t> to = RelayTargets(peer.slot, all, meshMasks_);
-        meshRelaySkipped_ += uint32_t(RelayTargets(peer.slot, all).size() - to.size());
-        for (uint8_t slot : to)
-            if (std::optional<uint32_t> p = PeerOfSlot(slot)) net_->Send(*p, kChanUnreliable, ev.data, false);
+        // One pass over peers_ gives the connected slots and each slot's peer (the first, as PeerOfSlot): no vectors and no
+        // peers_ scan per target, on the host's busiest path (every client's every pose).
+        uint32_t connected = 1u << kHostSlot;
+        std::array<uint32_t, kMaxFighters> peerOf{};
+        bool slotPastRoster = false;
+        for (const auto& [pid, p] : peers_) {
+            if (p.slot >= kMaxFighters) { slotPastRoster = true; break; }
+            if (!(connected >> p.slot & 1u)) { connected |= 1u << p.slot; peerOf[p.slot] = pid; }
+        }
+        if (slotPastRoster) {   // never in a session: the general path
+            const std::vector<uint8_t> all = ConnectedSlots();
+            const std::vector<uint8_t> to = RelayTargets(peer.slot, all, meshMasks_);
+            meshRelaySkipped_ += uint32_t(RelayTargets(peer.slot, all).size() - to.size());
+            for (uint8_t slot : to)
+                if (std::optional<uint32_t> p = PeerOfSlot(slot)) net_->Send(*p, kChanUnreliable, ev.data, false);
+            return;
+        }
+        uint32_t all = 0;
+        const uint32_t to = RelayTargetMask(peer.slot, connected, meshMasks_, &all);
+        meshRelaySkipped_ += uint32_t(std::popcount(all) - std::popcount(to));
+        for (uint32_t m = to; m != 0; m &= m - 1) net_->Send(peerOf[size_t(std::countr_zero(m))], kChanUnreliable, ev.data, false);
     }
 
     // ------------------------------------------------------------------ mesh (host side)
@@ -6580,10 +6659,13 @@ private:
         if (chunks.empty() || !hostBlobs_.Put(id, std::move(bytes))) { HSM_LOG("host: loadout for slot %u not storable", slot); return 0; }
         director_.OnBlob(slot, id);
         if (!net_) return id;
+        std::string to;   // #4496: a rejoiner got the Spawns but none of these; say who each loadout went to
         for (const auto& [peer, p] : peers_) {
             if (peer == skipPeer) continue;
             for (const BlobChunk& c : chunks) net_->Send(peer, kChanReliable, Encode(c), true);
+            to += (to.empty() ? "" : ",") + std::to_string(p.slot);
         }
+        HSM_LOG("host: loadout %08x for slot %u sent to slot(s) %s (%zu chunk(s))", id, unsigned(slot), to.empty() ? "none" : to.c_str(), chunks.size());
         return id;
     }
 
@@ -6884,6 +6966,7 @@ private:
             r.reason = pv == PasswordVerdict::TooManyTries ? RejectReason::TooManyTries : RejectReason::WrongPassword;   // a locked lobby; rejoins need it too
         else if (!RoomForHello(roster_.size(), roster_.Find(key) != nullptr, lobby_.MaxPlayers())) r.reason = RejectReason::Full;   // the host's player limit; a rejoin within its reservation still holds its seat
         else if (!(slot = roster_.Add(key, h.name))) r.reason = RejectReason::Full;
+        if (r.reason == RejectReason::Full && reservations_.size()) r.detail = "held";   // a dropped player's seat: the joiner can try again within a minute
         if (slot && reservations_.Claim(key, NowMs())) {        // rejoin: score kept, fighter respawns fresh
             HSM_LOG("host: slot %u rejoined within its reservation", *slot);
             rejoined = true; match_.Return(Roster::EntityForSlot(*slot));   // it stays down until the next respawn / round (K2)
@@ -7382,6 +7465,24 @@ private:
         }
         rolesDirty_ = true;
     }
+    // Giants (public #2155): one fighter of each team is its Giant (AssignGiants), dealt after the teams are (a shuffle included)
+    // and again at every rematch, so the teammates take turns. The team stays the fighter's own.
+    void DealGiants(const MatchConfig& cfg, const char* when) {
+        if (!HasGiants(cfg)) return;
+        for (auto it = roleOf_.begin(); it != roleOf_.end();) it = it->second == kRoleGiant ? roleOf_.erase(it) : std::next(it);
+        std::map<uint8_t, int8_t> teamOf;
+        for (const RosterMember& m : roster_.members()) {
+            auto t = slotTeam_.find(m.slot);
+            teamOf[m.entity] = t == slotTeam_.end() ? kNoTeam : t->second;
+        }
+        std::string who;
+        for (uint8_t e : AssignGiants(teamOf, roleSeed_, roleRematch_)) {
+            roleOf_[e] = kRoleGiant;
+            who += " " + std::to_string(unsigned(e)) + "=" + TeamName(teamOf[e]);
+        }
+        rolesDirty_ = true; infoDirty_ = true;
+        HSM_LOG("host: giants %s:%s", when, who.empty() ? " none (no teams)" : who.c_str());
+    }
     // Infection: deals the patient zeros (AssignInfection) to the roster, in the match too when it runs (a rematch deals them again).
     void DealInfection(const MatchConfig& cfg) {
         if (!IsInfection(cfg.format)) return;
@@ -7428,11 +7529,26 @@ private:
         return RoleSpec(id, c);
     }
     // A mod-spawned body comes up with its role's Weight and Height (the Height only here: a live change is unverified).
+    // A player's class Body row (#3780), honoured in an Unrestricted classes lobby only; every machine reads the same lobby data.
+    ClassBody BodyOf(uint8_t entity) {
+        if (entity == 0 || entity >= kFirstBotEntity || !lobby_.InClassesLobby() || !lobby_.InUnrestrictedLobby()) return ClassBody::Human;
+        if (entity == (IsHost() ? HostEntity() : world_.myEntity())) return BodyInLobby(MyClass().body, true);
+        std::string reported;
+        if (IsHost()) reported = ReportedSheet(entity);
+        else for (const FighterEntry& f : info_.fighters) if (f.entity == entity && f.steamId) reported = MemberSheet(f.steamId);   // the host's MatchInfo names the player (it goes out before the Spawns)
+        const auto sheet = DecodeClass(reported);
+        return sheet ? BodyInLobby(sheet->body, true) : ClassBody::Human;
+    }
     void ApplyRole(game::Adapter::SpawnOptions& o, uint8_t entity) {
+        if (const ClassBody body = BodyOf(entity); body != ClassBody::Human) {
+            const char* was = o.fighterClass;
+            o.fighterClass = FighterClassWithBody(o.fighterClass, int(body));
+            if (o.fighterClass != was) HSM_LOG("classes: entity %u spawns in a %s body (its class's Body row)", entity, ClassBodyName(body));
+        }
         const FighterRole r = RoleOf(entity);
         if (r.id == kRoleFighter) return;
-        o.weight = r.weight; o.height = r.height; o.bare = r.bare;
-        if (r.id == kRoleJuggernaut) o.height = HeightForScale(cfg_.juggernautScale);   // INI juggernaut_scale, as the passport Height (#623)
+        o.weight = r.weight; o.height = r.height; o.bare = r.bare; o.noArmour = r.noArmour;
+        if (r.id == kRoleJuggernaut || r.id == kRoleGiant) o.height = HeightForScale(cfg_.juggernautScale);   // INI juggernaut_scale, as the passport Height (#623)
         const RosterMember* m = IsHost() ? roster_.ByEntity(entity) : nullptr;
         HSM_LOG("roles: %s role %u tier %u weight %.2f height %.2f", m ? m->name.c_str() : NameOf(info_, entity).c_str(), unsigned(r.id), unsigned(r.tier), r.weight, o.height);
     }
@@ -7567,13 +7683,15 @@ private:
         roleSeed_ = NowMs() * 2654435761u; roleRematch_ = 0;
         match_.SetBracketSeed(NowMs() * 2246822519u + 1u);    // Tournament, Pit Bridge Duels: the bracket / queue order
         DealRoles(Sanitize(cfg));                         // Riot, Juggernaut: the roles decide the teams
+        DealGiants(Sanitize(cfg), "at the start");        // the Giants row: one per team, after the teams
         infectionSeed_ = NowMs() * 2654435761u; infectionRematch_ = 0;
         DealInfection(Sanitize(cfg));                     // Infection: the patient zeros decide the teams
         tag_.Reset(NowMs() * 2246822519u, Sanitize(cfg).fuseS);   // Tag: the first "it" of each round
         roulette_.Reset(NowMs() * 2654435761u + 7u);              // Roulette: the first holder of each round and the cylinder
         std::vector<FighterInfo> list;
         for (const RosterMember& m : roster_.members()) list.push_back({m.entity, TeamOfSlot(m.slot), true, ScoreId(m.entity)});
-        match_.Start(cfg, list, NowMs(), migrateBoard_);   // after a host migration: the old host's scores
+        MatchConfig started = cfg; started.maxBotsAlive = uint8_t(cfg_.maxBotsAlive);   // #4502: the host's own limit
+        match_.Start(started, list, NowMs(), migrateBoard_);   // after a host migration: the old host's scores
         if (!migrateBoard_.empty())
             HSM_LOG("host: scores restored for %zu players%s", migrateBoard_.players.size(), migrateBoard_.format == cfg.format ? "" : " (not applied: other format)");
         migrateBoard_ = ScoreCarry{};
@@ -7589,6 +7707,7 @@ private:
         adapter_.SetBuild(ForcedWeight(match_.config()), ForcesBuild(cfg_.forceStrength, match_.config()) && !progression, int(match_.config().tier));   // and in the tier's build
         progression_ = progression; oneFight_ = progression;
         progressionPaidThisFight_ = false;   // the next fight's purse starts undecided (#620)
+        scale_ = ScaleState{};               // Scale fights: this fight's extra opponents not counted yet
         coopOutcome_ = CoopOutcome{};
         outLatch_.Clear();
         coopStart_.reset();                             // a Progression start: the place the stock spawner gave the host's player
@@ -7871,9 +7990,14 @@ private:
         if (ev.rematch && IsInfection(match_.config().format)) { ++infectionRematch_; DealInfection(match_.config()); }       // the patient zeros move on
         if (ev.rematch ? ShuffleDue(match_.config().shuffle, RespawnCause::Rematch) : ev.roundReset && ShuffleDue(match_.config().shuffle, RespawnCause::RoundReset))
             ShuffleRoster(ev.rematch ? "at the rematch" : "for the new round");   // Shuffle teams: before the bodies come back
+        if (HasGiants(match_.config()) && (ev.rematch || (ev.roundReset && ShuffleDue(match_.config().shuffle, RespawnCause::RoundReset)))) {
+            if (ev.rematch) ++roleRematch_;               // the Giants move on to a teammate; a round's shuffle keeps one on each team
+            DealGiants(match_.config(), ev.rematch ? "at the rematch" : "for the new round");
+        }
         TagTick(ev, now);
         RouletteTick(ev, now);
         HideSeekTick(ev, now);
+        HeadStartTick(ev, now);
         Regear regear = ev.regear;
         if (regear == Regear::None && !ev.rematch && !ev.respawn.empty() && TogetherRun()) regear = Regear::Each;   // Together: a revived player comes back in the kit gathered so far
         if (regear != Regear::None) {                    // the blobs go out on the reliable channel before the Spawns
@@ -7900,6 +8024,7 @@ private:
                 RespawnEntity(e);
             }
         }
+        if (progression_ && match_.phase() == MatchPhase::Live) ScaleFightsTick(now);
         if (progression_ && !bots_.empty() && match_.phase() == MatchPhase::Live) {
             // Every opponent out, as the stock Enemy Count takes it: dead, given up or downed (Willie_BP Event Lose Match, build 26568321
             // :16134-16224: "Give Up" is set for every bot but a zombie, Skeletron or a sleeper, so a zombie yields only on the
@@ -8053,6 +8178,23 @@ private:
         match_.AwardRound(st.winners, now);
         infoDirty_ = true;
     }
+    // One Crossbow's Head start (#776), per host tick: a round starting starts the holder's wait; it ends with its time or the
+    // round. MatchInfo carries the holder (tagIt) and the time left (fuseLeftMs); each machine holds its own fighter.
+    void HeadStartTick(const Match::Events& ev, uint32_t now) {
+        const MatchConfig& c = match_.config();
+        if (!IsOneCrossbow(c.format) || !c.headStartS) { headStartEnd_ = 0; return; }
+        if (ev.live || ev.roundReset) {
+            headStartEnd_ = (now + uint32_t(c.headStartS) * 1000u) | 1u;   // never 0 (0 is "none")
+            HSM_LOG("onecrossbow: round %d: the crossbow's holder waits %u s", match_.round(), unsigned(c.headStartS));
+            infoDirty_ = true;
+        }
+        if (headStartEnd_ && (!match_.RoundInPlay() || HeadStartLeftMs(now) == 0)) {
+            headStartEnd_ = 0;
+            HSM_LOG("onecrossbow: the head start is over");
+            infoDirty_ = true;
+        }
+    }
+    uint32_t HeadStartLeftMs(uint32_t now) const { return headStartEnd_ && int32_t(headStartEnd_ - now) > 0 ? headStartEnd_ - now : 0; }
     // Roulette, per host tick (match/hsm_modes.h RouletteGame): a round starting picks the first holder and spins the cylinder; a
     // round in play hands the crossbow on when its holder is gone or a live round was shot (or never was). MatchInfo.tagIt
     // carries the holder; every machine gives and takes the crossbow of the bodies it simulates from that (RouletteBodyTick).
@@ -8117,13 +8259,19 @@ private:
         uint8_t role = kRoleFighter; bool alive = false;
         for (const FighterEntry& f : info_.fighters) if (f.entity == me) { role = f.role; alive = f.alive; }
         const uint32_t ran = now - infoAt_;
-        const bool held = SeekerHeld(Format(info_.format), MatchPhase(info_.phase), role, alive, info_.fuseLeftMs > ran ? info_.fuseLeftMs - ran : 0);
-        if (held != seekerHeld_.load()) HSM_LOG("hideseek: my fighter %s", held ? "waits while the others hide: its input is held and the screen goes dark" : "is let go");
+        const uint32_t left = info_.fuseLeftMs > ran ? info_.fuseLeftMs - ran : 0;
+        const bool seeking = SeekerHeld(Format(info_.format), MatchPhase(info_.phase), role, alive, left);
+        const bool shooting = ShooterHeld(Format(info_.format), MatchPhase(info_.phase), me != 0 && info_.tagIt == me, alive, left);   // One Crossbow's Head start (#776)
+        const bool held = seeking || shooting;
+        if (held != seekerHeld_.load()) {
+            if (shooting || (!held && IsOneCrossbow(Format(info_.format)))) HSM_LOG("onecrossbow: my fighter %s", held ? "has the crossbow and waits out the head start: its input is held" : "is let go");
+            else HSM_LOG("hideseek: my fighter %s", held ? "waits while the others hide: its input is held and the screen goes dark" : "is let go");
+        }
         seekerHeld_.store(held);
-        if (held == seekerBlind_ || !DueAt(now, seekerBlindAt_)) return;
+        if (seeking == seekerBlind_ || !DueAt(now, seekerBlindAt_)) return;   // only a seeker's screen goes dark
         seekerBlindAt_ = now + 500;
-        if (adapter_.SetBlind(held)) seekerBlind_ = held;
-        else HSM_LOG("hideseek: the screen could not be made %s (no camera manager yet); trying again", held ? "dark" : "clear");
+        if (adapter_.SetBlind(seeking)) seekerBlind_ = seeking;
+        else HSM_LOG("hideseek: the screen could not be made %s (no camera manager yet); trying again", seeking ? "dark" : "clear");
     }
     // Roulette on every machine, for the bodies it simulates (unverified in game): the holder (MatchInfo.tagIt) has the crossbow in
     // hand, unarmed and with an empty quiver, and nobody else has one; a live round this machine armed is watched until it has
@@ -8983,6 +9131,68 @@ private:
         }
     }
 
+    // Scale fights (the Progression lobby's row, on by default; session/hsm_coop_foes.h): once the stock spawn of a career fight
+    // has settled (its foes adopted as bots and steady for kScaleSettleMs), the host asks the level's own foe spawner for the
+    // rest, one at a time through the spawn gap (crash family J), each confirmed by the stock scan adopting it.
+    static constexpr uint32_t kScaleSettleMs = 2000, kScaleConfirmMs = 4000;
+    int FoeBots() const {
+        int n = 0;
+        for (const auto& [e, ref] : bots_) n += BotSide(e) != StockSide::Ally;
+        return n;
+    }
+    void ScaleFightsTick(uint32_t now) {
+        if (scale_.done || !IsHost() || adapter_.FreeModeActive()) return;
+        const int foes = FoeBots();
+        if (!scale_.steadySince) {                              // counting the stock spawn
+            if (foes != scale_.seen) { scale_.seen = foes; scale_.pendingAt = now; return; }   // pendingAt: when the count last moved
+            if (foes == 0 || now - scale_.pendingAt < kScaleSettleMs) return;
+            scale_.steadySince = now; scale_.pendingAt = 0;
+            const int players = int(roster_.size()), mode = adapter_.CareerCombatMode();
+            const bool on = !match_.config().scaleFightsOff;
+            const int want = CoopFoesFor(on, mode, foes, players);
+            int64_t won = -1, toWin = -1;
+            const bool rounds = adapter_.GetCareerInt("Rounds Won", won) && adapter_.GetCareerInt("Rounds to WIn", toWin);
+            const int left = adapter_.CareerArrayNum("Available Combatants");
+            scale_.stock = foes;
+            scale_.extra = CoopExtrasAffordable(want - foes, left, rounds ? int(won) : -1, rounds ? int(toWin) : -1, foes);
+            if (!on) HSM_LOG("host: Scale fights off: the stock %d foe(s) for %d player(s)", foes, players);
+            else if (want == foes) HSM_LOG("host: Scale fights: the stock %d foe(s) for %d player(s) (combat mode %d): nothing to add", foes, players, mode);
+            else HSM_LOG("host: Scale fights: %d foe(s) on top of the stock %d for %d player(s) (combat mode %d; %d wanted, %d left to draw%s)", scale_.extra, foes,
+                         players, mode, want - foes, left, scale_.extra < want - foes ? ", the rest kept for the contest's later rounds" : "");
+            if (scale_.extra > 0)
+                ui::Notify(notices::Plain(NoticeKind::Info, "SCALE FIGHTS", std::to_string(foes + scale_.extra) + " opponents for " + std::to_string(players) + " players", "scale-fights"));
+            else scale_.done = true;
+            return;
+        }
+        if (scale_.pendingAt) {                                 // the last spawn: adopted yet?
+            if (foes > scale_.before) {
+                ++scale_.spawned; scale_.pendingAt = 0;
+                HSM_LOG("host: Scale fights: extra foe %d of %d is in (%d foe(s))", scale_.spawned, scale_.extra, foes);
+                if (scale_.spawned >= scale_.extra) scale_.done = true;
+            } else if (now - scale_.pendingAt > kScaleConfirmMs) {
+                HSM_LOG("host: Scale fights: extra foe %d of %d never came (%d left to draw); no more this fight", scale_.spawned + 1, scale_.extra,
+                        adapter_.CareerArrayNum("Available Combatants"));
+                scale_.done = true;
+            }
+            return;
+        }
+        if (!spawnPace_.Ready(now)) return;
+        if (adapter_.CareerArrayNum("Available Combatants") <= 0) {
+            HSM_LOG("host: Scale fights: the career has nobody left to draw; %d of %d extra foe(s) in", scale_.spawned, scale_.extra);
+            scale_.done = true;
+            return;
+        }
+        UObject* own = localFighter_ ? adapter_.PlayerWillie(0) : nullptr;
+        const FVector away = own ? adapter_.ActorLocation(own) : coopStart_ ? coopStart_->at : FVector{};
+        if (!adapter_.SpawnCareerFoe(away)) {
+            HSM_LOG("host: Scale fights: no foe spawner in this level to bring extra foe %d of %d; none added", scale_.spawned + 1, scale_.extra);
+            scale_.done = true;
+            return;
+        }
+        spawnPace_.Note(now);
+        scale_.before = foes; scale_.pendingAt = now;
+    }
+
     // Stock NPCs: adopted as synced bots in players-vs-bots / Progression, removed otherwise.
     void ScanStockWillies() {
         int purged = 0, seen = 0, adopted = 0;
@@ -9120,7 +9330,7 @@ private:
             double yaw = 0;
             FVector at = SidePoint(kBotTeam, e, yaw);
             UObject* bot = match_.config().format == Format::Zombies ? adapter_.SpawnAbyssNpc(at, rank) : nullptr;
-            if (!bot) bot = adapter_.SpawnBot(rank, at, yaw, 2);
+            if (!bot) bot = adapter_.SpawnBot(rank, at, yaw, 2, match_.config().format == Format::Zombies);   // off the Abyss: the generator's zombie (#1349)
             if (!bot) break;
             AnnounceBot(e, bot); ++spawned;
         }
@@ -9323,6 +9533,10 @@ private:
         m.teamKit = uint8_t(c.teamKit);
         if (IsTag(c.format) && tag_.active()) { m.tagIt = tag_.it(); m.fuseLeftMs = uint16_t(std::min<uint32_t>(tag_.FuseLeftMs(now), kFuseMaxS * 1000u)); }   // Wave 3: "it" and its fuse
         if (IsRoulette(c.format) && roulette_.active()) m.tagIt = roulette_.holder();   // Roulette: who holds the crossbow (no fuse)
+        if (IsOneCrossbow(c.format) && HeadStartLeftMs(now) && !xbowHolders_.empty()) {   // One Crossbow's Head start: the holder and its wait
+            m.tagIt = *xbowHolders_.begin();
+            m.fuseLeftMs = uint16_t(std::min<uint32_t>(HeadStartLeftMs(now), kFuseMaxS * 1000u));
+        }
         if (IsHideSeek(c.format) && hideSeek_.active()) {   // Hide and Seek: the Hide time left rides in the fuse (which needs an entity: a seeker), the round's clock in the time left
             m.tagIt = hideSeek_.FirstSeeker();
             m.fuseLeftMs = m.tagIt ? uint16_t(std::min<uint32_t>(hideSeek_.HideLeftMs(now), kFuseMaxS * 1000u)) : uint16_t(0);
@@ -10385,10 +10599,23 @@ private:
         if (bodyWork_) return;
         const uint32_t now = NowMs();
         auto have = [this](uint32_t id) { return clientBlobs_.AtLeast(id) != nullptr; };
-        for (const Spawn& sp : world_.PendingPuppets(have)) {
+        for (uint8_t e : world_.StandInsDue(have)) {   // #4496: made in a stand-in loadout; its own has come
+            HSM_LOG("client: entity %u's loadout arrived; its stand-in is made again in it", e);
+            DestroyPuppet(e);
+        }
+        if (bodyWork_) return;                         // one body change per frame: it is made next frame
+        for (const Spawn& sp : world_.PendingPuppets(have, now, uint32_t(cfg_.standInBlobWaitMs))) {
             if (!spawnPace_.Ready(now)) { if (!paceHeldAt_) paceHeldAt_ = now; return; }   // crash family J (spawn_gap_ms)
             game::Adapter::SpawnOptions o;
             o.blob = sp.blobId ? clientBlobs_.AtLeast(sp.blobId) : nullptr;
+            const bool stand = sp.blobId && !o.blob;   // #4496 (standin_blob_wait_ms): its loadout never came
+            if (stand) {
+                const int slot = BlobSlot(sp.blobId);
+                const uint32_t older = slot >= 0 ? clientBlobs_.LatestFor(uint8_t(slot)) : 0;
+                o.blob = older ? clientBlobs_.Get(older) : nullptr;
+                HSM_LOG("client: entity %u's loadout %08x has not arrived after %d ms; its stand-in appears in %s %08x", sp.entity, sp.blobId,
+                        cfg_.standInBlobWaitMs, o.blob ? "the last loadout here," : "the default loadout, not", older);
+            }
             o.at = {sp.x, sp.y, sp.z}; o.yawDeg = sp.yaw; o.teamInt = TeamIntFor(sp.team, sp.entity); o.brain = false;   // follows its owner's pose
             // #561: the host says which bodies are zombies (rev 38); the format is the fallback for a bot the host announced
             // before it knew (a MatchInfo may still be on its way, pre24: Abyss clients saw human bots).
@@ -10405,7 +10632,7 @@ private:
                     HSM_LOG("client: puppet created for %s entity %u as %s", sp.entity >= kFirstBotEntity ? "bot" : "player", sp.entity, o.fighterClass);   // #37
             }
             else HSM_LOG("client: puppet for entity %u failed to spawn", sp.entity);
-            world_.MarkCreated(sp.entity);           // no retry loop on failure; the next level tries again
+            world_.MarkCreated(sp.entity, stand && w);   // no retry loop on failure; the next level tries again
             bodyWork_ = true;
             break;                                   // one per frame
         }
@@ -10546,6 +10773,13 @@ private:
             PoseMsg m; sync::PoseFrame frame;
             if (!DecodePoseFrame(d, n, m, frame) || !MayStream(fromSlot, m.entity, leases_.holders()) || !ClientStreamGate(m.entity, m.epoch)) return false;
             standIns_.OnPose(m, frame, arrivalMs);
+            VitalsMsg v;   // rev 56: the Vitals riding in the pose
+            if (PoseVitals(d, n, v)) {
+                standIns_.OnVitals(v);
+                gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
+                severs_.OnVitals(v, game::SteadyNowMs());
+                VoiceVitals(v);
+            }
         } else if (t == MsgType::Vitals) {
             VitalsMsg v;
             if (!Decode(d, n, v) || !MayStream(fromSlot, v.entity, leases_.holders()) || !ClientStreamGate(v.entity, v.epoch)) return false;
@@ -10716,7 +10950,10 @@ private:
             if (!pings_.Pinged(slot)) return;
             const PingSummary s = pings_.Summary(slot, now);
             PingTableEntry e; e.slot = slot; e.rttMs = s.medianMs; e.lossPct = s.lossPct;
-            const uint32_t steam = peer ? net_->RoundTripMs(peer) : kPingUnknown;
+            // What Steam measured, as already known: asking Steam here (every 10 s, and in the 5 s stats line) froze a client
+            // 2-12 s while its networking was stuck (report iZp9pGEmAM). Display only; 0 (unknown) until another caller asked.
+            const uint32_t known = peer ? net_->KnownRoundTripMs(peer) : 0;
+            const uint32_t steam = known ? known : kPingUnknown;
             e.steamMs = uint16_t(std::min<uint32_t>(steam, kPingUnknown));
             m.entries.push_back(e);
         };
@@ -10922,7 +11159,7 @@ private:
                 if (sp.entity <= kMaxWillies) clientLife_[sp.entity] = sp.life;
                 if (sp.entity >= kFirstBotEntity)   // #37: a bot of the host's
                     HSM_LOG("client: bot entity %u spawn received (team %d)", sp.entity, int(sp.team));
-                if (world_.OnSpawn(sp)) DestroyPuppet(sp.entity);
+                if (world_.OnSpawn(sp, NowMs())) DestroyPuppet(sp.entity);
                 props_.NoteGift(sp.entity, sp.flags);   // #3910
                 if (sp.entity == world_.myEntity()) OnOwnSpawn(sp);
                 break;
@@ -10974,13 +11211,28 @@ private:
                     HSM_LOG("client: refused loadout %08x (%zu bytes): %s", c.blobId, blob.size(), why.c_str());
                     break;
                 }
-                if (res == BlobAssembler::Result::Complete && clientBlobs_.Put(c.blobId, std::move(blob)))
-                    HSM_LOG("client: loadout %08x for slot %d received", c.blobId, BlobSlot(c.blobId));
+                if (res == BlobAssembler::Result::Rejected && ++blobRejects_ <= 20)   // #4496: drops here were silent
+                    HSM_LOG("client: loadout %08x chunk %u/%u refused (bad or conflicting chunk, or %zu loadouts half-received)", c.blobId,
+                            unsigned(c.index) + 1, unsigned(c.count), clientAssembler_.pending());
+                if (res == BlobAssembler::Result::Complete) {
+                    const uint32_t had = BlobSlot(c.blobId) >= 0 ? clientBlobs_.LatestFor(uint8_t(BlobSlot(c.blobId))) : 0;
+                    if (clientBlobs_.Put(c.blobId, std::move(blob))) HSM_LOG("client: loadout %08x for slot %d received", c.blobId, BlobSlot(c.blobId));
+                    else HSM_LOG("client: loadout %08x for slot %d not kept (this machine has %08x)", c.blobId, BlobSlot(c.blobId), had);
+                }
                 break;
             }
             case MsgType::Pose: {
                 PoseMsg m; sync::PoseFrame frame;
-                if (DecodePoseFrame(d, n, m, frame) && m.entity != ClientOwnEntity() && ClientStreamGate(m.entity, m.epoch)) standIns_.OnPose(m, frame, ArrivalMs(ev));
+                if (DecodePoseFrame(d, n, m, frame) && m.entity != ClientOwnEntity() && ClientStreamGate(m.entity, m.epoch)) {
+                    standIns_.OnPose(m, frame, ArrivalMs(ev));
+                    VitalsMsg v;   // rev 56: the Vitals riding in the pose
+                    if (PoseVitals(d, n, v)) {
+                        standIns_.OnVitals(v);
+                        gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
+                        severs_.OnVitals(v, game::SteadyNowMs());
+                        VoiceVitals(v);
+                    }
+                }
                 break;
             }
             case MsgType::InputBatch: {   // rev 42
@@ -11075,6 +11327,7 @@ private:
     bool rolesDirty_ = false;                    // roles dealt that no MatchInfo has carried yet (FlushRoles)
     TagGame tag_;                                // host, Tag: who is "it" and its fuse (match/hsm_modes.h)
     RouletteGame roulette_;                      // host, Roulette: who holds the crossbow, and the cylinder (match/hsm_modes.h)
+    uint32_t headStartEnd_ = 0;                  // host, One Crossbow: when the round's Head start ends (0: none)
     HideSeekGame hideSeek_;                      // host, Hide and Seek: the round's seekers and its two clocks (match/hsm_modes.h)
     std::atomic<bool> seekerHeld_{false};        // Hide and Seek: this machine's fighter is a seeker waiting out the Hide time (the input hook holds it)
     bool seekerBlind_ = false;                   // ... and its screen is dark now (Adapter::SetBlind took)
@@ -11117,6 +11370,15 @@ private:
     std::map<uint8_t, StockSide> botSide_;            // host: each bot's stock side in a career fight (session/hsm_career.h)
     OutLatch outLatch_;                               // host: the opponents out of this Progression fight (gave up, downed)
     struct CoopStart { FVector at; double yaw = 0; };
+    // Scale fights (the Progression row, session/hsm_coop_foes.h): this fight's extra opponents.
+    struct ScaleState {
+        bool done = false;            // decided (and spawned, or nothing to add) for this fight
+        int seen = -1;                // the stock foes adopted at the last count
+        uint32_t steadySince = 0;     // when that count last changed
+        int stock = 0, extra = 0, spawned = 0;
+        int before = 0;               // the foes counted when the pending spawn was asked for
+        uint32_t pendingAt = 0;       // a spawn asked for and not seen yet (0: none)
+    } scale_;
     std::optional<CoopStart> coopStart_;              // host: a Progression fight's start, where the stock spawner put the player
     UObject* hostWillie_ = nullptr;
     int cryptEnemyWaitLogs_ = 0;                             // PR C: the log of an enemy waiting for a free bot entity, every 20th scan
@@ -11226,6 +11488,7 @@ private:
     // Progression vote (ProgVoteTick). Host: the engine and the options; every machine: the state it last heard.
     ProgVote progVote_;
     std::vector<std::string> progNames_;
+    std::vector<std::string> progStockNames_;   // the same fights under the game's own names (the Fencer's list)
     ProgVoteMsg progState_;
     uint16_t progSeq_ = 0;
     uint32_t progSentAt_ = 0, progStateAt_ = 0, progHubSince_ = 0;
@@ -11317,6 +11580,7 @@ private:
     // A fighter was destroyed or spawned this tick (about 60 ms each): the next one waits for the next frame. A Duel
     // round reset did four in one tick (two-player logs 8 and 9: 250 ms).
     bool bodyWork_ = false;
+    uint32_t blobRejects_ = 0;      // #4496: refused loadout chunks logged (the first 20)
     hsm::SpawnPace spawnPace_;    // crash family J: fighter spawns on this machine at least spawn_gap_ms apart
     uint32_t paceHeldAt_ = 0;     // when a stand-in (client) or a queued respawn (host) was first held for the gap (0: none held)
     uint8_t mySlot_ = 0;
@@ -11587,6 +11851,7 @@ bool StartMod(const Config& cfg) {
     game::SetLobbyRejoin(cfg.lobbyRejoin);
     report::Configure(cfg.reports, cfg.reportUrl);
     game::modpack::SetConfigured(cfg.modPack);
+    discord::Start(cfg.discordPresence, cfg.discordAppId);   // a worker thread; PresenceTick hands it the activity
     update::Start(cfg.updateCheck, cfg.reportUrl);   // a worker thread; the menu page and UpdateNoticeTick show the result
     g_session = new SessionImpl(cfg);
     g_session->ConfigureBenches();

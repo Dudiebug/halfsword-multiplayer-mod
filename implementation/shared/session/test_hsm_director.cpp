@@ -160,8 +160,37 @@ static void TestClientWorldLost() {
     CHECK(w.OnDespawn(1));                                          // a re-created puppet is destroyed like any other
 }
 
+// #4496: a round reset re-announces every fighter with a new loadout; a client that never gets those loadouts must not
+// keep the other fighters away (invisible, unhittable) for the rest of the match.
+static void TestClientWorldBlobWait() {
+    ClientWorld w; w.SetMyEntity(5);
+    uint32_t arrived = MakeBlobId(1, 1);
+    auto have = [&](uint32_t id) { return (id & 0xFF000000u) == (arrived & 0xFF000000u) && (arrived & 0xFFFFFFu) >= (id & 0xFFFFFFu); };
+    CHECK(!w.OnSpawn(Sp(2, MakeBlobId(1, 1)), 1000));
+    CHECK(w.PendingPuppets(have, 1000, 2000).size() == 1);
+    w.MarkCreated(2);
+    CHECK(w.OnSpawn(Sp(2, MakeBlobId(1, 2)), 5000));               // the round's new loadout: destroy, wait for it
+    CHECK(w.PendingPuppets(have).empty());                         // no wait limit: the old behaviour, still waiting
+    CHECK(w.PendingPuppets(have, 6999, 2000).empty());             // inside the wait
+    CHECK(!w.OnSpawn(Sp(2, MakeBlobId(1, 2)), 6500));              // the same Spawn again: the wait keeps running
+    auto p = w.PendingPuppets(have, 7000, 2000);                   // 2 s after the first announce: made anyway
+    CHECK(p.size() == 1 && p[0].entity == 2);
+    w.MarkCreated(2, true);                                        // made in a stand-in loadout
+    CHECK(w.PendingPuppets(have, 9000, 2000).empty());
+    CHECK(w.StandInsDue(have).empty());                            // its own loadout is still missing
+    arrived = MakeBlobId(1, 2);
+    auto due = w.StandInsDue(have);                                // it arrived: re-made in it, once
+    CHECK(due.size() == 1 && due[0] == 2);
+    CHECK(w.StandInsDue(have).empty());
+    CHECK(w.PendingPuppets(have).size() == 1);
+    w.MarkCreated(2);
+    CHECK(w.StandInsDue(have).empty() && w.PendingPuppets(have, 99999, 2000).empty());
+    CHECK(!w.OnSpawn(Sp(2, MakeBlobId(1, 2)), 100000));            // a lost stand-in-loadout body is not re-made twice
+    w.MarkCreated(2, true); CHECK(w.MarkLost(2)); CHECK(w.StandInsDue(have).empty());
+}
+
 int main() {
-    TestBlobIds(); TestBlobStore(); TestHostSpawnsAfterReadyAndBlob(); TestReadyTimeoutAndLevelReset(); TestLeaveAndLateJoin(); TestRejoinRespawnsAfterForget(); TestEarlyReadySurvivesLevelLoad(); TestClientWorld(); TestClientWorldLost();
+    TestBlobIds(); TestBlobStore(); TestHostSpawnsAfterReadyAndBlob(); TestReadyTimeoutAndLevelReset(); TestLeaveAndLateJoin(); TestRejoinRespawnsAfterForget(); TestEarlyReadySurvivesLevelLoad(); TestClientWorld(); TestClientWorldLost(); TestClientWorldBlobWait();
     std::printf(g_fail ? "%d FAILED\n" : "all director tests passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

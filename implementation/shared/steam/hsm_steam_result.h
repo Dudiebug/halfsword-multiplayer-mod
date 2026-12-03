@@ -25,7 +25,7 @@ inline std::string ResultText(int result) {
     switch (result) {
         case kResultFail: return "Steam failed" + n + ", try again";
         case kResultNoConnection: return "Steam is offline" + n + ", check your connection";
-        case kResultAccessDenied: return "Steam refused it" + n;
+        case kResultAccessDenied: return "Steam refused it" + n + ": this Steam account may not own Half Sword";   // CreateLobby: no rights to play the app
         case kResultTimeout: return "Steam timed out" + n + ", try again";
         case kResultLimitExceeded: return "too many lobbies made" + n + ", wait a minute";
         case kResultNoResult: return "Steam gave no answer, try again";

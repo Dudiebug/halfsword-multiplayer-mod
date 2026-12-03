@@ -107,6 +107,10 @@ struct Config {
     // long after the last fighter spawn here, and so does a host's queued respawn. 0-500; 0: one a frame, as in
     // 0.8.2-beta1. Per machine.
     int spawnGapMs = 120;
+    // standin_blob_wait_ms (#4496): a stand-in whose Spawn names a loadout that has not arrived here appears after this
+    // long in the newest loadout this machine has for that player (or the default one), and is made again in its own
+    // when that arrives. 0-60000; 0: waits for the loadout however long it takes, as before. Per machine.
+    int standInBlobWaitMs = 2000;
     // A test switch, off by default: every stand-in here has Box1 stop blocking bodies, and its DriverSkeleton and
     // CharacterMesh_Head lose collision, all back when it becomes a live fighter (standin_rig.cpp). standin_parts_off=1.
     // Per machine; owner sync.
@@ -129,6 +133,9 @@ struct Config {
     // with no player near, and the bots left of a wave in which nothing spawned or died for 5 minutes (#2413;
     // match/hsm_bot_watchdog.h). bot_watchdog=0: a stuck bot holds its wave. Host only.
     bool botWatchdog = true;
+    // max_bots_alive (#4502): a host running Survival or Zombies keeps at most this many bots alive at once (1-10; Zombies
+    // also one per player). The wave sizes do not change: its other bots come as these fall. MatchConfig::maxBotsAlive.
+    int maxBotsAlive = 10;
     // true (default from 0.8.0-pre50): a client removes the fighters only its own copy of the level has (the level starts
     // its stock foes on every machine) every frame for 6 s after the level's start-up, and once a second after that, match or
     // no match (#2754; match/hsm_foreign_purge.h). purge_early=0: once a second, only while a match runs. Client only.
@@ -185,13 +192,13 @@ struct Config {
     // distance (proximity: full volume within voiceNearM, silent past voiceFarM) or every living player hears every
     // living one (everyone); two players hear each other at the narrower of their settings. A fighter below voiceCutoff
     // of full consciousness (or knocked out, or dead) is cut off unless its voiceCut is false; the dead hear only the
-    // dead. Also each player's own: voiceMic (push to talk on voiceKey by default, an open microphone above voiceLevelDb, or off), voiceDevice (a
+    // dead. Also each player's own: voiceMic (off by default, push to talk on voiceKey, or an open microphone above voiceLevelDb), voiceDevice (a
     // Windows recording device by name; empty: the Windows default, recorded by Steam) and voiceVolume. The multiplayer
     // page and the in-match menu change them and write them back (SaveIniValues).
-    bool voice = false;
+    bool voice = true;           // on, with the microphone off (public #1431; voice::StartVoiceFromIni)
     voice::Reach voiceReach = voice::Reach::Proximity;   // when voice is on
     bool voiceCut = true;        // false: keep talking when knocked out or low on consciousness
-    voice::Mic voiceMic = voice::Mic::PushToTalk;
+    voice::Mic voiceMic = voice::Mic::Off;
     std::string voiceDevice;
     float voiceLevelDb = -40.f;
     int voiceKey = 'V';          // a virtual-key code
@@ -265,6 +272,10 @@ struct Config {
     // published). buildName: the build named by a launcher with -hsmbuild=, shown on your card; empty: none.
     bool buildCards = true;
     bool joinSound = true;    // join_sound: the game's menu click sound when a player joins
+    // Discord rich presence (net/discord_presence.h, #4162): discord_presence=0 turns it off; discord_app_id is the HSMMod
+    // application's Discord id. No valid id: off.
+    bool discordPresence = true;
+    std::string discordAppId;
     // loadout_trial=1: a trial. LOADOUT shows in the mod's pause menu and opens the game's own inventory screen over the
     // match (match/hsm_pause_panel.h). The screen was made for the Tavern; the trial is there to see what it does in an arena.
     bool loadoutTrial = false;
@@ -296,6 +307,7 @@ struct Config {
     style::MenuLook uiLook = style::MenuLook::Classic;
     // hud_opacity: the match HUD, the chat and the fighter card drawn at this opacity, 0.3 to 1 (the default: 1).
     double hudOpacity = 1.0;
+    int hudSize = 100;   // hud_size: HUD SIZE in percent (style::kHudSizes); the match HUD, chat, notices and fighter card
     std::string reportUrl = "https://reports.dudiebug.net";
     // One request to api.github.com at startup, asking whether a newer HSMMod release exists (net/update_check.h).
     bool updateCheck = true;
@@ -333,6 +345,11 @@ struct Config {
     // combat_copies=1: every blow (HitClaim) and blade knock also goes once unreliably, beside the reliable copy: a lost
     // packet then costs nothing instead of a resend round trip. Duplicates are dropped by claim id. Sender's setting.
     bool combatCopies = false;
+    // input_timeline=1: send this machine's input timeline (rev 42 InputBatch: the newest 8 input frames, ~600 bytes, every
+    // input frame to the host and every mesh peer, relayed by the host). Receivers only measure it (the netstats line's input
+    // margin and predicted share; docs/PLAN_COMPETITIVE_NETCODE.md Phase 4 is not done), and it is ~55% of a player's stream
+    // bytes (docs/PLAN_NETCODE_OPT.md), so it is off unless a test needs those numbers. Sender's setting.
+    bool inputTimeline = false;
     // min_fps (0 off, else 20..240): warn in the chat when this machine's frame rate stays under it (its pose stream thins).
     int minFps = 0;
     // direct_p2p=1: share this machine's addresses with lobby members (Steam ICE), so players who are not Steam friends
@@ -426,6 +443,7 @@ void ReadModRuleKeys(Config& c);
 const char* RoleName(Role r);
 bool SaveHelpImprove(bool on);   // writes help_improve= (and help_improve_asked=1) under [net] in HSMMod.ini, the rest untouched; false: could not
 const char* UiStyleName(style::MenuLook look);   // dark, game or classic: the ui_style value
+void SetHudSize(int pct, const char* from);   // HUD SIZE: used at once (style::UseHudSize), written as hud_size=, logged
 bool SaveUiStyle(style::MenuLook look);  // writes ui_style= and ui_style_moved=1 under [net] in HSMMod.ini (used from the next start); false: could not
 // Writes these keys under [section] (default [net]) in HSMMod.ini in one replace, the rest of the file untouched; false: could not.
 bool SaveIniValues(const std::vector<std::pair<std::string, std::string>>& keys, const char* section = "net");

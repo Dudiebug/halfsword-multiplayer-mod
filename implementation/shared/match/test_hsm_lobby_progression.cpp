@@ -33,8 +33,9 @@ int main() {
     selected = 0;
     for (const ModeCard& m : on.modes) selected += m.selected;
     CHECK(selected == 1);                              // the formats are all unselected
-    CHECK(on.settings.size() == 4 && on.settings[0].id == LobbyRow::Players && on.settings[1].id == LobbyRow::Damage && on.settings[2].id == LobbyRow::DeadWeight &&
-          on.settings[3].id == LobbyRow::WeaponWeight && on.maps.empty());   // the player limit, player damage and the weights alone
+    CHECK(on.settings.size() == 5 && on.settings[0].id == LobbyRow::Players && on.settings[1].id == LobbyRow::Damage && on.settings[2].id == LobbyRow::DeadWeight &&
+          on.settings[3].id == LobbyRow::WeaponWeight && on.settings[4].id == LobbyRow::ScaleFights && on.maps.empty());   // the player limit, player damage, the weights and Scale fights alone
+    CHECK(on.settings[4].label == "Scale fights" && on.settings[4].value == "On" && on.settings[4].enabled && !on.settings[4].hint.empty());   // on by default
     CHECK(on.start);
 
     LobbyScene member = BuildLobbyScene(Lobby(false, true));

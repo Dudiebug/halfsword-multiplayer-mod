@@ -36,6 +36,7 @@ private:
     ue::UObject* obj_ = nullptr;
     int32_t index_ = -1;
     uint64_t nextScan_ = 0, nextLive_ = 0;
+    uint32_t seenSwaps_ = 0;   // the swaps (by any overlay) this one has looked for itself
 };
 
 }  // namespace hsm::ui

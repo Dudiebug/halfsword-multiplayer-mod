@@ -190,12 +190,20 @@ bool Init() {
     g.GetHSteamPipe = Fn<Api::GetHSteamPipe_t>("SteamAPI_GetHSteamPipe");
     if (!g.GetHSteamPipe) { step(2, "steam_api64.dll has no SteamAPI_GetHSteamPipe"); return false; }
     // Half Sword ships OnlineSubsystemSteam disabled, so the game itself never calls SteamAPI_Init.
-    static bool triedInit = false;
-    if (g.GetHSteamPipe() == 0 && !triedInit) {
-        triedInit = true;
+    // Retried, 10 s apart and doubling to 5 min: a player who starts Steam after the game (public #4406) gets online
+    // without a restart. Each try is timed (it runs on the game thread).
+    static ULONGLONG nextInit = 0, gapMs = 10000;
+    static int initTries = 0;
+    if (g.GetHSteamPipe() == 0 && GetTickCount64() >= nextInit) {
         auto init = Fn<bool (*)()>("SteamAPI_Init");
+        const ULONGLONG t0 = GetTickCount64();
         bool ok = init && init();
-        HSM_LOG("steam: the game had not initialised Steam; SteamAPI_Init() %s", ok ? "succeeded" : "failed (is Steam running, and was the game started by Steam?)");
+        const ULONGLONG took = GetTickCount64() - t0;
+        nextInit = GetTickCount64() + gapMs;
+        gapMs = gapMs * 2 < 300000 ? gapMs * 2 : 300000;
+        if (initTries++ == 0 || ok || took > 100)
+            HSM_LOG("steam: the game had not initialised Steam; SteamAPI_Init() %s (try %d, %llu ms)",
+                    ok ? "succeeded" : "failed (is Steam running, and was the game started by Steam?)", initTries, (unsigned long long)took);
     }
     if (g.GetHSteamPipe() == 0) { step(3, "Steam is not initialised (no pipe)"); return false; }
     g_mm = Fn<void* (*)()>("SteamAPI_SteamMatchmaking_v009") ? Fn<void* (*)()>("SteamAPI_SteamMatchmaking_v009")() : nullptr;

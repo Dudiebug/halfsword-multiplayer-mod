@@ -96,7 +96,7 @@ static LobbyLocal InLobby(Format f, int players = 4) {
 static void TestLobby() {
     LobbyScene teams = BuildLobbyScene(InLobby(Format::TwoTeams)), tdm = BuildLobbyScene(InLobby(Format::CrossbowTDM));
     std::vector<LobbyRow> a, b;
-    for (const SettingRow& r : teams.settings) if (r.id != LobbyRow::Crossbows) a.push_back(r.id);
+    for (const SettingRow& r : teams.settings) if (r.id != LobbyRow::Crossbows && r.id != LobbyRow::Giants) a.push_back(r.id);   // a Giant holds no crossbow
     for (const SettingRow& r : tdm.settings) b.push_back(r.id);
     CHECK(a == b && !b.empty());
     bool hasCrossbows = false, hasTeams = false, hasKit = false, hasMyTeam = false;

@@ -219,7 +219,7 @@ int main() {
         }
         CHECK(allowed == 7);
         // The card needs the format's map as well: a format that fights nowhere in the arenas takes none of the seven.
-        for (size_t i = 0; i < MapCount(); ++i) CHECK(!MapAllowsMatch(kMaps[i], Format::Zombies, Gear::Own, true));
+        for (size_t i = 0; i < MapCount(); ++i) CHECK(!MapAllowsMatch(kMaps[i], Format::CaptureTheFlag, Gear::Own, true));
         // The same card without Blossfechten takes the Forest, the Abyss, the layouts: Duel and Last man standing share the rule.
         for (size_t i = 0; i < MapCount(); ++i)
             CHECK(MapAllowsMatch(kMaps[i], Format::Duel, Gear::Own) == MapAllowsMatch(kMaps[i], Format::LastManStanding, Gear::Own));

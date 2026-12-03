@@ -174,7 +174,13 @@ void Rebuild() {
     ++g.version;
     if (!g.report.complete) return;
     const std::string line = ReportLogLine(g.report);
-    if (line != g.logged) { g.logged = line; HSM_LOG("modrules: my mods: %s", line.c_str()); }
+    if (line != g.logged) {
+        g.logged = line;
+        // The Half Sword Performance Mod loads as winhttp.dll beside the exe. Not a lobby rule (Vanilla would refuse it), but
+        // its fixes change what a report shows (#4383: double heads), so the log names it.
+        const bool hspm = FileExists(ModFilePath(L"winhttp.dll"));
+        HSM_LOG("modrules: my mods: %s%s", line.c_str(), hspm ? ", winhttp.dll (Half Sword Performance Mod's loader; not a lobby rule)" : "");
+    }
 }
 }  // namespace
 

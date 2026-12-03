@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <vector>
 
 static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
@@ -724,7 +725,75 @@ static void TestFlailHeadThroughPlayback() {
     }
 }
 
+// ClockState's jitter quantile (a window kept sorted) equals the plain k-th smallest of the window's lateness, under
+// random jitter, bursts, a long gap that empties the window, and a push rate fast enough to fill the ring.
+static void TestJitterQuantileMatchesNthElement() {
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> jit(0.0, 40.0);
+    for (int run = 0; run < 3; ++run) {
+        ppdetail::ClockState c;
+        c.SetQuantile(run == 0 ? 0.95 : run == 1 ? 0.5 : 0.99);
+        std::vector<std::pair<double, double>> win, late;   // reference windows, as ClockState keeps them
+        double ts = 0.0;
+        const double step = run == 2 ? 2.0 : 1000.0 / 60.0;   // run 2: 500 Hz, past the 1024-sample ring in 8 s
+        for (int i = 0; i < 6000; ++i) {
+            ts += step;
+            if (i == 3000) ts += 20000.0;   // a gap longer than both windows
+            const double rx = ts + 50.0 + jit(rng) + ((i / 200) % 2 ? 30.0 : 0.0);
+            c.Observe(rx, ts);
+            win.push_back({rx, rx - ts});
+            while (win.size() > 8 && rx - win.front().first > kPlayClockWindowMs) win.erase(win.begin());
+            while (win.size() > ppdetail::ClockState::kOffsetCap) win.erase(win.begin());
+            double mn = INFINITY;
+            for (const auto& w : win) mn = std::min(mn, w.second);
+            late.push_back({rx, rx - ts - mn});
+            while (late.size() > ppdetail::ClockState::kJitterCap) late.erase(late.begin());
+            while (late.size() > 8 && rx - late.front().first > kPlayJitterWindowMs) late.erase(late.begin());
+            std::vector<double> v;
+            for (const auto& l : late) v.push_back(std::max(0.0, l.second));
+            const double q = run == 0 ? 0.95 : run == 1 ? 0.5 : 0.99;
+            size_t k = static_cast<size_t>(std::ceil(static_cast<double>(v.size()) * q));
+            k = std::clamp<size_t>(k, 1, v.size()) - 1;
+            std::nth_element(v.begin(), v.begin() + static_cast<long>(k), v.end());
+            CHECK(c.Offset() == mn);
+            CHECK(c.J95() == v[k]);
+        }
+    }
+}
+
+// Rev 56 (pose codec v3): the bodies the codec does not carry get their velocities back from the neighbouring frames.
+static void TestRebuildVelocitiesFromNeighbours() {
+    const int b = 3;   // spine_03: a body, not sent
+    CHECK(kPoseHasBody[b] && !kPoseSendsVel[b] && kPoseSendsVel[kBoneHandR]);
+    const V3 v{120.0, -60.0, 30.0};
+    const double wDeg = 90.0;   // about +Z
+    auto at = [&](uint32_t ts) {
+        PoseFrame f{};
+        f.tsMs = ts;
+        const double s = ts / 1000.0;
+        for (int i = 0; i < kPoseBones; ++i) {
+            f.bones[i].pos = V3{v.x * s, v.y * s, v.z * s};
+            const double h = wDeg * s * 3.14159265358979323846 / 360.0;
+            f.bones[i].rot = Q4{0, 0, std::sin(h), std::cos(h)};
+        }
+        f.bones[kBoneHandR].vel = V3{1, 2, 3};   // sent: left alone
+        return f;
+    };
+    PoseFrame a = at(1000), c = at(1033), n = at(1066);
+    ppdetail::RebuildVelocities(&a, c, &n);   // central
+    CHECK(std::fabs(c.bones[b].vel.x - v.x) < 1e-6 && std::fabs(c.bones[b].vel.y - v.y) < 1e-6 && std::fabs(c.bones[b].vel.z - v.z) < 1e-6);
+    CHECK(std::fabs(c.bones[b].angVelDeg.z - wDeg) < 1e-6 && std::fabs(c.bones[b].angVelDeg.x) < 1e-9);
+    CHECK(c.bones[kBoneHandR].vel.x == 1 && c.bones[kBoneHandR].vel.z == 3);
+    PoseFrame e = at(1066);
+    ppdetail::RebuildVelocities(&c, e, nullptr);   // newest: backward
+    CHECK(std::fabs(e.bones[b].vel.x - v.x) < 1e-6 && std::fabs(e.bones[b].angVelDeg.z - wDeg) < 1e-6);
+    PoseFrame g = at(1400);
+    ppdetail::RebuildVelocities(&e, g, nullptr);   // across a gap past kPlayRebuildMaxSpanMs: nothing to rebuild from
+    CHECK(g.bones[b].vel.x == 0.0 && g.bones[b].angVelDeg.z == 0.0);
+}
+
 int main() {
+    TestJitterQuantileMatchesNthElement();
     TestDuplicatesAndReorderingHandled();
     TestHermiteExactOnEndpointsAndConstantVelocity();
     TestHermiteContinuityAcrossFrameBoundary();
@@ -747,6 +816,7 @@ int main() {
     TestNoNaNUnderRandomizedStream();
     TestGripCarriedThroughPlayback();
     TestFlailHeadThroughPlayback();
+    TestRebuildVelocitiesFromNeighbours();
 
     if (g_fail == 0) {
         std::printf("test_hsm_poseplay: all passed\n");

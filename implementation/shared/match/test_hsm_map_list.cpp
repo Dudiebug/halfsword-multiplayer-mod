@@ -29,7 +29,7 @@ static void TestEffective() {
     CHECK(EffectiveMap(Format::Duel, "") == Idx("Alley"));                                 // no pick: first allowed
     CHECK(EffectiveMap(Format::Duel, "/Game/Maps/Abyss/Abyss_Map_Open_EA") == Idx("Alley"));  // pick not allowed
     CHECK(EffectiveMap(Format::Zombies, "") == Idx("Abyss"));
-    CHECK(EffectiveMap(Format::Zombies, "/Game/Maps/Arenas/Map_Arena_Yard") == Idx("Abyss"));
+    CHECK(EffectiveMap(Format::Zombies, "/Game/Maps/Arenas/Map_Arena_Yard") == Idx("Yard"));   // Zombies on any arena (#1349)
     CHECK(EffectiveMap(Format::FreeForAll, "/Game/Maps/Map_Hub_Tavern_Frank") == Idx("Alley"));   // not pickable
     CHECK(EffectiveMap(Format::FreeForAll, "nonsense") == Idx("Alley"));
 }
@@ -46,7 +46,7 @@ static void TestRows() {
     CHECK(d[Idx("Pit")].label == "Pit");
 
     std::vector<MapRow> z = MapRows(Format::Zombies, "");
-    CHECK(Shown(z) == 1 && z[Idx("Abyss")].shown && z[Idx("Abyss")].selected && Selected(z) == 1);
+    CHECK(Shown(z) == Shown(MapRows(Format::FreeForAll, "")) + 1 && z[Idx("Abyss")].shown && z[Idx("Abyss")].selected && Selected(z) == 1);   // the arenas and the Abyss (#1349)
 
     std::vector<MapRow> f = MapRows(Format::FreeForAll, "/Game/Maps/Map_Hub_Tavern_Frank");
     CHECK(Shown(f) == 8);                                              // the pickable arenas, Forest too; the Abyss is for Zombies and Infection

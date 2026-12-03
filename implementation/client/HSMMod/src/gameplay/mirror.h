@@ -43,7 +43,7 @@ public:
 private:
     static constexpr uint8_t kEntity = 1;    // the bench's own StandIns and OwnerStreams: any player entity
     struct Packet {
-        std::array<uint8_t, kPoseMsgMaxBytes> bytes{};
+        std::array<uint8_t, kPoseMsgMaxBytes + kVitalsMsgBytes> bytes{};   // rev 56: a pose may carry its Vitals
         uint16_t size = 0;
     };
     struct Truth { uint32_t tsMs; sync::V3 hand[2]; };

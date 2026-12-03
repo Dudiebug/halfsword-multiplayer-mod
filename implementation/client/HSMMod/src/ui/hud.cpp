@@ -39,6 +39,9 @@ struct State {
     Format tagFormat = Format::Duel;
     bool tagsOff = false;                                                                                       // a name was not found: hidden for good
     Blur board; Slot boardSlot{nullptr}; bool boardInCorner = false; Text boardTitle, boardFooter; Box boardLegend; Text legendDown, legendDead; BoardLine boardHeader; std::array<BoardLine, kBoardRows> boardLines;
+    // The board's rows are made a few per frame after the HUD (all at once if the board must show first): made together they
+    // were most of a 100-150 ms frame on every UI_HUD swap (a respawn, a new round).
+    Box boardRows; size_t boardMade = 0; int boardFrames = 0; uint64_t buildStartMs = 0;
 } g;
 
 // Text in the game's font with a dark outline.
@@ -218,7 +221,8 @@ void BuildBoard(Canvas& root) {
     g.boardTitle = MakeInk(style::type::kCard, style::kMenuAccentInk, Justify::Left, skin::Face::Heading);
     col.Add(g.boardTitle).Align(HAlign::Left, VAlign::Top).Padding({0, 0, 0, 10});
     g.boardHeader = MakeBoardLine(col, style::type::kBody, style::kMenuDim);   // its words come from the scene (Board::heads)
-    for (BoardLine& l : g.boardLines) l = MakeBoardLine(col, style::type::kEmphasis, style::kMenuText);
+    g.boardRows = g.kit.MakeColumn();   // the rows go in here as they are made, above the footer and the legend
+    col.Add(g.boardRows).Align(HAlign::Fill, VAlign::Top);
     g.boardFooter = MakeInk(style::type::kEmphasis, style::kMenuWarn);
     col.Add(g.boardFooter).Align(HAlign::Left, VAlign::Top).Padding({0, 10, 0, 0});
     g.boardLegend = g.kit.MakeRow();   // what DOWN and DEAD mean, one line under the board
@@ -229,6 +233,7 @@ void BuildBoard(Canvas& root) {
     g.boardLegend.Add(g.legendDead).Align(HAlign::Left, VAlign::Center);
 }
 
+constexpr size_t kBoardRowsPerFrame = 3;
 constexpr float kTagFont = style::type::kEmphasis;   // the nearest tag; the farthest is kHint
 
 void BuildTags(Canvas& root) {
@@ -295,8 +300,21 @@ void ApplyTags(const std::vector<NameTagSrc>& src) {
     }
 }
 
+// Makes board rows until `want` exist (at most kBoardRows); logs once when all are made.
+void GrowBoard(size_t want) {
+    if (g.boardMade >= kBoardRows || !g.boardRows) return;
+    want = want < kBoardRows ? want : kBoardRows;
+    if (g.boardMade >= want) return;
+    ++g.boardFrames;
+    while (g.boardMade < want) g.boardLines[g.boardMade++] = MakeBoardLine(g.boardRows, style::type::kEmphasis, style::kMenuText);
+    if (g.boardMade == kBoardRows)
+        HSM_LOG("hud: board rows made (%zu, over %d frame(s), %llu ms after the HUD)", g.boardMade, g.boardFrames,
+                (unsigned long long)(GetTickCount64() - g.buildStartMs));
+}
+
 bool Build() {
     g.built = true;
+    g.buildStartMs = GetTickCount64();
     g.kit = Kit(host.Obj(), Vis::HitTestInvisible);
     Canvas root = g.kit.Root();
     if (!root) { HSM_LOG("hud: UI_HUD root is not a CanvasPanel; match HUD disabled"); return false; }
@@ -308,7 +326,7 @@ bool Build() {
     if (const float a = style::HudOpacity(); a < 1.f)   // hud_opacity (the name tags take it in their own fade)
         for (Widget* x : std::initializer_list<Widget*>{&g.top, &g.bannerBox, &g.hold, &g.dead, &g.board}) x->Opacity(a);
     if (!g.pillText || !g.banner || !g.holdText || !g.boardTitle) { HSM_LOG("hud: could not make the match HUD widgets"); return false; }
-    HSM_LOG("hud: match HUD added to UI_HUD");
+    HSM_LOG("hud: match HUD added to UI_HUD (%llu ms)", (unsigned long long)(GetTickCount64() - g.buildStartMs));
     return true;
 }
 
@@ -402,7 +420,8 @@ void ApplyBoard(const Board& b) {
     g.boardHeader.name.Set(b.heads.player); g.boardHeader.kills.Set(b.heads.kills); g.boardHeader.deaths.Set(b.heads.deaths);
     g.boardHeader.score.Set(b.heads.score); g.boardHeader.ping.Set(b.heads.ping);
     const size_t n = b.rows.size() + b.bracket.size();       // the fighters, then a Tournament's bracket (Tab)
-    for (size_t i = 0; i < g.boardLines.size(); ++i) {
+    GrowBoard(n);
+    for (size_t i = 0; i < g.boardMade; ++i) {
         g.boardLines[i].frame.Show(i < n);
         if (i < n) ApplyBoardLine(g.boardLines[i], i < b.rows.size() ? b.rows[i] : b.bracket[i - b.rows.size()]);
     }
@@ -425,12 +444,18 @@ void HudTick(const HudScene& s, const std::vector<NameTagSrc>& tags, Format form
     if (host.Follow(s.visible, g.built) == HudHost::Step::Changed) g = State{};
     if (!host.Obj()) return;
     if (!g.built && !Build()) return;
+    // HUD SIZE (#4235): each piece scaled about the point its slot anchors (sent only on a change).
+    const float k = style::HudScale();
+    g.top.Pivot({0.5, 0}); g.top.Scale(k);
+    for (Widget* w : {static_cast<Widget*>(&g.bannerBox), static_cast<Widget*>(&g.hold), static_cast<Widget*>(&g.dead)}) { w->Pivot({0.5, 0.5}); w->Scale(k); }
+    g.board.Pivot(g.boardInCorner ? Vec2{1, 1} : Vec2{0.5, 0}); g.board.Scale(k);
     ApplyTop(s);
     Apply(g.banner, s.banner, s.board.results ? kResultsBannerScale : 1.f);
     Apply(g.bannerSub, s.bannerSub, s.board.results ? kResultsSubScale : 1.f);
     ApplyHold(s.hold);
     ApplyDead(s.dead);
     ApplyBoard(s.board);
+    if (!s.board.visible) GrowBoard(g.boardMade + kBoardRowsPerFrame);
     g.tagFormat = format;
     ApplyTags(s.visible ? tags : std::vector<NameTagSrc>{});
 }

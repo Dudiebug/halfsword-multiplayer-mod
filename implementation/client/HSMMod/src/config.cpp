@@ -89,6 +89,10 @@ constexpr char kDefaultIni[] =
     "build_cards=1\n"
     "; 1: a short sound from the game's menus when a player joins your lobby or session; 0: off\n"
     "join_sound=1\n"
+    "; 1: your Discord card shows the lobby's mode, map and player count while Discord runs (needs discord_app_id); 0: off\n"
+    "discord_presence=1\n"
+    "; the HSMMod application's Discord id (a 17-20 digit number) for discord_presence; blank: no Discord presence\n"
+    "discord_app_id=\n"
     "; 1: a trial: LOADOUT in the mod's pause menu opens the game's own inventory screen over the match. The screen was made for the Tavern and may not work in an arena; Esc closes it. 0: off\n"
     "loadout_trial=0\n"
     "; 1: leave custom maps named as a test (Test_Arena, MapTest, test01) out of the map picker; 0: list them too\n"
@@ -110,6 +114,8 @@ constexpr char kDefaultIni[] =
     "; host: 1 kills a wave bot that fell through the floor or stood still for 90 s with no player near, and the bots left of a\n"
     "; wave in which nothing spawned or died for 5 minutes, so a stuck bot cannot hold a wave for ever; 0: off\n"
     "bot_watchdog=1\n"
+    "; host: Survival and Zombies keep at most this many bots alive at once (1-10); a wave's other bots come as these fall\n"
+    ";max_bots_alive=10\n"
     "; client: 1 removes the foes only this machine sees (the level starts its own on every machine) every frame for the first\n"
     "; seconds of a level, and in a lobby between matches too; 0: once a second, and only while a match is running\n"
     "purge_early=1\n"
@@ -118,6 +124,8 @@ constexpr char kDefaultIni[] =
     ";hair_settle=1\n"
     "; ms between two fighters appearing on this machine at a match start or a respawn (0-500; 0: one a frame)\n"
     ";spawn_gap_ms=120\n"
+    "; ms a stand-in waits for its player's loadout before it appears in the last one this machine has (0: waits for it)\n"
+    ";standin_blob_wait_ms=2000\n"
     "; competitive netcode (on by default). competitive=1 sets every key below to its competitive value; a key you\n"
     ";   uncomment still wins. competitive=0 goes back to the netcode before protocol rev 42.\n"
     "competitive=1\n"
@@ -129,6 +137,8 @@ constexpr char kDefaultIni[] =
     ";late_send=1\n"
     "; 1: every blow also goes once unreliably beside the reliable copy (a lost packet costs nothing)\n"
     ";combat_copies=1\n"
+    "; 1: also send your input timeline (~36 KB/s to each player; only for the netstats input margin numbers)\n"
+    ";input_timeline=0\n"
     "; warn in the chat when your frame rate stays under this (0: never)\n"
     ";min_fps=60\n"
     "; the other fighters' playout buffer: the share of late poses it waits for (0.5-0.99) and its margin in ms (0-50)\n"
@@ -160,18 +170,23 @@ constexpr char kDefaultIni[] =
     "ui_style_moved=1\n"
     "; the opacity of the match HUD, the chat and the fighter card: 0.3 (faint) to 1 (solid, the default).\n"
     "hud_opacity=1\n"
-    "; voice chat (the multiplayer page and the Esc menu in a match change these). voice=1 turns it on for you (0, the\n"
-    "; default: you neither talk nor hear); voice_reach=proximity fades voices with distance (full volume within\n"
+    "; the size of the match HUD, the chat, the notices and the fighter card in percent: 70, 85, 100 (the default), 115 or\n"
+    "; 130. SETTINGS on the multiplayer page (HUD SIZE) changes it.\n"
+    "hud_size=100\n"
+    "; voice chat (the multiplayer page and the Esc menu in a match change these). voice=1 turns it on for you (the\n"
+    "; default, with voice_mode=off: you hear the others, nobody hears you); 0: you neither talk nor hear;\n"
+    "; voice_reach=proximity fades voices with distance (full volume within\n"
     "; voice_near_m, silent past voice_far_m), everyone lets every living player hear every living one; between two\n"
     "; players the narrower setting holds. voice_cut=0 keeps you talking when knocked out. Your microphone:\n"
     "; voice_mode=ptt sends while voice_key is held (a letter, a digit, f1..f12, mouse4 or mouse5), level sends while you\n"
-    "; speak above voice_level_db (-60 picks up whispers, -30 only a firm voice), off never sends. voice_device: a\n"
+    "; speak above voice_level_db (-60 picks up whispers, -30 only a firm voice), off never sends (the default). voice_device: a\n"
     "; recording device's name (empty: the Windows default). A fighter below voice_cutoff percent of full consciousness,\n"
     "; knocked out or dead is cut off; the dead hear the dead. votekick=1 lets players vote a player out of your session.\n"
-    "voice=0\n"
+    "voice=1\n"
+    "voice_moved=1\n"
     "voice_reach=proximity\n"
     "voice_cut=1\n"
-    "voice_mode=ptt\n"
+    "voice_mode=off\n"
     "voice_device=\n"
     "voice_level_db=-40\n"
     "voice_key=v\n"
@@ -333,6 +348,12 @@ bool SaveHelpImprove(bool on) { return SaveIniValues({{"help_improve", on ? "1" 
 const char* UiStyleName(style::MenuLook look) {
     return look == style::MenuLook::Classic ? "classic" : look == style::MenuLook::Game ? "game" : "dark";
 }
+void SetHudSize(int pct, const char* from) {
+    if (style::SaneHudSize(pct) == style::HudSize()) return;
+    style::UseHudSize(pct);
+    const bool saved = SaveIniValues({{"hud_size", std::to_string(style::HudSize())}});
+    HSM_LOG("%s: HUD size %d%%%s", from, style::HudSize(), saved ? "" : " (HSMMod.ini could not be written; this start only)");
+}
 bool SaveUiStyle(style::MenuLook look) { return SaveIniValues({{"ui_style", UiStyleName(look)}, {"ui_style_moved", "1"}}); }
 
 void ReadModRuleKeys(Config& c) {
@@ -407,10 +428,12 @@ Config LoadConfig() {
     c.standInBoxFix = ReadString(ini, L"standin_box_fix", "1") != "0";
     c.hairSettle = ReadString(ini, L"hair_settle", "1") != "0";
     c.spawnGapMs = std::clamp(std::atoi(ReadString(ini, L"spawn_gap_ms", "120").c_str()), 0, 500);
+    c.standInBlobWaitMs = std::clamp(std::atoi(ReadString(ini, L"standin_blob_wait_ms", "2000").c_str()), 0, 60000);
     c.fenceFix = ReadString(ini, L"fence_fix", "1") != "0";
     c.cryptsPauseLift = ReadString(ini, L"crypts_pause_lift", "1") != "0";
     c.cryptsRandomCharacter = ReadString(ini, L"crypts_random_character", "1") != "0";
     c.botWatchdog = ReadString(ini, L"bot_watchdog", "1") != "0";
+    c.maxBotsAlive = std::clamp(std::atoi(ReadString(ini, L"max_bots_alive", "10").c_str()), 1, 10);
     c.purgeEarly = ReadString(ini, L"purge_early", "1") != "0";
     c.stuckArmorGate = ReadString(ini, L"stuck_armor_gate", "1") != "0";
     c.detour = ReadString(ini, L"detour", "1") != "0";
@@ -419,6 +442,7 @@ Config LoadConfig() {
     const bool cp = c.competitive;   // the competitive preset only changes defaults: a key in the file still wins
     c.lateSend = ReadString(ini, L"late_send", cp ? "1" : "0") == "1";
     c.combatCopies = ReadString(ini, L"combat_copies", cp ? "1" : "0") == "1";
+    c.inputTimeline = ReadString(ini, L"input_timeline", "0") == "1";
     c.minFps = std::atoi(ReadString(ini, L"min_fps", cp ? "60" : "0").c_str());
     if (c.minFps != 0) c.minFps = Clamp(c.minFps, 20, 240);
     c.directP2P = ReadString(ini, L"direct_p2p", "1") != "0";
@@ -448,15 +472,18 @@ Config LoadConfig() {
     c.progressionFightEnd = ReadString(ini, L"progression_fight_end", "1") != "0";
     c.progressionClaimG = ReadString(ini, L"progression_claim_g", "1") != "0";
     c.progressionRounds = ReadString(ini, L"progression_rounds", "1") != "0";
-    c.voice = ReadString(ini, L"voice", "0") != "0";
+    const voice::StartVoice startVoice = voice::StartVoiceFromIni(ReadString(ini, L"voice_moved", "0") == "1", ReadString(ini, L"voice", "1"),
+                                                                  ReadString(ini, L"voice_mode", "off"));   // public #1431: on, microphone off
+    c.voice = startVoice.on;
     {
         const std::string reach = ReadString(ini, L"voice_reach", "proximity");
         c.voiceReach = voice::ReachFromIni(reach, voice::Reach::Proximity);
         if (c.voiceReach == voice::Reach::Off) c.voiceReach = voice::Reach::Proximity;   // off is voice=0
         if (reach != "proximity" && reach != "everyone") HSM_LOG("config: voice_reach=%s is not proximity or everyone; using proximity", reach.c_str());
         c.voiceCut = ReadString(ini, L"voice_cut", "1") != "0";
-        const std::string mode = ReadString(ini, L"voice_mode", "ptt");
-        if (!voice::MicFromIni(mode, c.voiceMic)) HSM_LOG("config: voice_mode=%s is not ptt, level or off; using ptt", mode.c_str());
+        const std::string& mode = startVoice.mode;
+        c.voiceMic = voice::Mic::Off;
+        if (!voice::MicFromIni(mode, c.voiceMic)) HSM_LOG("config: voice_mode=%s is not ptt, level or off; using off", mode.c_str());
         c.voiceDevice = ReadString(ini, L"voice_device", "");
     }
     c.voiceLevelDb = float(Clamp(std::atoi(ReadString(ini, L"voice_level_db", "-40").c_str()), voice::kLevelMinDb, voice::kLevelMaxDb));
@@ -505,6 +532,8 @@ Config LoadConfig() {
     c.taggerSpeed = ReadString(ini, L"tagger_speed", "1") != "0";
     c.buildCards = ReadString(ini, L"build_cards", "1") != "0";
     c.joinSound = ReadString(ini, L"join_sound", "1") != "0";
+    c.discordPresence = ReadString(ini, L"discord_presence", "1") != "0";
+    c.discordAppId = ReadString(ini, L"discord_app_id", "");   // blank until the HSMMod Discord application exists
     c.loadoutTrial = ReadString(ini, L"loadout_trial", "0") == "1";
     c.hideTestMaps = ReadString(ini, L"hide_test_maps", "1") != "0";
     c.clawMirror = ReadString(ini, L"claw_mirror", "1") != "0";
@@ -541,6 +570,8 @@ Config LoadConfig() {
     }
     c.hudOpacity = hsm::style::SaneHudOpacity(std::atof(ReadString(ini, L"hud_opacity", "1").c_str()));
     if (c.hudOpacity < 1.0) HSM_LOG("config: hud_opacity=%.2f", c.hudOpacity);
+    c.hudSize = hsm::style::SaneHudSize(std::atoi(ReadString(ini, L"hud_size", "100").c_str()));
+    if (c.hudSize != 100) HSM_LOG("config: hud_size=%d", c.hudSize);
 #ifdef HSM_TESTBENCH
     c.reports = false; c.helpImprove = false; c.helpImproveAsked = true;   // a test build sends nothing to the mod's report server
 #endif   // already on: nothing to ask
@@ -622,6 +653,7 @@ Config LoadConfig() {
             c.standInTwoHandPose ? 1 : 0, c.standInTwoHandLock ? 1 : 0, c.allowBuildMismatch ? 1 : 0);
     HSM_LOG("config: class_tags=%d class_look=%d tagger_speed=%d bot_watchdog=%d purge_early=%d hse_share_keys=%d", c.classTags ? 1 : 0, c.classLook ? 1 : 0,
             c.taggerSpeed ? 1 : 0, c.botWatchdog ? 1 : 0, c.purgeEarly ? 1 : 0, c.hseShareKeys ? 1 : 0);
+    HSM_LOG("config: max_bots_alive=%d", c.maxBotsAlive);
     HSM_LOG("config: reports=%s name_tags=%d help_improve=%d update_check=%d mesh=%d detour=%d peer_ping=%d host_migration=%d map_reset=%d level_weapons_sync=%d sync_structures=%s structure_follow_broken=%d structure_share_held_breaks=%d structure_follow_moving=%d prop_census_snapshot=%d structure_rest_lock=%d structure_bridges_follow=%d structure_game_break=%d", c.reports ? "on" : "off", c.nameTags ? 1 : 0,
             c.helpImprove ? 1 : 0, c.updateCheck ? 1 : 0, c.mesh ? 1 : 0, c.detour ? 1 : 0, c.peerPing ? 1 : 0, c.hostMigration ? 1 : 0, c.mapReset ? 1 : 0, c.levelWeaponsSync ? 1 : 0,
             StructureModeName(c.syncStructures), c.structureFollowBroken ? 1 : 0, c.structureShareHeld ? 1 : 0,
@@ -632,8 +664,9 @@ Config LoadConfig() {
             c.hostLockOn ? 1 : 0, c.scabbardFix ? 1 : 0, c.forceStrength ? 1 : 0, c.stuckArmorGate ? 1 : 0, c.standInPartsOff ? 1 : 0, c.standInBoxFix ? 1 : 0);
     HSM_LOG("config: hair_settle=%d", c.hairSettle ? 1 : 0);
     HSM_LOG("config: spawn_gap_ms=%d", c.spawnGapMs);
-    HSM_LOG("config: netcode competitive=%d late_send=%d combat_copies=%d min_fps=%d", c.competitive ? 1 : 0, c.lateSend ? 1 : 0,
-            c.combatCopies ? 1 : 0, c.minFps);
+    HSM_LOG("config: standin_blob_wait_ms=%d", c.standInBlobWaitMs);
+    HSM_LOG("config: netcode competitive=%d late_send=%d combat_copies=%d min_fps=%d input_timeline=%d", c.competitive ? 1 : 0, c.lateSend ? 1 : 0,
+            c.combatCopies ? 1 : 0, c.minFps, c.inputTimeline ? 1 : 0);
     HSM_LOG("config: lobby_rejoin=%d", c.lobbyRejoin ? 1 : 0);
     HSM_LOG("config: netcode direct_p2p=%d playout_quantile=%.2f playout_margin_ms=%.0f standin_lead_ms=%.0f input_delay=%s claim_check=%s blow_speed_cap=%.0f deflect=%d",
             c.directP2P ? 1 : 0, c.playoutQuantile, c.playoutMarginMs, c.standinLeadMs,

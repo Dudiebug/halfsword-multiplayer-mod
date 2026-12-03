@@ -19,7 +19,7 @@ namespace hsm {
 //   LOADOUT            the game's own inventory screen, as a trial: only with loadout_trial=1 (LoadoutVisitEnds)
 //   CHANGE LOADOUT     sends the loadout the player edited to the host (session/hsm_loadout_change.h); dimmed, with the rule's reason
 //   GAME SETTINGS      the game's own settings screen; its Back brings the panel again
-//   MOD SETTINGS       HELP IMPROVE THE MOD, MENU LOOK and the voice settings
+//   MOD SETTINGS       HELP IMPROVE THE MOD, MENU LOOK, HUD SIZE and the voice settings
 //   REPORT A BUG       closes the panel and opens the chat with "/bug " typed; dimmed, with a reason, when bug reports are off
 //   BACK TO LOBBY      the host ends the match for everyone and the lobby page comes back; a guest leaves the match and
 //                      waits in the lobby for the next one (session/hsm_bench.h)                   (second click confirms)

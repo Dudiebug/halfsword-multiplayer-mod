@@ -1,6 +1,7 @@
 // Lobby page (MATCH_ROUNDS_UI_CHAT_PLAN 3.4): the state pill and badge, the browser rows, the players, the mode cards,
 // which setting rows each format shows with their values and hints, host against member, the steppers wrapping both
 // ways, the members' Ready toggle, and the map cards with the selected and the refused ones.
+#include <array>
 #include "match/hsm_lobby_scene.h"
 #include <cmath>
 #include <cstdio>
@@ -422,9 +423,9 @@ static void TestRowsPerFormat() {
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));   // 0.8.0-pre20: the tier is strength, own gear too; PR4: the tier chips sit under Gear, so no Tier row outside Crypts; every row is here, in the order the sub-tabs show them
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll, Gear::RandomTier))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll, Gear::Mirror))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TwoTeams))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
-    CHECK(Ids(BuildLobbyScene(Teamed(true, 3, Gear::Mirror))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
-    CHECK(Ids(BuildLobbyScene(Teamed(false, 4))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TwoTeams))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
+    CHECK(Ids(BuildLobbyScene(Teamed(true, 3, Gear::Mirror))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
+    CHECK(Ids(BuildLobbyScene(Teamed(false, 4))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, Sync}));
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::LastManStanding))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, Sync}));   // Duel's rows
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::LastManStanding, Gear::RandomTier))) == Ids(BuildLobbyScene(InLobby(true, Format::Duel, Gear::RandomTier))));
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Duel))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, Sync}));
@@ -434,7 +435,7 @@ static void TestRowsPerFormat() {
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::PlayersVsBots, Gear::Mirror))) == (V{Players, Time, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, Gear, Weapons, Crossbows, Strip, TimeOfDay, WaveBreak, Props, Sync}));
     // Wave 2 integration: the team rounds and the role formats take every row that fits them. Team Duel is Duel's rows with the team rows; Riot and
     // Juggernaut deal gear, tier, build and team by role, so only the match rules, Free camera, Team colours and Crossbows remain.
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TeamDuel))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TeamDuel))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, Sync}));
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Riot))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, TeamKit, Crossbows, Strip, TimeOfDay, Props, Sync}));
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Juggernaut))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, TeamKit, Crossbows, Strip, TimeOfDay, Props, Sync}));
     for (Format f : {Format::TwoTeams, Format::TeamDuel, Format::Riot, Format::Juggernaut}) { MatchConfig c; c.format = f; CHECK(HasTeams(f)); bool k = false; for (LobbyRow r : SettingsFor(c)) k = k || r == TeamKit; CHECK(k); }
@@ -805,7 +806,7 @@ static void TestModes() {
     CHECK(std::string(FormatBlurb(Format::TwoTeams)) == "Two to four teams.");
     CHECK(std::string(FormatBlurb(Format::ThreeTeams)) == FormatBlurb(Format::TwoTeams));
     CHECK(std::string(FormatBlurb(Format::PlayersVsBots)) == "Waves of bots.");
-    CHECK(std::string(FormatBlurb(Format::Zombies)) == "Zombie waves in the Abyss.");
+    CHECK(std::string(FormatBlurb(Format::Zombies)) == "Zombie waves, in the Abyss or any arena.");
 }
 
 // The Brawl card: free-for-all with bare fists. A mode card (format free-for-all, gear Fists), not a format; no Gear or
@@ -886,8 +887,10 @@ static void TestMaps() {
     s = BuildLobbyScene(l);
     for (const MapCard& m : s.maps) {
         if (kMaps[m.index].crypts) { CHECK(m.allowed && m.enabled && !m.selected); continue; }   // the Crypts map is always pickable: it enters Crypt Royale
-        CHECK(m.allowed == (m.index == abyss) && m.selected == (m.index == abyss));
-        if (m.index != abyss) CHECK(m.reason == "Zombies needs the Abyss");
+        const MapInfo& mi = kMaps[m.index];
+        const bool ok = mi.pick && (mi.abyss || mi.arena || mi.bigArena);   // Zombies plays the Abyss or any stock arena (#1349)
+        CHECK(m.allowed == ok && m.selected == (m.index == abyss));
+        if (!ok) CHECK(m.reason == "Zombies needs a stock map");
     }
     CHECK(std::string(MapRefusal(Format::FreeForAll)) == "Not for this mode");
 }
@@ -956,7 +959,7 @@ static void TestDamage() {
     LobbyLocal m = InLobby(false, Format::FreeForAll);
     CHECK(!Need(BuildLobbyScene(m), LobbyRow::Damage).enabled);                 // the host's alone
     LobbyLocal prog = InLobby(true, Format::FreeForAll); prog.progression = true;
-    CHECK(Ids(BuildLobbyScene(prog)) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight}));   // co-op takes them too
+    CHECK(Ids(BuildLobbyScene(prog)) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::ScaleFights}));   // co-op takes them too
 }
 
 // The Dead weight and Weapon weight rows: 50% of the game's 0..1 sliders (its own default) unless the host moves them,
@@ -1038,6 +1041,29 @@ static void TestModdedMaps() {
           !s.maps[PickableCount()].reason.empty() && !s.maps[PickableCount() + 1].selected);
     LobbyLocal pr = InLobby(true); pr.modMaps = l.modMaps; pr.progression = true;
     CHECK(BuildLobbyScene(pr).maps.empty());
+}
+
+// #4398: the MODE tab's sub-tabs, like RULES's: every card in one, none empty, the tab opens on the picked mode's.
+static void TestModeSections() {
+    const LobbyScene s = BuildLobbyScene(InLobby(true));
+    std::array<int, kModeSectionCount> count{};
+    for (size_t i = 0; i < s.modes.size(); ++i) { CHECK(s.modes[i].section == ModeSectionAt(i)); ++count[size_t(s.modes[i].section)]; }
+    for (int n : count) CHECK(n >= 3);
+    const auto at = [](Format f, bool bloss = false) { for (size_t i = 0; i < kModeOrderCount; ++i) if (kModeOrder[i].format == f && kModeOrder[i].blossfechten == bloss) return ModeSectionAt(i); return ModeSection::Count; };
+    for (Format f : {Format::FreeForAll, Format::LastManStanding, Format::Tournament}) CHECK(at(f) == ModeSection::Versus);
+    CHECK(at(Format::LastManStanding, true) == ModeSection::Versus);                                     // Blossfechten
+    for (Format f : {Format::TwoTeams, Format::TeamDuel, Format::Riot, Format::Juggernaut, Format::CrossbowTDM}) CHECK(at(f) == ModeSection::Teams);
+    for (Format f : {Format::Tag, Format::Infection, Format::Chaos, Format::OneCrossbow, Format::Roulette, Format::HideSeek}) CHECK(at(f) == ModeSection::Party);
+    for (Format f : {Format::PlayersVsBots, Format::Zombies}) CHECK(at(f) == ModeSection::Coop);
+    CHECK(ModeSectionAt(kModeOrderCount) == ModeSection::Versus && ModeSectionAt(kModeOrderCount + 1) == ModeSection::Versus);   // Brawl, CRYPTS
+    CHECK(ModeSectionAt(kModeOrderCount + 2) == ModeSection::Coop && ModeSectionAt(kModeOrderCount + 5) == ModeSection::Coop);   // Progression, Crypts (co-op)
+    CHECK(ModeSectionAt(kModeOrderCount + 3) == ModeSection::Versus && ModeSectionAt(kModeOrderCount + 4) == ModeSection::Versus);   // Crypt Royale, Grave Robbers: where CRYPTS was
+    for (size_t i = 0; i < kModeSectionCount; ++i) CHECK(std::string(ModeSectionName(ModeSection(i))).size() >= 5);
+    CHECK(PickedModeSection(BuildLobbyScene(InLobby(true, Format::TwoTeams))) == ModeSection::Teams);
+    CHECK(PickedModeSection(BuildLobbyScene(InLobby(true, Format::Roulette))) == ModeSection::Party);
+    CHECK(PickedModeSection(BuildLobbyScene(InLobby(true, Format::Zombies))) == ModeSection::Coop);
+    LobbyLocal pr = InLobby(true); pr.progression = true; CHECK(PickedModeSection(BuildLobbyScene(pr)) == ModeSection::Coop);
+    CHECK(PickedModeSection(LobbyScene{}) == ModeSection::Versus);
 }
 
 static void TestGroupsAndSections() {
@@ -1428,7 +1454,7 @@ static void TestCaptureTheFlagRemoved() {
     s = BuildLobbyScene(m);
     CHECK(Card(s, forest)->selected && s.summary.find("Forest") != std::string::npos);
     s = BuildLobbyScene(InLobby(true, Format::Zombies));
-    CHECK(!Card(s, forest)->allowed && Card(s, forest)->reason == "Zombies needs the Abyss");
+    CHECK(Card(s, forest)->allowed && Card(s, forest)->reason.empty());   // Zombies on any stock arena (#1349)
 }
 
 // The region chip, the region on a browser row, the picker's button text, how far Steam is asked to look, and the host's view
@@ -1559,9 +1585,9 @@ static void TestSectionTable() {
     using R = LobbyRow;
     struct Sec { LobbySection s; std::vector<R> rows; };
     const std::vector<Sec> mock = {
-        {LobbySection::Match, {R::Players, R::Battle, R::Gather, R::CryptsRun, R::CryptsTier, R::FightMap, R::Limit, R::Time, R::WinBy, R::Respawn, R::Fuse, R::TaggerSpeed, R::ClassPower}},
-        {LobbySection::Combat, {R::Damage, R::DeadWeight, R::WeaponWeight, R::Bite}},
-        {LobbySection::Teams, {R::Teams, R::FriendlyFire, R::MyTeam, R::TeamKit, R::Shuffle}},
+        {LobbySection::Match, {R::Players, R::Battle, R::Gather, R::CryptsRun, R::CryptsTier, R::FightMap, R::Limit, R::Time, R::WinBy, R::Respawn, R::Fuse, R::TaggerSpeed, R::HeadStart, R::ClassPower}},
+        {LobbySection::Combat, {R::Damage, R::DeadWeight, R::WeaponWeight, R::Bite, R::ScaleFights}},
+        {LobbySection::Teams, {R::Teams, R::FriendlyFire, R::MyTeam, R::TeamKit, R::Shuffle, R::Giants}},
         {LobbySection::Gear, {R::Gear, R::Tier, R::Bodies, R::Weapons, R::Crossbows, R::Strip, R::KeepKit}},
         {LobbySection::World, {R::TimeOfDay, R::WaveBreak, R::ClearGround, R::Props, R::Sync}},
     };
@@ -1664,6 +1690,10 @@ static void TestPillRegion() {
     LobbyLocal m = InLobby(false);
     m.regionPick = Region::Europe;
     CHECK(BuildLobbyScene(m).pill.text.find("Hosting") == std::string::npos);             // a member's pill says nothing of hosting
+    h.soloLobby = true;
+    CHECK(BuildLobbyScene(h).pill.text == "Playing solo");                                  // PLAY SOLO (#1349): not listed, so no region
+    m.soloLobby = true;
+    CHECK(BuildLobbyScene(m).pill.text.find("solo") == std::string::npos);                  // a friend invited in sees the host's lobby
 }
 
 int main() {
@@ -1704,7 +1734,7 @@ int main() {
     TestBuildMismatch();
     TestDamage();
     TestWeights();
-    TestGroupsAndSections();
+    TestGroupsAndSections(); TestModeSections();
     TestClassLine();
     TestSummary();
     TestFilters();

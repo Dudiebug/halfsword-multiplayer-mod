@@ -28,6 +28,14 @@ constexpr double kHackerStatMax = 5.00, kHackerJumpMax = 15000.0;
 constexpr size_t kMaxClassValue = 200;                          // what the lobby's member data carries
 
 enum class ClassHeal : uint8_t { Off, Logan, Weathered };
+// The body a class fights in (#3780): the game's own Willie, or the bodies its zombies and skeletons use (Willie_BP_Zombie_C,
+// Willie_BP_Skeletron_C: children of Willie_BP_C with no new fields). They play by the game's own rules for them (no pain or
+// bleeding, limbs that come loose instead of breaking), so only an Unrestricted lobby honours them: elsewhere everyone is human.
+enum class ClassBody : uint8_t { Human, Zombie, Skeleton };
+constexpr int kClassBodyCount = 3;
+inline const char* ClassBodyName(ClassBody b) { return b == ClassBody::Zombie ? "Zombie" : b == ClassBody::Skeleton ? "Skeleton" : "Human"; }
+// The body a fighter of this class gets in a lobby: its own in an Unrestricted one, human anywhere else.
+inline ClassBody BodyInLobby(ClassBody b, bool unrestricted) { return unrestricted ? b : ClassBody::Human; }
 
 struct ClassSheet {
     double run = 1, walk = 1, strength = 1, grip = 1, hands = 1, kick = 1, knockback = 1, bones = 1, mass = 1, jump = kRuleJumpBase;
@@ -37,6 +45,7 @@ struct ClassSheet {
     // Half Wolverine's. They need the mod.
     ClassHeal heal = ClassHeal::Off;
     bool metalSkeleton = false, claws = false, metalClaws = false, muscle = false;
+    ClassBody body = ClassBody::Human;
     bool operator==(const ClassSheet&) const = default;
 };
 
@@ -111,6 +120,7 @@ inline std::string EncodeClass(const ClassSheet& c) {
     if (n <= 0 || size_t(n) >= sizeof b) return {};
     std::string out(b, size_t(n));
     if (c.grappler || c.panicker) { out += " p"; out += c.grappler ? '1' : '0'; out += c.panicker ? '1' : '0'; }   // only when there's one, so older values read the same
+    if (c.body != ClassBody::Human) { out += " b"; out += char('0' + int(c.body)); }                                // the same: a human body is written without
     return out;
 }
 inline std::optional<ClassSheet> DecodeClass(std::string_view s) {
@@ -148,11 +158,19 @@ inline std::optional<ClassSheet> DecodeClass(std::string_view s) {
     }
     std::string_view flags = s.substr(at);
     if (const size_t space = flags.find(' '); space != std::string_view::npos) {
-        const std::string_view perks = flags.substr(space + 1);
+        std::string_view perks = flags.substr(space + 1);
         flags = flags.substr(0, space);
-        // One way to write each class: "p00" isn't, because it's written without.
-        if (perks.size() != 3 || perks[0] != 'p' || (perks[1] != '0' && perks[1] != '1') || (perks[2] != '0' && perks[2] != '1') || perks == "p00") return std::nullopt;
-        c.grappler = perks[1] == '1'; c.panicker = perks[2] == '1';
+        // The body, last ("b1" or "b2"; "b0" isn't, because a human body is written without).
+        if (perks.size() >= 2 && perks[perks.size() - 2] == 'b' && (perks.size() == 2 || (perks.size() > 3 && perks[perks.size() - 3] == ' '))) {
+            if (perks.back() != '1' && perks.back() != '2') return std::nullopt;
+            c.body = ClassBody(perks.back() - '0');
+            perks = perks.size() == 2 ? std::string_view{} : perks.substr(0, perks.size() - 3);
+        }
+        if (!perks.empty() || c.body == ClassBody::Human) {
+            // One way to write each class: "p00" isn't, because it's written without.
+            if (perks.size() != 3 || perks[0] != 'p' || (perks[1] != '0' && perks[1] != '1') || (perks[2] != '0' && perks[2] != '1') || perks == "p00") return std::nullopt;
+            c.grappler = perks[1] == '1'; c.panicker = perks[2] == '1';
+        }
     }
     if (flags.size() != 10 || flags[0] != 'f') return std::nullopt;
     const auto bit = [&](size_t i, bool& out) { if (flags[i] != '0' && flags[i] != '1') return false; out = flags[i] == '1'; return true; };
@@ -386,6 +404,7 @@ inline std::string ClassSummary(const ClassSheet& c) {
     if (c.noDislocation) add("no dislocation");
     if (c.grappler) add("grappler");
     if (c.panicker) add("panicker");
+    if (c.body != ClassBody::Human) add(std::string(c.body == ClassBody::Zombie ? "zombie" : "skeleton") + " body");
     stat("run", c.run); stat("walk", c.walk); stat("strength", c.strength); stat("hands", c.hands);
     stat("knockback", c.knockback); stat("kick", c.kick); stat("bones", c.bones); stat("recovery", c.recovery); stat("endurance", c.endurance);
     add("power " + std::string(ClassPowerShown(ClassPoints(c)) > 0 ? "+" : "") + std::to_string(ClassPowerShown(ClassPoints(c))));
@@ -394,7 +413,7 @@ inline std::string ClassSummary(const ClassSheet& c) {
 
 // The Forge's rows. Stats move in 5% steps and stay inside what the rules allow, so the rows can't make a class the host refuses
 // except by being too strong, and the points line says that as it happens.
-constexpr int kClassFieldCount = 19;
+constexpr int kClassFieldCount = 20;
 struct ClassFieldView { const char* label; std::string value; };
 inline ClassFieldView ClassField(const ClassSheet& c, int i) {
     const auto pct = [](double v) { return std::to_string(int(std::lround(v * 100))) + "%"; };
@@ -419,6 +438,7 @@ inline ClassFieldView ClassField(const ClassSheet& c, int i) {
         case 16: { char w[16]; std::snprintf(w, sizeof w, "%.1f", c.mass); return {"WEIGHT", w}; }   // a real number, not a share: 1.0 is the game's own
         case 17: return {"PERK: GRAPPLER", yes(c.grappler)};
         default: return {"FLAW: PANICKER", yes(c.panicker)};
+        case 19: return {"BODY", ClassBodyName(c.body)};   // after the flaw: the launcher's generator reads the rows in this order
     }
 }
 // What a row does, for the CLASSES tab's description box.
@@ -443,6 +463,7 @@ inline const char* ClassFieldInfo(int i) {
         case 16: return "How heavy your body is, from 0.5 to 5.0 (1.0 is the game's own). Heavier is harder to push. 60 power per 1.0.";
         case 17: return "You carry anyone you hold as the game carries an NPC, so you can lift and throw them. Costs 6 power.";
         default: return "Below half health you panic: your stamina drains half as fast again. Earns 5 power.";
+        case 19: return "Human, Zombie or Skeleton: the game's own bodies and rules. Unrestricted lobbies only; elsewhere you're human.";
     }
 }
 // The budget, where it's seen beside the bars. Over the limit says by how much, so the player knows what to give up.
@@ -505,6 +526,7 @@ inline void ClassFieldStep(ClassSheet& c, int i, int dir, bool unrestricted = fa
         case 15: step(c.bones, kRuleStatMin); break;
         case 17: c.grappler = !c.grappler; break;
         case 18: c.panicker = !c.panicker; break;
+        case 19: c.body = ClassBody((int(c.body) + (dir > 0 ? 1 : kClassBodyCount - 1)) % kClassBodyCount); break;
         default: c.mass = std::clamp(std::round((c.mass + dir * kRuleMassStep) / kRuleMassStep) * kRuleMassStep, kRuleMassMin, kRuleMassMax); break;
     }
 }

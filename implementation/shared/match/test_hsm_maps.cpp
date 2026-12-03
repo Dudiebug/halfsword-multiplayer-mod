@@ -72,14 +72,14 @@ static void TestFormatFilter() {
     // Arenas: everything, Duel included.
     for (Format f : {Format::FreeForAll, Format::TwoTeams, Format::ThreeTeams, Format::PlayersVsBots, Format::Duel, Format::LastManStanding})
         CHECK(MapAllowsFormat(yard, f));
-    CHECK(!MapAllowsFormat(yard, Format::Zombies));
+    CHECK(MapAllowsFormat(yard, Format::Zombies));   // Zombies on any arena (#1349)
     CHECK(MapAllowsFormat(cutting, Format::Duel));
 
     // Big non-menu levels: every format (Duel is the Last man standing card with two players since 0.9.0, so it follows Last Man Standing,
-    // which is free-for-all's), Zombies only on the abyss (Infection plays there too).
+    // which is free-for-all's), Zombies too (#1349).
     for (Format f : {Format::FreeForAll, Format::TwoTeams, Format::ThreeTeams, Format::PlayersVsBots, Format::LastManStanding, Format::Duel})
         CHECK(MapAllowsFormat(hub, f));
-    CHECK(!MapAllowsFormat(hub, Format::Zombies));
+    CHECK(MapAllowsFormat(hub, Format::Zombies));
 
     // Abyss: Zombies and Infection; not Duel.
     CHECK(MapAllowsFormat(abyss, Format::Zombies));
@@ -88,16 +88,16 @@ static void TestFormatFilter() {
     CHECK(!MapAllowsFormat(abyss, Format::FreeForAll));
     CHECK(!MapAllowsFormat(abyss, Format::Duel) && !MapAllowsFormat(abyss, Format::LastManStanding));
 
-    // Every catalog entry supports at least one format, and only abyss maps take Zombies.
+    // Every catalog entry supports at least one format, and Zombies takes the abyss and every stock arena.
     size_t zombie = 0;
     for (size_t i = 0; i < MapCount(); ++i) {
         const MapInfo& m = MapAt(i);
         if (MapAllowsFormat(m, Format::Zombies)) ++zombie;
-        CHECK(MapAllowsFormat(m, Format::Zombies) == m.abyss);
+        CHECK(MapAllowsFormat(m, Format::Zombies) == (m.abyss || m.arena || m.bigArena));
         CHECK(MapAllowsFormat(m, Format::FreeForAll) == (m.arena || m.bigArena));
         CHECK(MapAllowsFormat(m, Format::LastManStanding) == (m.arena || m.bigArena) && MapAllowsFormat(m, Format::Duel) == MapAllowsFormat(m, Format::LastManStanding));
     }
-    CHECK(zombie == 1);
+    CHECK(zombie > 1);                                                 // the Abyss and every stock arena (#1349)
     CHECK(!MapAllowsFormat(MapAt(0), Format(200)));                   // out-of-range enum allows nothing
 }
 
@@ -109,7 +109,7 @@ static void TestForestEverywhere() {
     for (Format f : {Format::FreeForAll, Format::TwoTeams, Format::ThreeTeams, Format::PlayersVsBots, Format::Duel, Format::LastManStanding,
                      Format::TeamDuel, Format::Riot, Format::Juggernaut, Format::Tag, Format::Infection, Format::CrossbowTDM, Format::Tournament})
         CHECK(MapAllowsFormat(forest, f));
-    CHECK(!MapAllowsFormat(forest, Format::Zombies) && !MapAllowsFormat(forest, Format::PitBridgeDuel));
+    CHECK(MapAllowsFormat(forest, Format::Zombies) && !MapAllowsFormat(forest, Format::PitBridgeDuel));
     for (size_t i = 0; i < MapCount(); ++i) CHECK(!MapAllowsFormat(MapAt(i), Format::CaptureTheFlag));
     CHECK(NextMap(0, Format::CaptureTheFlag) == MapCount());
     // The Duel picker reaches Forest.
@@ -149,11 +149,10 @@ static void TestNextMapCycles() {
     for (size_t i = 0; i < n; ++i) if (MapAt(i).pick && MapAllowsFormat(MapAt(i), Format::Duel)) ++arenas;
     CHECK(seen.size() == arenas);
 
-    // Zombies: the only allowed map cycles to itself.
+    // Zombies: the Abyss and the arenas (#1349); the cycle never leaves them.
     const size_t abyss = IndexOfName("Abyss_Map_Open_EA");
-    CHECK(NextMap(abyss, Format::Zombies) == abyss);
-    CHECK(NextMap(0, Format::Zombies) == abyss);
-    CHECK(NextMap(n - 1, Format::Zombies) == abyss);
+    CHECK(MapAllowsFormat(MapAt(NextMap(abyss, Format::Zombies)), Format::Zombies) && NextMap(abyss, Format::Zombies) != abyss);
+    for (size_t i = 0; i < n; ++i) CHECK(MapAllowsFormat(MapAt(NextMap(i, Format::Zombies)), Format::Zombies));
 
     // Skips disallowed and unpickable maps going forward: from Cutting the next team-capable pickable map is Forest.
     CHECK(NextMap(IndexOfName("Arena_Cutting_Map"), Format::TwoTeams) == IndexOfName("Map_Arena_Ambush_Test"));

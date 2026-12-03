@@ -143,7 +143,10 @@ static void TestPropertyRoundTrip() {
             maxRotByBone[i] = std::max(maxRotByBone[i], re);
             CHECK(pe <= kMaxPosErrUu);
             CHECK(re <= kMaxRotErrDeg);
-            if (kPoseHasBody[i]) {
+            if (kPoseHasBody[i] && !kPoseSendsVel[i]) {
+                // v3: not on the wire; decoded as zero, rebuilt by the receiver's PosePlayer.
+                CHECK(Vec3Dist(d.bones[i].vel, V3{}) == 0.0 && Vec3Dist(d.bones[i].angVelDeg, V3{}) == 0.0);
+            } else if (kPoseHasBody[i]) {
                 double lx = std::fabs(d.bones[i].vel.x - f.bones[i].vel.x), ly = std::fabs(d.bones[i].vel.y - f.bones[i].vel.y), lz = std::fabs(d.bones[i].vel.z - f.bones[i].vel.z);
                 CHECK(VelOk(d.bones[i].vel.x, f.bones[i].vel.x, 2.0));
                 CHECK(VelOk(d.bones[i].vel.y, f.bones[i].vel.y, 2.0));
@@ -387,7 +390,7 @@ static bool GripRoundTrips(const GripState& g) {
 }
 
 static void TestGripRoundTripExtremes() {
-    CHECK(kPoseCodecVersion == 2);
+    CHECK(kPoseCodecVersion == 3);
     // Both grip types at both ends of the 5-bit range, independently and together, plus the bit-4 / bit-0 neighbours.
     const unsigned vals[] = {0, 1, 15, 16, 30, 31};
     for (unsigned r : vals) for (unsigned l : vals) CHECK(GripRoundTrips(MakeGrip(r, l, false, false, false, false, false)));
@@ -514,7 +517,7 @@ static void TestVersionOneFrameRefused() {
     std::mt19937 rng(14);
     PoseFrame f = BuildFkFrame(rng, 1.0, 2);
     std::vector<uint8_t> v2 = EncodePose(f);
-    CHECK(v2[0] == 2);
+    CHECK(v2[0] == kPoseCodecVersion);
     // A real version-1 frame: version byte 1 and no grip bytes.
     std::vector<uint8_t> v1 = v2;
     v1.erase(v1.begin() + kGripOff, v1.begin() + kGripOff + 2);
@@ -758,7 +761,73 @@ static void TestObjectIdOnlyWithItsWeapon() {
     CHECK(DecodePose(withId.data(), withId.size(), d) && d.weapons[0].objectId == 5);
 }
 
+// MuEncode's code table gives the formula's code for every input: at each edge and its neighbouring doubles, across
+// the whole range, and for out-of-range and odd scales.
+static void TestQuantIMatchesFormula() {
+    std::mt19937_64 rng(56);
+    std::uniform_real_distribution<double> u(-1.0, 1.0), ex(-12.0, 12.0);
+    const double steps[] = {kOvrStep, kWeaponPosStep, kBladeStep, kHeadPosStep, (1.0 / std::sqrt(2.0)) / 2047.0, 1.0, 0.0};
+    for (unsigned bits : {2u, 8u, 12u, 16u, 20u, 31u, 32u})
+        for (double step : steps) {
+            const double lim = double((int64_t(1) << (bits - 1)) - 1);
+            for (int i = 0; i < 20000; ++i) {
+                const double x = u(rng) * std::pow(10.0, ex(rng));
+                CHECK(detail::QuantI(x, step, bits) == detail::QuantIFormula(x, step, bits));
+            }
+            for (double k = -lim - 2.0; k <= lim + 2.0; k += std::max(1.0, std::floor(lim / 97.0))) {   // halves and their neighbours
+                for (double q : {k - 0.5, k + 0.5, k}) {
+                    const double x = q * step;
+                    for (double y : {std::nextafter(x, -1e300), x, std::nextafter(x, 1e300)})
+                        CHECK(detail::QuantI(y, step, bits) == detail::QuantIFormula(y, step, bits));
+                }
+            }
+            for (double x : {0.0, -0.0, 0.5, -0.5, 1e300, -1e300, 4.9e-324, std::nan(""), double(INFINITY), -double(INFINITY)})
+                CHECK(detail::QuantI(x, step, bits) == detail::QuantIFormula(x, step, bits));
+        }
+}
+
+static void TestMuEncodeMatchesFormula() {
+    const auto formula = [](double x, double max) -> uint32_t {
+        if (!std::isfinite(x)) return 0;
+        double a = std::min(1.0, std::fabs(x) / max);
+        return (x < 0.0 ? 0x80u : 0u) | detail::MuCodeFormula(a);
+    };
+    const detail::MuEncodeTable t;
+    for (uint64_t k = 0; k + 1 < t.kKeys; ++k) {   // Code takes two steps from a bucket's start: never more needed
+        const uint64_t nextBits = (t.kLowKey + k + 1) << 48;
+        double last;
+        std::memcpy(&last, &nextBits, 8);
+        last = std::nextafter(last, 0.0);   // the bucket's largest double
+        uint32_t c = t.start[k];
+        while (t.edges[c] <= last) ++c;
+        CHECK(c - t.start[k] <= 2);
+    }
+    for (double e : t.edges) {
+        if (e > 1.0) continue;
+        for (double a : {std::nextafter(e, 0.0), e, std::nextafter(e, 2.0)})
+            for (double max : {kVLinMax, kVAngMax}) {
+                CHECK(detail::MuEncode(a * max, max) == formula(a * max, max));
+                CHECK(detail::MuEncode(-a * max, max) == formula(-a * max, max));
+            }
+        CHECK(t.Code(e) == detail::MuCodeFormula(e) && t.Code(std::nextafter(e, 0.0)) == detail::MuCodeFormula(std::nextafter(e, 0.0)));
+    }
+    std::mt19937_64 rng(55);
+    std::uniform_real_distribution<double> lin(-12000.0, 12000.0), ex(-30.0, 2.0);
+    for (int i = 0; i < 200000; ++i) {
+        const double x = lin(rng), y = std::pow(10.0, ex(rng)) * (i & 1 ? 1.0 : -1.0);
+        for (double max : {kVLinMax, kVAngMax, 3.0}) {
+            CHECK(detail::MuEncode(x, max) == formula(x, max));
+            CHECK(detail::MuEncode(y, max) == formula(y, max));
+        }
+    }
+    for (double x : {0.0, -0.0, 1e-300, 4.9e-324, 1e300, -1e300})
+        CHECK(detail::MuEncode(x, kVLinMax) == formula(x, kVLinMax));
+    CHECK(detail::MuEncode(std::nan(""), kVLinMax) == 0 && detail::MuEncode(INFINITY, kVAngMax) == 0);
+}
+
 int main() {
+    TestQuantIMatchesFormula();
+    TestMuEncodeMatchesFormula();
     TestMuDecodePreservesEveryCode();
     TestPropertyRoundTrip();
     TestDislocatedBoneOverridesExactly();

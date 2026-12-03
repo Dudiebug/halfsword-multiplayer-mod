@@ -222,6 +222,7 @@ void NoticesTick(const HudScene& s) {
     if (!h.host.Obj()) return;
     if (!h.built && !BuildHud(h)) return;
     if (!h.m.ok) return;
+    h.m.column.Pivot({1, 0}); h.m.column.Scale(style::HudScale());   // HUD SIZE (#4235), about the top right
     h.m.column.Show(s.visible);
     if (!s.visible) return;
     ApplyNotices(h.m, d.stack.View(NowMs()));
@@ -229,7 +230,8 @@ void NoticesTick(const HudScene& s) {
 }
 
 void NoticesDrop() {
-    if (d.hud.m.ok) d.hud.m.column.Show(false);
+    // A level change takes the UI_HUD and the column with it: nothing to hide (it was a SetVisibility on a dead widget).
+    if (d.hud.m.ok && d.hud.host.Alive()) d.hud.m.column.Show(false);
 }
 
 void NoticesMenuTick(UObject* menu, bool panelOpen) {

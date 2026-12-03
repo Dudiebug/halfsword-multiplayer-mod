@@ -387,6 +387,7 @@ void StartCoopRoom(UObject* streamingCdo, const crypt::CryptRoomMsg& m, uint32_t
 }  // namespace
 
 void InstallRule() {
+    // The timeline is "Reinforcements Timer": its UFunction keeps the space (the decompile's Reinforcements_Timer never matched).
     HookFunctionsMatching([](const std::string& n) { return n == "ReceiveBeginPlay" || n == "Reinforcements Timer__FinishedFunc"; },
                           [](UObject* obj, UFunction* fn, void*) {
         if (!g.armed && !g.coop) return false;

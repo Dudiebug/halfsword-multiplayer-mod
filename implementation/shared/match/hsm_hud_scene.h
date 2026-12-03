@@ -337,6 +337,10 @@ inline SceneText Pill(const MatchInfo& m, uint8_t me, bool oneFight) {
             if (m.tagIt == me) p.color = style::kBloodInk;
         }
         if (const std::string hide = HideSeekLine(m, me); !hide.empty()) p.text += " \xC2\xB7 " + hide;   // "ROUND 2 \xC2\xB7 HIDE 23 s"
+        if (const std::string head = HeadStartLine(m, me); !head.empty()) {                         // "ROUND 2 \xC2\xB7 RUN 4 s"
+            p.text += " \xC2\xB7 " + head;
+            if (m.tagIt == me) p.color = style::kWarn;
+        }
         return p;
     }
     if (IsInfection(f)) {
