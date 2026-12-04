@@ -352,6 +352,13 @@ struct Config {
     // leave together at the end of that tick, one datagram per peer instead of one each (net/steam_transport.h). Nothing waits past
     // its own tick. 0: every one goes at once, as before.
     bool coalesceSends = true;
+    // batch_sends=1 ([net], default on, with coalesce_sends): a tick's Pose, Vitals and BodyState for one peer go as rev 57 Batch
+    // messages (several in one datagram, protocol/hsm_send_policy.h PackBatches) instead of one Steam message each. 0: phase A only.
+    bool batchSends = true;
+    // pose_delta=1 ([net], default on; rev 58): each Pose to a player is coded against the frame that player last acknowledged
+    // (protocol/hsm_pose_link.h), about a quarter smaller. 0: this machine sends key frames only (it still acknowledges and
+    // reads deltas from the others).
+    bool poseDelta = true;
     // input_timeline=1: send this machine's input timeline (rev 42 InputBatch: the newest 8 input frames, ~600 bytes, every
     // input frame to the host and every mesh peer, relayed by the host). Receivers only measure it (the netstats line's input
     // margin and predicted share; docs/PLAN_COMPETITIVE_NETCODE.md Phase 4 is not done), and it is ~55% of a player's stream

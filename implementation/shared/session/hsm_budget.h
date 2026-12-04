@@ -26,6 +26,7 @@ inline BudgetClass BudgetClassOf(MsgType t) {
         case MsgType::Input: case MsgType::Snapshot: case MsgType::RelayInput:
         case MsgType::OwnerState: case MsgType::Pose: case MsgType::Vitals:
         case MsgType::InputBatch:   // rev 42: at the input rate (60/s) beside Pose and Vitals
+        case MsgType::PoseAck:      // rev 58: 20/s per link
             return BudgetClass::Stream;
         case MsgType::BodyState: return BudgetClass::Prop;
         case MsgType::PropLease: case MsgType::ObjectAnnounce: case MsgType::ObjectEvent: return BudgetClass::Lease;

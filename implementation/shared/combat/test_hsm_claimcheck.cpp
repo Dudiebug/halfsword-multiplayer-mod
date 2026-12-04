@@ -48,6 +48,13 @@ static void TestCaseAndScale() {
     Xform x; CHECK(hs.BoneAt(1050, sync::kBoneHead, x) && x.scale.x == 2);
     HitClaim d; d.hitBone = "head"; d.location = V3{0, 0, 5}; d.victimViewTsMs = 1050; d.worldLocation = V3{0, 0, 110};
     CHECK(CheckClaim(hs, d, 1100, 200, 1).verdict == ClaimVerdict::Ok);
+    SelfPoseHistory h1;   // the same frames without the scales (what owner_sync pushed before): the hit reads 5 uu off
+    for (uint32_t t = 1000; t <= 1100; t += 20) {
+        sync::PoseFrame f; f.tsMs = t;
+        for (int i = 0; i < sync::kPoseBones; ++i) f.bones[size_t(i)].pos = V3{0, 0, 100.0};
+        h1.Push(f);
+    }
+    CHECK(CheckClaim(h1, d, 1100, 200, 1).verdict == ClaimVerdict::Far);
 }
 
 static void TestHistory() {

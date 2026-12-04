@@ -10,6 +10,8 @@ namespace hsm {
 namespace {
 constexpr double kMaxAgeMs = 5000;   // an older Steam receive stamp is not believed (the poll time is used)
 constexpr double kMaxHoldMs = 4.0;   // Poll's backstop: a held message older than this goes (a tick's end normally flushes it)
+constexpr double kBatchLogMs = 60000;   // the batch_sends line: once a minute while it packs anything
+constexpr size_t kMessageOverhead = 30;   // Steam's per-message framing and the packet's share, as PLAN_NETCODE_OPT counts it (~24-30 B)
 }  // namespace
 
 uint32_t SteamTransport::AllowPeer(uint64_t steamId) {
@@ -49,10 +51,17 @@ void SteamTransport::Send(uint32_t peer, uint8_t channel, const std::vector<uint
     uint64_t id = SteamOf(peer);
     if (!id) return;
     if (coalesce_ && SendCoalesces(data.data(), data.size(), reliable)) {
-        // Queue the one held before (no NoNagle: Steam keeps it for the packet), hold this one for FlushSends.
         Held& h = held_[id];
+        if (h.Empty()) h.since = NetSteadyMs();
+        if (batch_ && SendBatches(data.data(), data.size(), reliable)) {   // phase B: packed at the flush
+            if (!h.batch.empty() && h.batchChannel != channel) SendBatch(id, h, false);
+            h.batchChannel = channel;
+            h.batch.push_back(data);
+            return;
+        }
+        // Phase A: queue the one held before (no NoNagle: Steam keeps it for the packet), hold this one for FlushSends.
         if (h.have) RawSend(id, h.channel, h.data, steam::kAutoRestart);
-        h.channel = channel; h.have = true; h.since = NetSteadyMs(); h.data = data;
+        h.channel = channel; h.have = true; h.data = data;
         return;
     }
     // Streams and a blow's messages go now; other reliable traffic keeps Steam's batching (protocol/hsm_send_policy.h).
@@ -66,17 +75,49 @@ void SteamTransport::RawSend(uint64_t id, uint8_t channel, const std::vector<uin
     }
 }
 
-// The held message of each peer goes with NoNagle: Steam sends it and everything queued for that peer in one packet.
+// Each peer's held Batch datagrams go, then its held single message with NoNagle (or, without one, the last datagram):
+// Steam sends everything queued for that peer in one packet.
 void SteamTransport::FlushSends() { FlushOlderThan(-1.0); }
 
 void SteamTransport::FlushOlderThan(double ageMs) {
     if (held_.empty()) return;
     const double now = NetSteadyMs();
     for (auto& [id, h] : held_) {
-        if (!h.have || now - h.since < ageMs) continue;
-        h.have = false;
-        RawSend(id, h.channel, h.data, steam::kAutoRestart | steam::kNoNagle);
+        if (h.Empty() || now - h.since < ageMs) continue;
+        SendBatch(id, h, !h.have);
+        if (h.have) { h.have = false; RawSend(id, h.channel, h.data, steam::kAutoRestart | steam::kNoNagle); }
     }
+}
+
+void SteamTransport::SendBatch(uint64_t id, Held& h, bool flushLast) {
+    if (h.batch.empty()) return;
+    const size_t messages = h.batch.size();
+    size_t before = 0, after = 0;
+    for (const auto& m : h.batch) before += m.size();
+    std::vector<std::vector<uint8_t>> out = PackBatches(std::move(h.batch));
+    h.batch.clear();
+    for (size_t i = 0; i < out.size(); ++i) {
+        after += out[i].size();
+        MsgType t;
+        if (PeekType(out[i].data(), out[i].size(), t) && t == MsgType::Batch) ++batched_.batches;
+        RawSend(id, h.batchChannel, out[i], steam::kAutoRestart | (flushLast && i + 1 == out.size() ? steam::kNoNagle : 0));
+    }
+    batched_.messages += messages;
+    batched_.datagrams += out.size();
+    const size_t framing = (messages - out.size()) * kMessageOverhead, wrapper = after - before;   // Batch header + item lengths
+    if (framing > wrapper) batched_.saved += framing - wrapper;
+}
+
+// One line a minute while batch_sends packs anything: how many stream messages left in how many Steam messages.
+void SteamTransport::LogBatches() {
+    const double now = NetSteadyMs();
+    if (now - batchLogMs_ < kBatchLogMs) return;
+    batchLogMs_ = now;
+    if (!batched_.messages) return;
+    HSM_LOG("steam-net: batch_sends: %llu pose/vitals/body messages left as %llu Steam messages (%llu Batches) in the last minute, "
+            "~%llu KB of per-message overhead saved", (unsigned long long)batched_.messages, (unsigned long long)batched_.datagrams,
+            (unsigned long long)batched_.batches, (unsigned long long)(batched_.saved / 1024));
+    batched_ = BatchCount{};
 }
 
 void SteamTransport::Broadcast(uint8_t channel, const std::vector<uint8_t>& data, bool reliable) {
@@ -99,7 +140,7 @@ void SteamTransport::Pump() {
 }
 
 bool SteamTransport::Poll(NetEvent& out) {
-    if (head_ >= queue_.size()) { queue_.clear(); head_ = 0; FlushOlderThan(kMaxHoldMs); Pump(); }
+    if (head_ >= queue_.size()) { queue_.clear(); head_ = 0; FlushOlderThan(kMaxHoldMs); LogBatches(); Pump(); }
     if (head_ >= queue_.size()) return false;
     out = std::move(queue_[head_++]);
     return true;

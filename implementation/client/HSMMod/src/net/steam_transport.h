@@ -29,7 +29,9 @@ public:
     // Steam without NoNagle, the newest per peer held back here; FlushSends sends it with NoNagle, which makes Steam send the
     // peer's whole queue in one packet. The session calls it at the end of every tick (and of the late-send tick), so nothing
     // waits past the tick that made it; Poll also flushes anything held longer than kMaxHoldMs as a backstop.
-    void SetCoalesce(bool on) { coalesce_ = on; if (!on) FlushSends(); }
+    // net batch_sends (P1-1 phase B, with coalesce_sends): the held Pose, Vitals and BodyState of a peer leave at the flush as rev 57
+    // Batch messages (protocol/hsm_send_policy.h PackBatches); the last datagram of the flush goes with NoNagle.
+    void SetCoalesce(bool on, bool batch) { FlushSends(); coalesce_ = on; batch_ = on && batch; }
     void FlushSends() override;
     bool Poll(NetEvent& out) override;
     uint32_t RoundTripMs(uint32_t peer) override;
@@ -40,9 +42,18 @@ private:
     void Pump();
     void RawSend(uint64_t id, uint8_t channel, const std::vector<uint8_t>& data, int flags);
     void FlushOlderThan(double ageMs);
-    struct Held { uint8_t channel = 0; bool have = false; double since = 0; std::vector<uint8_t> data; };
+    struct Held {
+        uint8_t channel = 0; bool have = false; std::vector<uint8_t> data;           // phase A: the newest held non-Batch stream message
+        uint8_t batchChannel = 0; std::vector<std::vector<uint8_t>> batch;            // phase B: the tick's Pose/Vitals/BodyState, in order
+        double since = 0;                                                             // when the oldest held one came
+        bool Empty() const { return !have && batch.empty(); }
+    };
+    void SendBatch(uint64_t id, Held& h, bool flushLast);
+    void LogBatches();
     std::unordered_map<uint64_t, Held> held_;   // by Steam id
-    bool coalesce_ = false;
+    bool coalesce_ = false, batch_ = false;
+    struct BatchCount { uint64_t messages = 0, datagrams = 0, batches = 0, saved = 0; } batched_;   // since the last log line
+    double batchLogMs_ = 0;
     Validator validate_;
     std::unordered_map<uint64_t, uint32_t> byId_;
     std::unordered_map<uint32_t, uint64_t> bySlot_;

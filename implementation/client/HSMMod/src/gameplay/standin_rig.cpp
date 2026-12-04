@@ -381,6 +381,7 @@ bool FighterRig::Bind(UObject* willie) {
 }
 
 void FighterRig::Unbind() {
+    boneScale_ = UnitScales();
     if (!RestoreTwoHandPose()) {
         auto& deferred = DeferredTwoHandRestores();
         size_t retained = 0;
@@ -697,6 +698,7 @@ bool FighterRig::Read(uint32_t tsMs, uint16_t stepUs, sync::PoseFrame* frame, sy
         const FTransform t = socket_.take<FTransform>(2);
         const V3 pos = ToV3(t.translation);
         const Q4 rot = ToQ4(t.rotation);
+        boneScale_[size_t(i)] = ToV3(t.scale);
         if (i == sync::kBonePelvis) { pelvis_ = pos; pelvisRead_ = true; }
         if (i == kHandBone[0]) { hand[0] = pos; handScale_[0] = ToV3(t.scale); }
         if (i == kHandBone[1]) { hand[1] = pos; handScale_[1] = ToV3(t.scale); }

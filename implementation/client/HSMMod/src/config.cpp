@@ -139,6 +139,10 @@ constexpr char kDefaultIni[] =
     ";combat_copies=1\n"
     "; 1: the pose, vitals and other streams a tick makes leave together at the end of that tick (one packet per player); 0: each at once\n"
     ";coalesce_sends=1\n"
+    "; 1: with coalesce_sends, pack a tick's pose, vitals and body messages for a player into one message; 0: one message each\n"
+    ";batch_sends=1\n"
+    "; 1: send each player your fighter's pose as the change from a pose they confirmed they have (about a quarter smaller); 0: whole poses\n"
+    ";pose_delta=1\n"
     "; 1: also send your input timeline (~36 KB/s to each player; only for the netstats input margin numbers)\n"
     ";input_timeline=0\n"
     "; warn in the chat when your frame rate stays under this (0: never)\n"
@@ -447,6 +451,8 @@ Config LoadConfig() {
     c.lateSend = ReadString(ini, L"late_send", cp ? "1" : "0") == "1";
     c.combatCopies = ReadString(ini, L"combat_copies", cp ? "1" : "0") == "1";
     c.coalesceSends = ReadString(ini, L"coalesce_sends", "1") != "0";
+    c.batchSends = ReadString(ini, L"batch_sends", "1") != "0";
+    c.poseDelta = ReadString(ini, L"pose_delta", "1") != "0";
     c.inputTimeline = ReadString(ini, L"input_timeline", "0") == "1";
     c.minFps = std::atoi(ReadString(ini, L"min_fps", cp ? "60" : "0").c_str());
     if (c.minFps != 0) c.minFps = Clamp(c.minFps, 20, 240);
@@ -675,7 +681,7 @@ Config LoadConfig() {
     HSM_LOG("config: standin_blob_wait_ms=%d", c.standInBlobWaitMs);
     HSM_LOG("config: netcode competitive=%d late_send=%d combat_copies=%d min_fps=%d input_timeline=%d", c.competitive ? 1 : 0, c.lateSend ? 1 : 0,
             c.combatCopies ? 1 : 0, c.minFps, c.inputTimeline ? 1 : 0);
-    HSM_LOG("config: lobby_rejoin=%d coalesce_sends=%d", c.lobbyRejoin ? 1 : 0, c.coalesceSends ? 1 : 0);
+    HSM_LOG("config: lobby_rejoin=%d coalesce_sends=%d batch_sends=%d pose_delta=%d", c.lobbyRejoin ? 1 : 0, c.coalesceSends ? 1 : 0, c.batchSends ? 1 : 0, c.poseDelta ? 1 : 0);
     HSM_LOG("config: netcode direct_p2p=%d playout_quantile=%.2f playout_margin_ms=%.0f standin_lead_ms=%.0f playout_rate_slew=%d input_delay=%s claim_check=%s blow_speed_cap=%.0f deflect=%d",
             c.directP2P ? 1 : 0, c.playoutQuantile, c.playoutMarginMs, c.standinLeadMs, c.playoutRateSlew ? 1 : 0,
             c.inputDelay.mode == MatchDelayMode::Auto ? "auto" : std::to_string(c.inputDelay.frames).c_str(),

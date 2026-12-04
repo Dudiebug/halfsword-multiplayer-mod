@@ -108,7 +108,7 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
                     ++posesSent_;
                     o.pelvis = f.bones[sync::kBonePelvis].pos;
                     o.havePelvis = true;
-                    o.history.Push(f);
+                    o.history.Push(f, &o.rig.BoneScales());   // the claim check scales the hit point back (a Giant's bones are not 1)
                 }
             } else {
                 ++readFailed_;

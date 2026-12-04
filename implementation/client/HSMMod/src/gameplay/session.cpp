@@ -59,6 +59,7 @@
 #include "gameplay/world_context.h"
 #include "hsm_chat.h"
 #include "hsm_owner.h"
+#include "hsm_pose_link.h"
 #include "hsm_protocol.h"
 #include "hsm_drivelean.h"
 #include "hsm_input.h"
@@ -277,6 +278,7 @@ bool ValidateForHost(const uint8_t* d, size_t n, uint8_t) {
         case MsgType::Chat: { ChatLine m; return Decode(d, n, m); }
         case MsgType::Ping: case MsgType::Pong: { Ping m; bool p; return DecodePing(d, n, m, p); }
         case MsgType::Pose: { PoseMsg m; return DecodePoseEnvelope(d, n, m); }   // fully decoded once, after the receive budget
+        case MsgType::PoseAck: { PoseAckMsg m; return Decode(d, n, m); }   // rev 58
         case MsgType::Batch: { BatchMsg m; if (!Decode(d, n, m)) return false; for (const auto& it : m.items) if (!ValidateForHost(it.data(), it.size(), 0)) return false; return true; }   // rev 57: each item passes as if alone
         case MsgType::Vitals: { VitalsMsg m; return Decode(d, n, m); }
         case MsgType::DeathReport: { DeathReport m; return Decode(d, n, m); }
@@ -334,6 +336,7 @@ bool ValidateForClient(const uint8_t* d, size_t n, uint8_t) {
         case MsgType::CombatEvent: { CombatEvent m; return Decode(d, n, m); }
         case MsgType::Ping: case MsgType::Pong: { Ping m; bool p; return DecodePing(d, n, m, p); }
         case MsgType::Pose: { PoseMsg m; return DecodePoseEnvelope(d, n, m); }   // session checks the skeleton before use/relay
+        case MsgType::PoseAck: { PoseAckMsg m; return Decode(d, n, m); }   // rev 58
         case MsgType::Batch: { BatchMsg m; if (!Decode(d, n, m)) return false; for (const auto& it : m.items) if (!ValidateForClient(it.data(), it.size(), 0)) return false; return true; }   // rev 57: each item passes as if alone
         case MsgType::Vitals: { VitalsMsg m; return Decode(d, n, m); }
         case MsgType::HitClaim: { HitClaimMsg m; return Decode(d, n, m); }
@@ -1516,7 +1519,7 @@ public:
         spawnIgnoreState_ = SpawnIgnoreState::InTick;
         struct EndOfTick { SpawnIgnoreState& s; ~EndOfTick() { s = SpawnIgnoreState::Outside; } } endOfTick{spawnIgnoreState_};
         // P1-1 phase A: what the tick's unreliable streams held back for one packet per peer leaves with the tick, on every return path.
-        struct FlushAtEnd { std::unique_ptr<ITransport>& net; ~FlushAtEnd() { if (net) net->FlushSends(); } } flushAtEnd{net_};
+        struct FlushAtEnd { SessionImpl& s; ~FlushAtEnd() { s.TickEndNet(); } } flushAtEnd{*this};
         sampling_ = net_ && InFightLevel();                               // sampled only where the health line is logged
         if (!sampling_) { frameMs_.clear(); tickMs_.clear(); ClearPumpCost(); }
         else if (frameMs_.size() < kFrameSamples) frameMs_.push_back(double(dt) * 1000.0);
@@ -3846,7 +3849,7 @@ private:
         lobbyGate_.Clear();
         auto st = std::make_unique<SteamTransport>(lobby_.IsHost() ? ValidateForHost : ValidateForClient);
         steamNet_ = st.get();
-        steamNet_->SetCoalesce(cfg_.coalesceSends);
+        steamNet_->SetCoalesce(cfg_.coalesceSends, cfg_.batchSends);
         net_ = std::move(st);
         ++sessionGen_;
         if (lobby_.IsHost()) {
@@ -3919,7 +3922,7 @@ private:
         rouletteView_ = {}; rouletteBody_.clear(); rouletteShot_ = 0;
         seekerHeld_.store(false); if (seekerBlind_) { adapter_.SetBlind(false); seekerBlind_ = false; }   // Hide and Seek: nobody stays blind after the session
         ownDeathReported_ = false; nextKeepAlive_ = 0; streamsDropped_ = claimsRejected_ = 0;
-        lifeBook_.Clear(); poseIds_.Clear(); clientLife_.fill(0); staleLife_ = 0;
+        lifeBook_.Clear(); poseIds_.Clear(); poseLink_.Clear(); poseLink_.SetSendDeltas(cfg_.poseDelta); clientLife_.fill(0); staleLife_ = 0;
         vote_.Clear(); pendingDrops_.clear(); rejected_.reset(); rejectedDetail_.clear();
         modListSent_ = ~0u; sessionMods_ = SessionModsMsg{}; sessionModsSeen_ = false; sessionModsDirty_ = true; hostRuleSet_ = false; nextModTick_ = 0;
         if (cryptsLeft) { gatherMenuAt_ = NowMs() + 1000; HSM_LOG("crypts: the session is over; leaving the Crypts run"); }
@@ -5511,12 +5514,40 @@ private:
         lateDue_ = true;
     }
     void StreamNow(double now, float dt, const std::vector<std::pair<uint8_t, UObject*>>& owned) {
-        streams_.Tick(adapter_, now, dt, owned, [this](const std::vector<uint8_t>& b) {
-            if (IsHost()) { net_->Broadcast(kChanUnreliable, b, false); return; }
-            if (hostPeer_) net_->Send(hostPeer_, kChanUnreliable, b, false);
-            for (uint32_t p : meshSend_) net_->Send(p, kChanUnreliable, b, false);   // Pose and Vitals also go straight to the other clients
-            DetourSend(b);                                                            // ...and through a relay where the host planned one
+        streams_.Tick(adapter_, now, dt, owned, [this, now](const std::vector<uint8_t>& b) {
+            // Rev 58: a Pose goes to each receiver as a delta against the frame it last acknowledged (protocol/hsm_pose_link.h).
+            const bool pose = poseLink_.Prepare(b);
+            auto to = [&](uint32_t p) { net_->Send(p, kChanUnreliable, pose ? poseLink_.For(p, now) : b, false); };
+            if (IsHost()) {
+                if (!pose) { net_->Broadcast(kChanUnreliable, b, false); return; }
+                for (const auto& [p, peer] : peers_) to(p);
+                return;
+            }
+            if (hostPeer_) to(hostPeer_);
+            for (uint32_t p : meshSend_) to(p);   // Pose and Vitals also go straight to the other clients
+            DetourSend(b);                        // ...and through a relay where the host planned one (key frames: the relay re-sends them as they are)
         });
+    }
+    // The end of every tick (FlushAtEnd): this machine's pose acknowledgements, then whatever the transport held for one
+    // packet per peer. Once a minute a line on the pose deltas (rev 58) when any pose went out or came in.
+    void TickEndNet() {
+        if (!net_) return;
+        const double now = game::SteadyNowMs();   // the pose link's one clock (StreamNow, Receive, OnAck)
+        poseLink_.Acks(now, [this](uint32_t peer, const std::vector<uint8_t>& b) { net_->Send(peer, kChanUnreliable, b, false); });
+        if (now - poseStatsLogMs_ >= 60000.0) {
+            poseStatsLogMs_ = now;
+            const PoseDeltaLink::Stats& s = poseLink_.GetStats();
+            if (s.keySent + s.deltaSent + s.keyIn + s.deltaIn) {
+                const double sent = double(s.keyBytesSent + s.deltaBytesSent), asKeys = double(s.keyBytesSent + s.deltaKeyBytes);
+                HSM_LOG("net: pose_delta=%d: sent %llu deltas + %llu key frames (%.0f%% of the bytes as key frames would be); got %llu deltas + %llu key frames, "
+                        "%llu without their baseline (asked for a key frame), %llu bad; acks %llu sent, %llu got (last minute)",
+                        poseLink_.SendDeltas() ? 1 : 0, (unsigned long long)s.deltaSent, (unsigned long long)s.keySent, asKeys > 0 ? 100.0 * sent / asKeys : 100.0,
+                        (unsigned long long)s.deltaIn, (unsigned long long)s.keyIn, (unsigned long long)s.missingIn, (unsigned long long)s.badIn,
+                        (unsigned long long)s.acksSent, (unsigned long long)s.acksIn);
+            }
+            poseLink_.ResetStats();
+        }
+        net_->FlushSends();
     }
 public:
     void ConfigureBenches() { mirror_.SetPlayout(cfg_.playoutQuantile, cfg_.playoutMarginMs, cfg_.standinLeadMs); }   // rev 42
@@ -5755,6 +5786,7 @@ private:
                 if (ev.kind == NetEvent::Connected) { HSM_LOG("host: peer %u connected", ev.peer); helloWatch_.Connected(ev.peer, NowMs()); }
                 else if (ev.kind == NetEvent::Disconnected) {
                     helloWatch_.Forget(ev.peer); helloWaiting_.erase(ev.peer);   // a rejoin logs again
+                    poseLink_.ForgetPeer(ev.peer);
                     std::erase_if(pendingDrops_, [&](const auto& d) { return d.first == ev.peer; });
                     OnClientLeft(ev.peer);
                 } else HostReceive(ev);
@@ -5913,11 +5945,14 @@ private:
         if (t == MsgType::Pose) {
             PoseMsg m; sync::PoseFrame frame;
             // A hand-off: a stream of another epoch than the lease's for that fighter is a straggler from before a switch.
-            if (!DecodePoseEnvelope(d, n, m) || !MayStream(peer.slot, m.entity, leases_.holders()) || m.epoch != leases_.Epoch(m.entity) ||
-                !DecodePoseBody(d, m, frame, &poseIds_)) { ++streamsDropped_; return; }   // rev 57: the identity cache only hears who may stream
+            if (!DecodePoseEnvelope(d, n, m) || !MayStream(peer.slot, m.entity, leases_.holders()) || m.epoch != leases_.Epoch(m.entity)) { ++streamsDropped_; return; }
+            // Rev 58: a delta payload back to the key frame (a missing baseline asks the client for a key frame).
+            std::vector<uint8_t>& key = poseKeyMsg_;
+            const PoseDeltaLink::In in = poseLink_.Receive(ev.peer, d, n, game::SteadyNowMs(), key);
+            if ((in != PoseDeltaLink::In::Key && in != PoseDeltaLink::In::Delta) || !DecodePoseBody(key.data(), m, frame, &poseIds_)) { ++streamsDropped_; return; }   // rev 57: the identity cache only hears who may stream
             standIns_.OnPose(m, frame, ArrivalMs(ev));
             VitalsMsg v;   // rev 56: the Vitals riding in the pose (same entity and epoch, checked by the decoder)
-            if (PoseVitals(d, n, v)) {
+            if (PoseVitals(key.data(), key.size(), v)) {
                 standIns_.OnVitals(v);
                 gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
                 severs_.OnVitals(v, game::SteadyNowMs());
@@ -5933,6 +5968,7 @@ private:
             NoteVitals(v);
             VoiceVitals(v);
         }
+        if (t == MsgType::Pose) { RelayToClients(peer.slot, poseKeyMsg_, kChanUnreliable, false, true, true); return; }   // rev 58: each client its own delta
         RelayToClients(peer.slot, ev.data, kChanUnreliable, false, true);
     }
 
@@ -5942,8 +5978,12 @@ private:
     // paths (every client's every Pose, BodyState and grab refresh). Only unreliable repeats of a state stream may skip by
     // mesh: a client's direct copy of a reliable event is not tracked by the mask, so those go to everyone (the receiver
     // applies the second copy once, MeshDedupe / newest-wins).
-    void RelayToClients(uint8_t fromSlot, const std::vector<uint8_t>& data, uint8_t chan, bool reliable, bool skipMesh) {
+    // poseDelta (rev 58): data is a Pose with its key frame payload; each client gets it coded against its own acknowledgement.
+    void RelayToClients(uint8_t fromSlot, const std::vector<uint8_t>& data, uint8_t chan, bool reliable, bool skipMesh, bool poseDelta = false) {
         static const MeshMasks kNoMeshMasks;
+        const bool pose = poseDelta && poseLink_.Prepare(data);
+        const double now = game::SteadyNowMs();   // the pose link's one clock
+        auto payloadFor = [&](uint32_t p) -> const std::vector<uint8_t>& { return pose ? poseLink_.For(p, now) : data; };
         uint32_t connected = 1u << kHostSlot;
         std::array<uint32_t, kMaxFighters> peerOf{};
         bool slotPastRoster = false;
@@ -5956,13 +5996,13 @@ private:
             const std::vector<uint8_t> to = skipMesh ? RelayTargets(fromSlot, all, meshMasks_) : RelayTargets(fromSlot, all);
             if (skipMesh) meshRelaySkipped_ += uint32_t(RelayTargets(fromSlot, all).size() - to.size());
             for (uint8_t slot : to)
-                if (std::optional<uint32_t> p = PeerOfSlot(slot)) net_->Send(*p, chan, data, reliable);
+                if (std::optional<uint32_t> p = PeerOfSlot(slot)) net_->Send(*p, chan, payloadFor(*p), reliable);
             return;
         }
         uint32_t all = 0;
         const uint32_t to = skipMesh ? RelayTargetMask(fromSlot, connected, meshMasks_, &all) : RelayTargetMask(fromSlot, connected, kNoMeshMasks, &all);
         if (skipMesh) meshRelaySkipped_ += uint32_t(std::popcount(all) - std::popcount(to));
-        for (uint32_t m = to; m != 0; m &= m - 1) net_->Send(peerOf[size_t(std::countr_zero(m))], chan, data, reliable);
+        for (uint32_t m = to; m != 0; m &= m - 1) { const uint32_t p = peerOf[size_t(std::countr_zero(m))]; net_->Send(p, chan, payloadFor(p), reliable); }
     }
 
     // ------------------------------------------------------------------ mesh (host side)
@@ -6780,6 +6820,9 @@ private:
             VoiceFromClient(ev, peer);
         } else if (t == MsgType::Pose || t == MsgType::Vitals) {
             HostOwnerStream(ev, peer, t);
+        } else if (t == MsgType::PoseAck) {   // rev 58: what this client holds of each fighter I send it
+            PoseAckMsg a;
+            if (Decode(d, n, a)) poseLink_.OnAck(ev.peer, a, game::SteadyNowMs());
         } else if (t == MsgType::InputBatch) {   // rev 42
             InputBatch m;
             if (!Decode(d, n, m) || HostPhysics() || !MayStream(peer.slot, m.entity, leases_.holders())) { ++streamsDropped_; return; }
@@ -10773,6 +10816,7 @@ private:
         if (ev.kind == NetEvent::Connected) return;
         if (ev.kind == NetEvent::Disconnected) {
             if (const uint8_t s = meshPeers_.SlotOfPeer(ev.peer); s < kMaxFighters) { pings_.Forget(s); detour_.Forget(s); }
+            poseLink_.ForgetPeer(ev.peer);
             meshPeers_.ForgetPeer(ev.peer); RefreshMeshSend(); return;
         }
         const uint8_t* d = ev.data.data(); size_t n = ev.data.size();
@@ -10782,6 +10826,7 @@ private:
         if (t == MsgType::Batch) { BatchMsg b; if (Decode(d, n, b)) for (auto& it : b.items) { NetEvent e = ev; e.data = std::move(it); MeshEvent(e); } else ++meshDropped_; return; }   // rev 57
         CountFrameMsg(t);
         if (t == MsgType::Ping || t == MsgType::Pong) { if (peerPingOn_) MeshPing(ev.peer, slot, d, n); else ++meshDropped_; return; }
+        if (t == MsgType::PoseAck) { PoseAckMsg a; if (meshOn_ && Decode(d, n, a)) poseLink_.OnAck(ev.peer, a, game::SteadyNowMs()); else ++meshDropped_; return; }   // rev 58: what it holds of my fighter
         if (!meshOn_ || (t != MsgType::Pose && t != MsgType::Vitals && t != MsgType::InputBatch && t != MsgType::Forward && !MeshDirectType(t))) { ++meshDropped_; return; }
         if (!meshBudget_[slot].Allow(t, NowMs())) { BudgetDropped(meshBudget_[slot], t, "client: mesh", slot); return; }
         if (t == MsgType::Forward) { DetourEvent(ev, slot); return; }
@@ -10791,18 +10836,23 @@ private:
             ++meshRx_;
             return;
         }
-        if (!MeshStreamIn(t, d, n, slot, ArrivalMs(ev))) ++meshDropped_;
+        if (!MeshStreamIn(t, d, n, slot, ArrivalMs(ev), ev.peer)) ++meshDropped_;
     }
 
     // A Pose or Vitals of the entity fromSlot owns, straight from that client or (a detour) passed on by a relay.
-    bool MeshStreamIn(MsgType t, const uint8_t* d, size_t n, uint8_t fromSlot, double arrivalMs) {
+    // peer: the mesh peer it came from (0: a detour, key frames only; nobody to acknowledge to).
+    bool MeshStreamIn(MsgType t, const uint8_t* d, size_t n, uint8_t fromSlot, double arrivalMs, uint32_t peer) {
         if (t == MsgType::Pose) {
             PoseMsg m; sync::PoseFrame frame;
-            if (!DecodePoseEnvelope(d, n, m) || !MayStream(fromSlot, m.entity, leases_.holders()) || !DecodePoseBody(d, m, frame, &poseIds_) ||
+            if (!DecodePoseEnvelope(d, n, m) || !MayStream(fromSlot, m.entity, leases_.holders())) return false;
+            std::vector<uint8_t>& key = poseKeyMsg_;
+            const PoseDeltaLink::In in = poseLink_.Receive(peer, d, n, game::SteadyNowMs(), key);   // rev 58
+            // Decoded before the gate, as before rev 58: a gated frame still keeps its baseline and the identity cache current.
+            if ((in != PoseDeltaLink::In::Key && in != PoseDeltaLink::In::Delta) || !DecodePoseBody(key.data(), m, frame, &poseIds_) ||
                 !ClientStreamGate(m.entity, m.epoch)) return false;
             standIns_.OnPose(m, frame, arrivalMs);
             VitalsMsg v;   // rev 56: the Vitals riding in the pose
-            if (PoseVitals(d, n, v)) {
+            if (PoseVitals(key.data(), key.size(), v)) {
                 standIns_.OnVitals(v);
                 gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
                 severs_.OnVitals(v, game::SteadyNowMs());
@@ -10916,7 +10966,7 @@ private:
         const DetourVerdict v = detour_.Accept(slot, m);
         if (v != DetourVerdict::Ok) { ++detourStats_.rejected[size_t(v)]; return; }
         MsgType inner;
-        if (!PeekType(m.payload.data(), m.payload.size(), inner) || !MeshStreamIn(inner, m.payload.data(), m.payload.size(), m.from, ArrivalMs(ev))) {
+        if (!PeekType(m.payload.data(), m.payload.size(), inner) || !MeshStreamIn(inner, m.payload.data(), m.payload.size(), m.from, ArrivalMs(ev), 0)) {
             ++detourStats_.rejected[size_t(DetourVerdict::NotForMe)];
             return;
         }
@@ -11253,10 +11303,14 @@ private:
             }
             case MsgType::Pose: {
                 PoseMsg m; sync::PoseFrame frame;
-                if (DecodePoseFrame(d, n, m, frame, &poseIds_) && m.entity != ClientOwnEntity() && ClientStreamGate(m.entity, m.epoch)) {
+                std::vector<uint8_t>& key = poseKeyMsg_;
+                if (DecodePoseEnvelope(d, n, m) &&
+                    [&] { const PoseDeltaLink::In in = poseLink_.Receive(ev.peer, d, n, game::SteadyNowMs(), key); return in == PoseDeltaLink::In::Key || in == PoseDeltaLink::In::Delta; }() &&
+                    DecodePoseBody(key.data(), m, frame, &poseIds_) &&   // rev 58: a delta back to its key frame first
+                    m.entity != ClientOwnEntity() && ClientStreamGate(m.entity, m.epoch)) {
                     standIns_.OnPose(m, frame, ArrivalMs(ev));
                     VitalsMsg v;   // rev 56: the Vitals riding in the pose
-                    if (PoseVitals(d, n, v)) {
+                    if (PoseVitals(key.data(), key.size(), v)) {
                         standIns_.OnVitals(v);
                         gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
                         severs_.OnVitals(v, game::SteadyNowMs());
@@ -11270,6 +11324,7 @@ private:
                 if (Decode(d, n, m) && m.entity != ClientOwnEntity()) OnInputBatch(m, ArrivalMs(ev));
                 break;
             }
+            case MsgType::PoseAck: { PoseAckMsg a; if (Decode(d, n, a)) poseLink_.OnAck(ev.peer, a, game::SteadyNowMs()); break; }   // rev 58: what the host holds of my fighter
             case MsgType::Vitals: {
                 VitalsMsg v;
                 if (Decode(d, n, v) && v.entity != ClientOwnEntity() && ClientStreamGate(v.entity, v.epoch)) {
@@ -11822,6 +11877,9 @@ private:
     std::array<uint8_t, kMaxWillies + 1> clientLife_{};  // client: the life the host's last Spawn named, per entity
     uint32_t staleLife_ = 0;                             // claims and reports dropped for naming an old body
     uint32_t nextKeepAlive_ = 0, streamsDropped_ = 0, claimsRejected_ = 0;
+    PoseDeltaLink poseLink_;               // rev 58: key frames held, acknowledgements, per-receiver deltas (protocol/hsm_pose_link.h)
+    std::vector<uint8_t> poseKeyMsg_;      // rev 58: the received Pose with its key frame payload (rebuilt from a delta)
+    double poseStatsLogMs_ = 0;
     PoseIdentityBook poseIds_;   // rev 57: each fighter's last weapon identity from its pose stream (protocol/hsm_owner.h)
     sync::RemoteGate remoteGate_;                          // the owner's side of RemoteWrite revives
     uint64_t remoteApplied_ = 0, remoteDropped_ = 0;

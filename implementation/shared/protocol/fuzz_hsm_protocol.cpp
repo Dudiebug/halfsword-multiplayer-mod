@@ -6,6 +6,7 @@
 #include "combat/hsm_fx.h"
 #include "combat/hsm_sever.h"
 #include "hsm_owner.h"
+#include "hsm_pose_link.h"
 #include "hsm_protocol.h"
 #include "session/hsm_bench.h"
 #include "session/hsm_career.h"
@@ -77,6 +78,17 @@ void TryAll(const uint8_t* d, size_t n) {
     if ((decoded && !admitted) || !pose.pose.empty()) {
         if (++g_roundTripFailures <= 5) std::printf("pose admission/frame contract failed (size %zu)\n", n);
     }
+    {   // rev 58: a delta payload against a receiver's held frames; hostile bytes are refused or rebuild a key frame of the codec
+        static PoseDeltaLink link;
+        std::vector<uint8_t> key;
+        const PoseDeltaLink::In r = link.Receive(1, d, n, 0, key);
+        if ((r == PoseDeltaLink::In::Key || r == PoseDeltaLink::In::Delta) && !DecodePoseEnvelope(key.data(), key.size(), pose)) {
+            if (++g_roundTripFailures <= 5) std::printf("pose link rebuilt a message that is not a pose (size %zu)\n", n);
+        }
+        if (admitted) { link.Prepare(std::vector<uint8_t>(d, d + n)); (void)link.For(2, 0); }
+        link.Acks(double(n) * 100, [](uint32_t, const std::vector<uint8_t>&) {});
+    }
+    Try<PoseAckMsg>(d, n);
     Try<combat::SeverClaimMsg>(d, n); Try<combat::SeverNoticeMsg>(d, n); Try<combat::StuckBladeMsg>(d, n);
     Try<GrabStateMsg>(d, n); Try<BodyStateMsg>(d, n); Try<PropLeaseMsg>(d, n);
     Try<combat::PaintFxMsg>(d, n); Try<combat::EquipStateMsg>(d, n); Try<PropCensusMsg>(d, n); Try<GiveUpMsg>(d, n); Try<ReportShareMsg>(d, n); Try<PeerMapMsg>(d, n); Try<MeshHeardMsg>(d, n); Try<PingTableMsg>(d, n); Try<VoiceMsg>(d, n); Try<VoiceModeMsg>(d, n); Try<RouteTableMsg>(d, n); Try<ForwardMsg>(d, n); Try<BatchMsg>(d, n); Try<VoteStateMsg>(d, n); Try<DeathReport>(d, n);
@@ -196,6 +208,18 @@ std::vector<std::vector<uint8_t>> Seeds() {
     pf.weapons[1].rot = sync::Q4{ 0, 0, 0, 1 }; pf.weapons[1].tip = sync::V3{ 0, 0, 90 };
     sync::PoseIdentitySender ids; PoseMsg pm2 = pm;   // rev 57: a frame with the identity, then ones without
     for (int i = 0; i < 6; ++i) { pf.tsMs += 16; sync::EncodePoseInto(pf, pm2.pose, &ids); s.push_back(Encode(pm2)); }
+    {   // rev 58: the last frame as a delta against the one before (the fuzzer's link holds it once that seed ran), and an ack
+        PoseDeltaLink tx;
+        PoseMsg prev = pm2;
+        pf.tsMs += 16; pf.bones[3].pos.x += 0.5; sync::EncodePoseInto(pf, pm2.pose, &ids);
+        tx.Prepare(Encode(prev));
+        PoseAckMsg ack; ack.entries.push_back({2, 0, pf.tsMs - 16});
+        tx.OnAck(2, ack, 0);
+        const std::vector<uint8_t> cur = Encode(pm2);
+        tx.Prepare(cur);
+        s.push_back(tx.For(2, 0));
+        s.push_back(Encode(ack));
+    }
     VitalsMsg vm; vm.entity = 2; vm.flags = 2; vm.health = 50; vm.partHealth[3] = 9; vm.severed = 4; s.push_back(Encode(vm));
     combat::HitClaim hc; hc.claimId = 3; hc.victimLife = 2; hc.attacker = 1; hc.victim = 2; hc.hitBone = "head"; hc.strikeComponent = "Blade";
     hc.source = combat::StrikeSource::WeaponRight; hc.hasHitBox = true; hc.hitBoxExtent = sync::V3{ 5, 5, 5 };

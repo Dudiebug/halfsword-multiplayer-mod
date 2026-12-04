@@ -34,11 +34,33 @@ inline bool SendCoalesces(const uint8_t* d, size_t n, bool reliable) {
     if (reliable || !PeekType(d, n, t)) return false;
     switch (t) {
         case MsgType::Pose: case MsgType::Vitals: case MsgType::BodyState: case MsgType::GrabState: case MsgType::Input:
-        case MsgType::InputBatch: case MsgType::RelayInput:
+        case MsgType::InputBatch: case MsgType::RelayInput: case MsgType::PoseAck:
             return true;
         default: break;
     }
     return false;
+}
+
+// P1-1 phase B (rev 57, net batch_sends): the held stream messages that go inside a Batch (protocol/hsm_protocol.h) at the
+// tick's end. GrabState and the inputs keep phase A (queued with Steam, flushed by the tick's last send): a Batch carries only
+// Pose, Vitals and BodyState.
+inline bool SendBatches(const uint8_t* d, size_t n, bool reliable) {
+    MsgType t;
+    return !reliable && PeekType(d, n, t) && BatchItemAllowed(t);
+}
+
+// A peer's batchable messages of one tick, in send order, as the datagrams to send: each run that fits kMaxBatchBytes and
+// kMaxBatchItems is one Batch, and a message that would be alone in one (the last of a tick, or one too big to share)
+// goes as itself: a Batch of one only adds its 7 bytes.
+inline std::vector<std::vector<uint8_t>> PackBatches(std::vector<std::vector<uint8_t>>&& msgs) {
+    std::vector<std::vector<uint8_t>> out;
+    for (size_t i = 0; i < msgs.size();) {
+        std::vector<uint8_t> b;
+        const size_t k = EncodeBatch(msgs.data() + i, msgs.size() - i, b);
+        if (k >= 2) { out.push_back(std::move(b)); i += k; }
+        else out.push_back(std::move(msgs[i++]));
+    }
+    return out;
 }
 
 }  // namespace hsm

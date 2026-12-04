@@ -38,6 +38,7 @@ public:
     // Hand-off must wait for that deferred restoration too, before native input or simulation resumes.
     static bool RestoreDeferredTwoHandPoseFor(ue::UObject* willie, int32_t index);
     bool Bound() const { return willie_ != nullptr; }
+    const std::array<sync::V3, sync::kPoseBones>& BoneScales() const { return boneScale_; }
     ue::UObject* Willie() const { return willie_; }
     bool StillValid() const;                       // the bound Willie and its Mesh are still the live objects they were
 
@@ -205,6 +206,8 @@ private:
     bool RestoreTwoHandPose();
     std::array<TwoHandJoint, 2> twoHandJoints_{};
     std::array<sync::V3, 2> handScale_{};
+    static std::array<sync::V3, sync::kPoseBones> UnitScales() { std::array<sync::V3, sync::kPoseBones> a; a.fill(sync::V3{1, 1, 1}); return a; }
+    std::array<sync::V3, sync::kPoseBones> boneScale_ = UnitScales();   // each pose bone's world scale at the last Read (a Giant's are not 1)
     double twoHandRetryMs_ = 0;
 
     ue::UObject* willie_ = nullptr;
