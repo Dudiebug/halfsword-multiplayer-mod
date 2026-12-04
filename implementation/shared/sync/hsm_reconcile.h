@@ -22,7 +22,8 @@ namespace hsm::sync {
 
 constexpr double kReconcileTauMs = 80.0;          // the error's time constant: a correction is ~70% worked off in 100 ms
 constexpr double kReconcileSnapUu = 120.0;        // a pelvis error past this is placed, not slewed (poseplay kPlayBlendMaxUu)
-constexpr size_t kReconcileHistory = 48;          // stand-in states kept (0.8 s at 60 Hz: more than a round trip)
+constexpr size_t kReconcileHistory = 48;          // stand-in states kept
+constexpr double kReconcileMinSpacingMs = 16.0;   // at most one state per this much owner time, so 48 span 0.77 s at any frame rate (240 FPS: was 0.2 s)
 constexpr size_t kReconcileSlots = size_t(kPoseBones) + size_t(kPoseWeapons);
 constexpr double kReconcileMaxSpeedUu = 500.0;    // the most correction velocity a body carries (a brisk walk)
 constexpr double kReconcileMaxSpinDeg = 360.0;    // and the most correction spin
@@ -45,7 +46,7 @@ public:
     // The stand-in's bodies this frame, at owner-clock time ownerTs (the time its driving inputs belonged to).
     void Record(double ownerTs, const FighterNow& now) {
         lastRecordTs_ = ownerTs;
-        if (n_ > 0 && ownerTs <= At(n_ - 1).ownerTs) return;
+        if (n_ > 0 && ownerTs - At(n_ - 1).ownerTs < kReconcileMinSpacingMs) return;   // also covers ownerTs <= the newest
         Snapshot& s = ring_[(head_ + n_) % kReconcileHistory];
         if (n_ == kReconcileHistory) head_ = (head_ + 1) % kReconcileHistory; else ++n_;
         s.ownerTs = ownerTs;
@@ -66,6 +67,7 @@ public:
         Snapshot past;
         if (!StateAt(ts, past)) return r;
         haveAuth_ = true; lastAuthTs_ = ts;
+        SinceAll(ts);
         for (size_t i = 0; i < kReconcileSlots; ++i) {
             const bool bone = i < size_t(kPoseBones);
             const size_t w = i - size_t(kPoseBones);
@@ -73,7 +75,7 @@ public:
             if (!past.valid[i] || !present) { corrPos_[i] = V3{}; corrRot_[i] = Q4{}; continue; }
             const V3 tp = bone ? f.bones[i].pos : f.weapons[w].pos;
             const Q4 tr = bone ? f.bones[i].rot : f.weapons[w].rot;
-            const AppliedSince since = Since(ts, i);
+            const AppliedSince& since = since_[i];
             corrPos_[i] = V3{ tp.x - past.pos[i].x - since.pos.x, tp.y - past.pos[i].y - since.pos.y, tp.z - past.pos[i].z - since.pos.z };
             corrRot_[i] = Normalize(Mul(Mul(tr, Conj(past.rot[i])), Conj(since.rot)));   // world delta rotation: truth = delta * past
             const double e = Len(corrPos_[i]);
@@ -101,8 +103,15 @@ public:
         Nudge n;
         if (!(dtMs > 0) || !std::isfinite(dtMs)) return n;
         const double k = 1.0 - std::exp(-dtMs / kReconcileTauMs), dtS = dtMs / 1000.0;
-        Applied& a = applied_[(appliedHead_ + appliedN_) % kReconcileHistory];
-        if (appliedN_ == kReconcileHistory) appliedHead_ = (appliedHead_ + 1) % kReconcileHistory; else ++appliedN_;
+        // One entry per kReconcileMinSpacingMs of owner time (frames closer than that add to the newest entry), so the ring
+        // keeps covering the history's span at high frame rates.
+        const bool merge = appliedN_ > 0 && lastRecordTs_ - applied_[(appliedHead_ + appliedN_ - 1) % kReconcileHistory].startTs < kReconcileMinSpacingMs;
+        Applied& a = merge ? applied_[(appliedHead_ + appliedN_ - 1) % kReconcileHistory] : applied_[(appliedHead_ + appliedN_) % kReconcileHistory];
+        if (!merge) {
+            if (appliedN_ == kReconcileHistory) appliedHead_ = (appliedHead_ + 1) % kReconcileHistory; else ++appliedN_;
+            a = Applied{};
+            a.startTs = lastRecordTs_;
+        }
         a.ownerTs = lastRecordTs_;
         for (size_t i = 0; i < kReconcileSlots; ++i) {
             V3 v{ corrPos_[i].x * k / dtS, corrPos_[i].y * k / dtS, corrPos_[i].z * k / dtS };
@@ -116,7 +125,8 @@ public:
             }
             corrPos_[i] = V3{ corrPos_[i].x - dp.x, corrPos_[i].y - dp.y, corrPos_[i].z - dp.z };
             corrRot_[i] = Normalize(Mul(corrRot_[i], Conj(dq)));
-            a.pos[i] = dp; a.rot[i] = dq;
+            a.pos[i] = V3{ a.pos[i].x + dp.x, a.pos[i].y + dp.y, a.pos[i].z + dp.z };
+            a.rot[i] = Normalize(Mul(dq, a.rot[i]));
             n.linUu[i] = V3{ v.x - lastLin_[i].x, v.y - lastLin_[i].y, v.z - lastLin_[i].z };
             n.angDeg[i] = V3{ w.x - lastAng_[i].x, w.y - lastAng_[i].y, w.z - lastAng_[i].z };
             lastLin_[i] = v; lastAng_[i] = w;
@@ -141,20 +151,23 @@ public:
     V3 CarriedLin(size_t i) const { return i < kReconcileSlots ? lastLin_[i] : V3{}; }
 
 private:
-    struct Applied { double ownerTs = 0; std::array<V3, kReconcileSlots> pos{}; std::array<Q4, kReconcileSlots> rot{}; };
+    struct Applied { double ownerTs = 0, startTs = 0; std::array<V3, kReconcileSlots> pos{}; std::array<Q4, kReconcileSlots> rot{}; };
     struct AppliedSince { V3 pos; Q4 rot; };
     const Snapshot& At(size_t i) const { return ring_[(head_ + i) % kReconcileHistory]; }
 
-    // What the correction moved slot i in the frames recorded after owner time ts (already in the history after ts).
-    AppliedSince Since(double ts, size_t i) const {
-        AppliedSince r;
+    // What the correction moved every slot in the frames recorded after owner time ts (already in the history after ts), into
+    // since_: one pass over the applied entries.
+    void SinceAll(double ts) {
+        since_.fill(AppliedSince{});
         for (size_t k = 0; k < appliedN_; ++k) {
             const Applied& a = applied_[(appliedHead_ + k) % kReconcileHistory];
             if (a.ownerTs <= ts) continue;
-            r.pos = V3{ r.pos.x + a.pos[i].x, r.pos.y + a.pos[i].y, r.pos.z + a.pos[i].z };
-            r.rot = Normalize(Mul(a.rot[i], r.rot));
+            for (size_t i = 0; i < kReconcileSlots; ++i) {
+                AppliedSince& r = since_[i];
+                r.pos = V3{ r.pos.x + a.pos[i].x, r.pos.y + a.pos[i].y, r.pos.z + a.pos[i].z };
+                r.rot = Normalize(Mul(a.rot[i], r.rot));
+            }
         }
-        return r;
     }
 
     // The stand-in at owner time ts: interpolated between the two snapshots around it; false outside the history.
@@ -214,6 +227,7 @@ private:
     double lastAuthTs_ = 0, lastRecordTs_ = 0;
     std::array<Applied, kReconcileHistory> applied_{};   // the correction given each frame, by the owner time recorded then
     size_t appliedHead_ = 0, appliedN_ = 0;
+    std::array<AppliedSince, kReconcileSlots> since_{};   // OnAuth's scratch
     std::array<V3, kReconcileSlots> lastLin_{}, lastAng_{};   // the correction velocity the bodies carry now
     std::array<V3, kReconcileSlots> corrPos_{};
     std::array<Q4, kReconcileSlots> corrRot_{};

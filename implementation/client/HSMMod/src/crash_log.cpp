@@ -28,6 +28,8 @@ std::atomic<int> g_logged{0};
 char g_lastBlow[160] = {};                // the last blow from another player: what was happening if this is the crash
 std::atomic<uint64_t> g_lastBlowAtMs{0};
 std::atomic<uintptr_t> g_last{0};   // the same fault again (a crash reporter retrying it): logged once
+std::atomic<bool> g_restarting{false};  // the mod-rules restart is under way (NoteRestarting): the exit is on purpose
+std::atomic<int> g_restartFaults{0};
 std::atomic<bool> g_dumped{false};  // one minidump per process: the first fault logged (later ones are the crash reporter's)
 std::atomic<uint32_t> g_faultSeq{0};      // faults logged so far; the last one's time and thread below
 std::atomic<uint64_t> g_faultAtMs{0};
@@ -249,6 +251,17 @@ LONG CALLBACK OnFault(EXCEPTION_POINTERS* ep) {
     }
     if (_stricmp(name, "KernelBase.dll") == 0) return EXCEPTION_CONTINUE_SEARCH;
     if (InProbe(r.ExceptionAddress)) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_restarting.load()) {
+        // The game is quitting on purpose, a new copy already started: a fault in its teardown is no crash. No dump, and no
+        // "crash: fault" line, so the next start files no report (shared/session/hsm_report.h CrashLineOf).
+        if (g_restartFaults.fetch_add(1) < 4) {
+            char who[MAX_PATH] = "?"; uintptr_t at = uintptr_t(r.ExceptionAddress);
+            ModuleOf(at, who, sizeof who, &at);
+            LogTry("restart: fault 0x%08lX at %s+0x%llX during the restart's shutdown; not a crash (no dump, no report)", r.ExceptionCode,
+                   who, (unsigned long long)at);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (g_last.exchange(uintptr_t(r.ExceptionAddress)) == uintptr_t(r.ExceptionAddress)) return EXCEPTION_CONTINUE_SEARCH;
     if (g_logged.fetch_add(1) >= 8) return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t off = mod ? uintptr_t(r.ExceptionAddress) - uintptr_t(mod) : uintptr_t(r.ExceptionAddress);
@@ -291,6 +304,11 @@ LONG CALLBACK OnFault(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 }  // namespace
+
+void NoteRestarting() {
+    g_restarting.store(true);
+    HSM_LOG("crash log: restarting; a fault in the shutdown writes no dump and files no crash report");
+}
 
 void NoteGameCarriedOn() {
     const uint32_t seq = g_faultSeq.load();

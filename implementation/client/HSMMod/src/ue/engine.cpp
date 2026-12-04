@@ -458,20 +458,36 @@ UObject* FindObject(const std::string& name, const char* className) {
 // Per object only its class's FName is read; whether a name matches is decided once per name and remembered (a name's
 // text never changes: the name pool only grows). Building each object's class name as a string took 7-9 ms per scan
 // of about 80k objects (logs 8-9: the host's once-a-second stock-fighter scan, the 5 s census).
+// Garbage objects are skipped (every caller dropped them anyway, and some read their properties first), and each class
+// is checked once per scan with LiveClass before its name is read: a dying object's class pointer can point at freed or
+// unmapped memory (public #4373; two dwmapi.dll+0x3BCCAE crashes right after a progression scan in December logs).
 std::vector<UObject*> FindInstances(const char* className) {
     static std::mutex mu;
     static std::unordered_map<std::string, std::unordered_map<uint64_t, bool>> matches;   // className -> class FName -> match
     std::vector<UObject*> out;
     std::lock_guard<std::mutex> lock(mu);
     auto& seen = matches[className];
+    // A class once found live is remembered with its object array slot; while the array still holds it there it is
+    // the same live class, checked without touching its memory. Only a new (or moved) class pays for LiveClass.
+    static std::unordered_map<const UClass*, int32_t> liveSlot;
+    std::unordered_map<const UClass*, bool> live;   // this scan's answers
+    auto classOk = [&](const UClass* c) {
+        if (auto it = liveSlot.find(c); it != liveSlot.end() && ObjectAt(it->second) == reinterpret_cast<const UObject*>(c)) return true;
+        if (!LiveClass(c)) { liveSlot.erase(c); return false; }
+        liveSlot[c] = Read<int32_t>(c, kObjIndex);
+        return true;
+    };
     UClass* lastClass = nullptr;
     bool lastMatch = false;
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* o = ObjectAt(i);
-        if (!o || IsDefaultObject(o)) continue;
+        if (!o || IsDefaultObject(o) || IsGarbage(o)) continue;
         UClass* c = ClassOf(o);
         if (!c) continue;
         if (c != lastClass) {
+            auto lv = live.find(c);
+            if (lv == live.end()) lv = live.emplace(c, classOk(c)).first;
+            if (!lv->second) continue;
             const FName name = Read<FName>(c, kObjName);
             const uint64_t key = uint64_t(uint32_t(name.index)) << 32 | uint32_t(name.number);
             auto it = seen.find(key);
@@ -804,9 +820,10 @@ bool InImage(const void* p) {
 
 // A pointer that is not (or no longer) an object has no vtable in an image: obj+0 is whatever data sits there, and the
 // slot read from it is a jump to anything (0x300000002 in the 0.7.0-pre1 test). Vtables that passed are remembered.
-bool LooksLikeObject(const UObject* obj) {
+// readable: how many bytes from obj must be readable (one IsBadReadPtr probe; LiveObject asks for the header).
+bool LooksLikeObject(const UObject* obj, size_t readable = 8) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(obj);
-    if (a < 0x10000 || (a & 7) || a >= 0x800000000000ull || IsBadReadPtr(obj, 8)) return false;
+    if (a < 0x10000 || (a & 7) || a >= 0x800000000000ull || IsBadReadPtr(obj, readable)) return false;
     const void* vtable = Read<const void*>(obj, 0);
     const uintptr_t v = reinterpret_cast<uintptr_t>(vtable);
     if (v < 0x10000 || (v & 7) || v >= 0x800000000000ull) return false;
@@ -824,7 +841,7 @@ bool LooksLikeObject(const UObject* obj) {
 // until the memory is reused, so the vtable alone passes it (0.8.0-pre26: a freed TextBlock got through to the engine at
 // exe+0x12C1A91, or faulted in FindFunction on its overwritten class). Before the object array is known, the vtable is all.
 bool LiveObject(const UObject* obj) {
-    if (!LooksLikeObject(obj) || IsBadReadPtr(obj, kObjOuter + 8)) return false;
+    if (!LooksLikeObject(obj, kObjOuter + 8)) return false;
     return !g_objects || ObjectAt(ObjectIndex(obj)) == obj;
 }
 
@@ -853,15 +870,30 @@ void* FieldPtr(UObject* obj, const std::string& property) {
     return p ? reinterpret_cast<uint8_t*>(obj) + PropertyOffset(p) : nullptr;
 }
 
+namespace {
+// Whether p is a BoolProperty. Its field class is one static object for the whole process, so once a field class has read
+// as "BoolProperty" by name, later checks compare the pointer only (before, every bool read or write built the type name
+// under the name-cache lock: about 20 per stand-in per frame).
+bool IsBoolProperty(const FProperty* p) {
+    static std::atomic<const void*> boolClass{nullptr};
+    const void* fc = Read<const void*>(p, kFFieldClass);
+    if (!fc) return false;
+    if (fc == boolClass.load(std::memory_order_relaxed)) return true;
+    if (NameToString(Read<FName>(fc, 0)) != "BoolProperty") return false;
+    boolClass.store(fc, std::memory_order_relaxed);
+    return true;
+}
+}  // namespace
+
 bool GetBoolValue(const FProperty* p, const void* value, bool& out) {
-    if (!p || !value || PropertyType(p) != "BoolProperty") return false;
+    if (!p || !value || !IsBoolProperty(p)) return false;
     const uint8_t* byte = static_cast<const uint8_t*>(value) + Read<uint8_t>(p, kBoolByteOffset);
     out = (*byte & Read<uint8_t>(p, kBoolByteMask)) != 0;
     return true;
 }
 
 bool SetBoolValue(const FProperty* p, void* value, bool v) {
-    if (!p || !value || PropertyType(p) != "BoolProperty") return false;
+    if (!p || !value || !IsBoolProperty(p)) return false;
     uint8_t mask = Read<uint8_t>(p, kBoolByteMask);
     uint8_t* byte = static_cast<uint8_t*>(value) + Read<uint8_t>(p, kBoolByteOffset);
     *byte = v ? uint8_t(*byte | mask) : uint8_t(*byte & ~mask);

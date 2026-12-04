@@ -33,6 +33,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace hsm::ue { class ScriptCall; }
 
@@ -95,7 +96,7 @@ private:
                  refused = 0, queued = 0, dropped = 0, dupes = 0, stale = 0, ageUnknown = 0, parried = 0, noVictim = 0, noBone = 0,
                  noStriker = 0, failed = 0, blockedStandIn = 0, blockedOnMine = 0, getDamageBlocked = 0, effects = 0,
                  effectsSkipped = 0, clashes = 0, clashUnmatched = 0, classKicks = 0, armorPiece = 0, propSent = 0, propReplayed = 0, blockedPropCopy = 0, badBone = 0,
-                 stuckSent = 0, stuckLimited = 0, stuckReplayed = 0, stuckHeld = 0, armorStopped = 0, boltSent = 0, boltNoShooter = 0;
+                 stuckSent = 0, stuckLimited = 0, stuckReplayed = 0, stuckHeld = 0, armorStopped = 0, boltSent = 0, boltNoShooter = 0, pieceResolved = 0, pieceMissing = 0;
     };
     bool OnDealComplexDamage(ue::ScriptCall& c);
     bool OnGetDamage(ue::ScriptCall& c);
@@ -117,6 +118,7 @@ private:
     void ReplayStuck(const combat::HitClaim& c, double nowMs);       // a lodged blade's damage, through my fighter's own Get Damage
     bool BoneXform(ue::UObject* mesh, ue::FName bone, combat::Xform& out) const;
     bool PeerBoneOk(const combat::HitClaim& c);   // M7: a peer's hitBone may be interned (MakeName) only if ValidBoneName
+    ue::UObject* ArmorPieceOn(ue::UObject* victim, const combat::HitClaim& c, ue::UObject* mesh);   // the claim's armour collision piece on my fighter, else mesh
     ue::UObject* Striker(const combat::HitClaim& c) const;                          // the claim's striking component here
     ue::UObject* StrikerOn(ue::UObject* fighter, const combat::HitClaim& c) const;   // the claim's striking component on fighter
     ue::UObject* ComponentNamed(ue::UObject* actor, const std::string& name) const;  // a primitive component of actor by name
@@ -159,7 +161,8 @@ private:
     // The claim just made (no id yet), until its stand-in's own run of the blow returns: its Damage Out decides whether
     // the claim is sent (combat::BlowCoalescer) and ranks it.
     struct Pending { ue::UObject* standIn = nullptr; combat::HitClaim claim; combat::BlowKey key; bool prop = false; std::string audit; };
-    Pending pending_;
+    std::vector<Pending> pending_;   // a stack: a Deal Complex Damage call can nest inside another's body (oldest first)
+    static constexpr size_t kMaxPendingClaims = 8;
     std::array<Recent, kMaxWillies + 1> recent_{};
     std::array<double, kMaxWillies + 1> resetDcdMs_{};                   // per stand-in victim: when its DCD gate clears (0: no reset pending)
     std::map<int, Box> boxes_;                                       // victim entity -> its private Hit Box

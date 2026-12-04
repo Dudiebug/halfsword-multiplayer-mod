@@ -643,6 +643,7 @@ private:
     MatchConfig cfg_;
     MatchPhase phase_ = MatchPhase::Idle;
     uint32_t phaseStart_ = 0;
+    uint32_t lastNowMs_ = 0;                            // the newest time Start/Tick saw: RemoveFighter has no clock argument
     uint32_t resultsMs_ = kResultsMs;
     std::map<uint8_t, F> fighters_;
     std::map<int, int> score_;

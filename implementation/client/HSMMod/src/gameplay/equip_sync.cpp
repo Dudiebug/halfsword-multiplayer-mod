@@ -110,8 +110,16 @@ const char* SlotSocket(uint8_t sheathSlot, int slot) {
 // A component that is there and not being destroyed (a drawn weapon's constraint is destroyed, not cleared).
 bool Live(UObject* component) {
     if (!component) return false;
-    Call c(component, "IsBeingDestroyed");
-    return c.invoke() && !c.get<bool>("ReturnValue");
+    // Prepared once against the native ActorComponent (it outlives every level; invoke refuses another class): this runs for
+    // each of the five slots' constraints on every snapshot.
+    static PreparedCall destroying;
+    if (!destroying.valid())
+        if (UClass* cls = FindClass("ActorComponent")) destroying = PreparedCall(cls, "IsBeingDestroyed", {"ReturnValue"});
+    if (!destroying.valid()) {
+        Call c(component, "IsBeingDestroyed");
+        return c.invoke() && !c.get<bool>("ReturnValue");
+    }
+    return destroying.invoke(component) && !destroying.take<bool>(0);
 }
 
 bool Fists(UObject* actor) { return actor && StartsWithNameAscii(ObjectName(actor), kFistsPrefix); }

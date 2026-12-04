@@ -11,8 +11,10 @@
 // against the claimed time: a very late attacker cannot hit someone who was already safe.
 #pragma once
 #include "combat/hsm_claim.h"
+#include "sync/hsm_grab.h"
 #include "sync/hsm_pose.h"
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -27,11 +29,26 @@ constexpr size_t kSelfHistoryFrames = 64;     // per owned fighter: about a seco
 
 // The pose bone a claim's hit bone is, or -1. Exact pose bone names first; the game's extra bones (twists, fingers,
 // toes) map to the pose bone they ride on.
+inline bool LowerHas(const std::string& hay, const char* needle) {
+    const size_t m = std::strlen(needle);
+    for (size_t i = 0; i + m <= hay.size(); ++i) {
+        size_t k = 0;
+        while (k < m && std::tolower(static_cast<unsigned char>(hay[i + k])) == needle[k]) ++k;
+        if (k == m) return true;
+    }
+    return false;
+}
+inline bool LowerSuffix(const std::string& n, const char* suf) {   // suf is lower case
+    const size_t m = std::strlen(suf);
+    if (n.size() <= m) return false;
+    for (size_t k = 0; k < m; ++k) if (std::tolower(static_cast<unsigned char>(n[n.size() - m + k])) != suf[k]) return false;
+    return true;
+}
 inline int PoseBoneOf(const std::string& name) {
-    for (int i = 0; i < sync::kPoseBones; ++i) if (name == sync::kPoseBoneNames[size_t(i)]) return i;
-    const bool l = name.size() > 2 && name.compare(name.size() - 2, 2, "_l") == 0;
-    const bool r = name.size() > 2 && name.compare(name.size() - 2, 2, "_r") == 0;
-    auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+    if (const int i = sync::PoseBoneIndex(name); i >= 0) return i;   // any case, as FNames compare: "Head"
+    const bool l = LowerSuffix(name, "_l");
+    const bool r = LowerSuffix(name, "_r");
+    auto has = [&](const char* s) { return LowerHas(name, s); };
     if (l || r) {
         if (has("finger") || has("thumb") || has("index") || has("middle") || has("ring") || has("pinky")) return l ? sync::kBoneHandL : sync::kBoneHandR;
         if (has("lowerarm")) return l ? 11 : 15;
@@ -46,14 +63,16 @@ inline int PoseBoneOf(const std::string& name) {
 // One owned fighter's recent bones, oldest first, on its pose stream clock.
 class SelfPoseHistory {
 public:
-    struct Frame { uint32_t tsMs = 0; std::array<sync::V3, sync::kPoseBones> pos{}; std::array<sync::Q4, sync::kPoseBones> rot{}; };
+    struct Frame { uint32_t tsMs = 0; std::array<sync::V3, sync::kPoseBones> pos{}; std::array<sync::Q4, sync::kPoseBones> rot{}; std::array<V3, sync::kPoseBones> scale{}; };
 
-    void Push(const sync::PoseFrame& f) {
+    // scale: the bones' world scale this frame (MakeClaim divides the hit point by it, so the check must multiply it
+    // back); null means 1. The PoseFrame carries none, so the caller that has the live bone scales passes them.
+    void Push(const sync::PoseFrame& f, const std::array<V3, sync::kPoseBones>* scale = nullptr) {
         if (n_ > 0 && int32_t(f.tsMs - At(n_ - 1).tsMs) <= 0) return;   // the stream clock only goes forward
         Frame& o = ring_[(head_ + n_) % kSelfHistoryFrames];
         if (n_ == kSelfHistoryFrames) head_ = (head_ + 1) % kSelfHistoryFrames; else ++n_;
         o.tsMs = f.tsMs;
-        for (int i = 0; i < sync::kPoseBones; ++i) { o.pos[size_t(i)] = f.bones[size_t(i)].pos; o.rot[size_t(i)] = f.bones[size_t(i)].rot; }
+        for (int i = 0; i < sync::kPoseBones; ++i) { o.pos[size_t(i)] = f.bones[size_t(i)].pos; o.rot[size_t(i)] = f.bones[size_t(i)].rot; o.scale[size_t(i)] = scale ? (*scale)[size_t(i)] : V3{1, 1, 1}; }
     }
     void Clear() { n_ = 0; head_ = 0; }
     bool Empty() const { return n_ == 0; }
@@ -63,7 +82,7 @@ public:
     bool BoneAt(uint32_t tsMs, int bone, Xform& out) const {
         if (n_ == 0 || bone < 0 || bone >= sync::kPoseBones) return false;
         const size_t b = size_t(bone);
-        auto set = [&](const Frame& f) { out.pos = f.pos[b]; out.rot = f.rot[b]; out.scale = V3{1, 1, 1}; return true; };
+        auto set = [&](const Frame& f) { out.pos = f.pos[b]; out.rot = f.rot[b]; out.scale = f.scale[b]; return true; };
         if (int32_t(tsMs - At(0).tsMs) <= 0) return set(At(0));
         if (int32_t(tsMs - At(n_ - 1).tsMs) >= 0) return set(At(n_ - 1));
         for (size_t i = 1; i < n_; ++i) {
@@ -77,7 +96,7 @@ public:
             Q4 q{ q0.x + (q1.x - q0.x) * s, q0.y + (q1.y - q0.y) * s, q0.z + (q1.z - q0.z) * s, q0.w + (q1.w - q0.w) * s };
             const double len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
             out.rot = len > 1e-9 ? Q4{ q.x / len, q.y / len, q.z / len, q.w / len } : q0;
-            out.scale = V3{1, 1, 1};
+            out.scale = V3{ a.scale[b].x + (c.scale[b].x - a.scale[b].x) * s, a.scale[b].y + (c.scale[b].y - a.scale[b].y) * s, a.scale[b].z + (c.scale[b].z - a.scale[b].z) * s };
             return true;
         }
         return set(At(n_ - 1));

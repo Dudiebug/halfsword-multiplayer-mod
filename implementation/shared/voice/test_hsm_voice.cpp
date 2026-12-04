@@ -1,6 +1,7 @@
 // Proximity voice (0.7.0-pre5): the Voice message, the level gate, the consciousness cut-off, who hears whom, the
 // spatial gains, the frame guards and the mixer.
 #include "hsm_protocol.h"
+#include "session/hsm_roster.h"
 #include "voice/hsm_voice.h"
 #include <cstdio>
 #include <vector>
@@ -141,7 +142,38 @@ static void TestMixer() {
     m.Clear(); CHECK(m.Queued(4) == 0 && !m.Playing(4));
 }
 
+static void TestMixerSpeakers() {
+    static_assert(kMaxSpeakers >= size_t(kMaxFighters), "entities run 1..kMaxFighters-1 and index the mixer directly");
+    Mixer m;
+    std::vector<int16_t> pcm(10, 5);
+    m.Push(size_t(kMaxFighters) - 1, pcm.data(), pcm.size());   // entity 20, the last seat
+    CHECK(m.Queued(size_t(kMaxFighters) - 1) == 10);
+}
+
+static void TestMixerUnderrunFade() {
+    Mixer m;
+    std::vector<int16_t> pcm(Mixer::kPrebuffer, 10000), out(2 * 240, 0);
+    m.Push(2, pcm.data(), pcm.size());
+    m.SetGains(2, {1.f, 1.f});
+    const size_t buffers = Mixer::kPrebuffer / 240;
+    for (size_t i = 0; i < buffers; ++i) m.Mix(out.data(), 240);   // the last one drains the queue
+    CHECK(!m.Playing(2));
+    CHECK(out[2 * 100] == 10000);                                  // untouched before the tail
+    CHECK(out[2 * 239] < 1000 && out[2 * 239] >= 0);               // faded to (near) silence, not cut at full level
+    CHECK(out[2 * 239 - 2] > out[2 * 239]);                        // monotonic ramp down
+    m.Mix(out.data(), 240);
+    CHECK(out[0] == 0);                                            // and silent after
+    // a partial buffer: 100 samples left of a 240 frame buffer
+    Mixer k;
+    std::vector<int16_t> a(Mixer::kPrebuffer + 100, 10000);
+    k.Push(1, a.data(), a.size()); k.SetGains(1, {1.f, 1.f});
+    for (size_t i = 0; i < buffers; ++i) k.Mix(out.data(), 240);
+    k.Mix(out.data(), 240);
+    CHECK(out[2 * 99] < 1000 && out[2 * 200] == 0);
+}
+
 int main() {
+    TestMixerSpeakers(); TestMixerUnderrunFade();
     TestWire(); TestLevelGate(); TestConscious(); TestAudible(); TestPairReach(); TestSpatial(); TestGuards(); TestMixer();
     std::printf(g_fail ? "%d FAILED\n" : "test_hsm_voice: all passed\n", g_fail);
     return g_fail ? 1 : 0;

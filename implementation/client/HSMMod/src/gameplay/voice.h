@@ -89,6 +89,7 @@ private:
     float level_ = -120.f;
     uint32_t levelAt_ = 0;
     std::vector<int16_t> pcm_;
+    std::vector<int16_t> rxRaw_, rxPcm_;   // Receive scratch (game thread): reused so a frame does not allocate
     std::array<voice::SeqGuard, voice::kMaxSpeakers> seq_{};
     std::array<uint32_t, voice::kMaxSpeakers> heardAt_{};
     Stats stats_;
@@ -109,7 +110,10 @@ private:
     voice::Mixer mixer_;
     std::thread audio_;
     std::atomic<bool> audioRun_{false};
-    std::atomic<bool> deviceFailed_{false};   // set by the audio thread: no output device, do not retry
+    std::atomic<bool> deviceFailed_{false};   // set by the audio thread: waveOutOpen failed; retried after a backoff
+    bool retryArmed_ = false;                 // game thread: the backoff below is running
+    uint32_t retryAt_ = 0;
+    bool DeviceMayStart(uint32_t nowMs);
 };
 
 }  // namespace hsm::game

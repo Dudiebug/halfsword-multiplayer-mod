@@ -37,6 +37,8 @@ public:
     virtual void Send(uint32_t peer, uint8_t channel, const std::vector<uint8_t>& data, bool reliable) = 0;
     virtual void Broadcast(uint8_t channel, const std::vector<uint8_t>& data, bool reliable) = 0;
     virtual void Disconnect(uint32_t peer) = 0;
+    // End of a tick: whatever the transport held back to batch (SteamTransport, net coalesce_sends) leaves now. No-op by default.
+    virtual void FlushSends() {}
     virtual bool Poll(NetEvent& out) = 0;
     virtual uint32_t RoundTripMs(uint32_t peer) = 0;
     // The last round trip already known, without asking the transport now (display-only callers: the ping table).

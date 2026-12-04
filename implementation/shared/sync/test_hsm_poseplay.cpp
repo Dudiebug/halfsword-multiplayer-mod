@@ -792,6 +792,86 @@ static void TestRebuildVelocitiesFromNeighbours() {
     CHECK(g.bones[b].vel.x == 0.0 && g.bones[b].angVelDeg.z == 0.0);
 }
 
+// P1-3: the playback clock follows a moved target at +-2% of real time, never jumping; a miss past kPlayResyncMs still resyncs at once.
+static void TestRateSlewedPlaybackClock() {
+    const V3 pos0{0, 0, 0}, vel{50, 0, 0};
+    auto run = [&](bool slew, double ofsStep, double& stepOut, double& exactOut, uint32_t& roundedOut) {
+        PosePlayer p;
+        p.SetRateSlew(slew);
+        for (int k = 0; k < 40; ++k) {
+            const uint32_t ts = 1000 + 16 * k;
+            CHECK(p.Push(LinearFrame(ts, 1000.0, pos0, vel), ts + 100));
+        }
+        PoseFrame t{};
+        SampleInfo a{}, b{};
+        const int64_t now0 = 1000 + 16 * 39 + 100 + 2;
+        CHECK(p.Sample(now0, t, &a));
+        const uint32_t ts = 1000 + 16 * 40;
+        CHECK(p.Push(LinearFrame(ts, 1000.0, pos0, vel), ts + 100 - static_cast<int64_t>(ofsStep)));   // the offset drops: the target moves ahead
+        CHECK(p.Sample(now0 + 16, t, &b));
+        stepOut = b.playTsExactMs - a.playTsExactMs;
+        exactOut = b.playTsExactMs;
+        roundedOut = b.playTsMs;
+    };
+    double stepOn = 0, stepOff = 0, ex = 0;
+    uint32_t rd = 0;
+    run(true, 30, stepOn, ex, rd);
+    CHECK(stepOn > 0.0 && stepOn <= 16.0 * 1.02 + 1e-9);
+    CHECK(std::fabs(ex - rd) <= 0.5);
+    run(false, 30, stepOff, ex, rd);
+    CHECK(stepOff > 16.0 * 1.5);   // the old behaviour jumps to the target
+    run(true, 300, stepOn, ex, rd);   // past kPlayResyncMs: hard resync, not a slew
+    CHECK(stepOn > 16.0 * 1.5);
+}
+
+// P1-3: the unrounded play time is reported (the acceleration estimate divides by gaps of a few ms).
+static void TestPlayTimeIsReportedUnrounded() {
+    PosePlayer p;
+    for (int k = 0; k < 40; ++k) {
+        const uint32_t ts = 1000 + 17 * k;
+        p.Push(LinearFrame(ts, 1000.0, V3{}, V3{50, 0, 0}), ts + 100);
+    }
+    PoseFrame t{};
+    SampleInfo i{};
+    CHECK(p.Sample(1000 + 17 * 39 + 100 + 3, t, &i));
+    CHECK(std::fabs(i.playTsExactMs - i.playTsMs) <= 0.5);
+    CHECK(i.playTsExactMs != std::floor(i.playTsExactMs));   // delay_ is fractional
+}
+
+// P1-3: the blend step covers the flail heads too (27 slots).
+static void TestBlendSlotsIncludeFlailHeads() {
+    CHECK(ppdetail::kTotalSlots == ppdetail::kBoneSlots + 2 * ppdetail::kWeaponSlots);
+    PoseFrame f{};
+    f.weapons[1].present = true;
+    f.weapons[1].hasHead = true;
+    f.weapons[1].head.pos = V3{7, 8, 9};
+    ppdetail::FrameSlots s{f};
+    const size_t hi = ppdetail::kBoneSlots + ppdetail::kWeaponSlots + 1;
+    CHECK(s.Present(hi));
+    CHECK(!s.Present(ppdetail::kBoneSlots + ppdetail::kWeaponSlots));   // weapon 0 has no head
+    s.Pos(hi).x = 70;
+    CHECK(f.weapons[1].head.pos.x == 70 && f.weapons[1].head.pos.y == 8);
+}
+
+// P1-3: the newest frame keeps its backward-difference velocity across a stall up to the span extrapolation trusts.
+static void TestRebuildNewestAfterShortStall() {
+    PoseFrame a{}, e{};
+    a.tsMs = 1000;
+    e.tsMs = 1200;   // 200 ms: past kPlayRebuildMaxSpanMs, within kPlayHermiteMaxGapMs
+    const size_t b = 3;   // spine_03: a body, not sent
+    CHECK(!kPoseSendsVel[b] && kPoseHasBody[b]);
+    for (int i = 0; i < kPoseBones; ++i) { a.bones[i].rot = e.bones[i].rot = Q4{0, 0, 0, 1}; }
+    e.bones[b].pos = V3{20, 0, 0};
+    ppdetail::RebuildVelocities(&a, e, nullptr);
+    CHECK(Near(e.bones[b].vel.x, 100.0));   // 20 uu / 0.2 s
+    PoseFrame m = e;
+    m.bones[b].vel = V3{};
+    PoseFrame n = e;
+    n.tsMs = 1400;
+    ppdetail::RebuildVelocities(&a, m, &n);   // inside the buffer: both sides 200 ms away, nothing to rebuild from
+    CHECK(m.bones[b].vel.x == 0.0);
+}
+
 int main() {
     TestJitterQuantileMatchesNthElement();
     TestDuplicatesAndReorderingHandled();
@@ -817,6 +897,10 @@ int main() {
     TestGripCarriedThroughPlayback();
     TestFlailHeadThroughPlayback();
     TestRebuildVelocitiesFromNeighbours();
+    TestRateSlewedPlaybackClock();
+    TestPlayTimeIsReportedUnrounded();
+    TestBlendSlotsIncludeFlailHeads();
+    TestRebuildNewestAfterShortStall();
 
     if (g_fail == 0) {
         std::printf("test_hsm_poseplay: all passed\n");

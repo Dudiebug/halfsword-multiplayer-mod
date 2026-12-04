@@ -345,7 +345,21 @@ static void TestLobby() {
     CHECK(ModeName(Format::Infection, Gear::Own, 3) == "Infection");
 }
 
+// A last survivor who leaves ends the match at the time Tick last saw, so Results shows its full length (it was ended at the
+// phase start, and the next Tick skipped the screen).
+static void TestRemoveLastSurvivorKeepsResults() {
+    Match m = Live({0, 1});
+    const uint32_t t = kLive + 20000;
+    m.Tick(t);
+    m.RemoveFighter(1);
+    CHECK(m.phase() == MatchPhase::Results);
+    CHECK(m.Tick(t + 1).ended && m.phase() == MatchPhase::Results);
+    CHECK(!m.Tick(t + Match::kResultsMs - 1).rematch && m.phase() == MatchPhase::Results);
+    CHECK(m.Tick(t + Match::kResultsMs).rematch);
+}
+
 int main() {
+    TestRemoveLastSurvivorKeepsResults();
     TestZeroCount(); TestAssign(); TestInfectsOnKill(); TestInfectionAndRespawn(); TestWinConditions(); TestJoinAndCountdown(); TestRematch();
     TestConfig(); TestTraits(); TestKit(); TestHud(); TestLobby();
     if (g_fail) { std::printf("%d check(s) failed\n", g_fail); return 1; }

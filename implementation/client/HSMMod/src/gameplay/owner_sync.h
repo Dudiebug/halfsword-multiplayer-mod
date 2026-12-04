@@ -57,6 +57,7 @@ private:
         bool havePelvis = false, failLogged = false;
         combat::SelfPoseHistory history;   // rev 42: what the claim check rewinds
         sync::DivergeWatch diverge;        // #3906/#3907: the body's own bones out of the world
+        sync::PoseIdentitySender ids;      // rev 57: what this stream's weapon identities last sent
     };
     std::array<std::unique_ptr<Owned>, kMaxWillies + 1> owned_{};
     double startMs_ = 0, prevDtS_ = 0;
@@ -131,7 +132,7 @@ public:
     void SetAudit(bool on);   // opt-in field audit and two-handed motion measurements (help-improve)
     // Rev 42 (competitive netcode Phase 2): the playout buffer's jitter quantile and margin for every feed, and the lead the
     // stand-ins are sampled with (HSMMod.ini playout_quantile, playout_margin_ms, standin_lead_ms).
-    void SetPlayout(double quantile, double marginMs, double leadMs) { quantile_ = quantile; marginMs_ = marginMs; leadMs_ = leadMs; }
+    void SetPlayout(double quantile, double marginMs, double leadMs, bool rateSlew = true) { quantile_ = quantile; marginMs_ = marginMs; leadMs_ = leadMs; rateSlew_ = rateSlew; }
     // The round trip to an entity's owner, ms (0 unknown), for the staleness the netcode stats show.
     void SetRttOf(std::function<double(uint8_t)> rttOf) { rttOf_ = std::move(rttOf); }
     // Rev 42: an entity's netcode measurements (sync/hsm_netstats.h); nullptr for an invalid entity.
@@ -201,6 +202,7 @@ private:
         std::unique_ptr<Actor> actor;
         Window window;
     };
+    void EnsureFeed(Slot& s);   // one place that sets playout tuning + velocity rebuild, whichever message arrives first
     void TickOne(Adapter& adapter, uint8_t entity, Slot& s, double nowMs, float dt, const std::vector<sync::V3>& avoid);
     void NoteDrift(Adapter& adapter, uint8_t entity, Actor& a, double nowMs);
     void Record(Slot& s, const sync::DriverStep& step, const sync::FighterNow& now, const sync::PoseFrame& target);
@@ -217,6 +219,7 @@ private:
     bool audit_ = false;
     bool replica_ = false;
     double quantile_ = sync::kPlayJitterQuantile, marginMs_ = sync::kPlayDelayMarginMs, leadMs_ = 0.0;
+    bool rateSlew_ = true;   // playout_rate_slew
     std::function<double(uint8_t)> rttOf_;
 };
 

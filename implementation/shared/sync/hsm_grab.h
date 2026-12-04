@@ -208,10 +208,10 @@ public:
         if (b.grabId != p.grabId) b = Break{ p.grabId };
         if (b.broken) return true;
         if (distUu > breakUu) {
-            if (!b.far) { b.far = true; b.farSinceMs = nowMs; }
+            if (!b.isFar) { b.isFar = true; b.farSinceMs = nowMs; }
             b.broken = nowMs - b.farSinceMs >= breakMs;
         } else {
-            b.far = false;
+            b.isFar = false;
         }
         return b.broken;
     }
@@ -250,7 +250,7 @@ public:
     }
 
 private:
-    struct Break { uint32_t grabId = 0; bool far = false, broken = false; double farSinceMs = 0; };
+    struct Break { uint32_t grabId = 0; bool isFar = false, broken = false; double farSinceMs = 0; };   // isFar, not far: windows.h defines far away
     struct Slot {
         bool heard = false; double heardMs = 0; GrabStateMsg state; std::array<Break, kGrabHands> brk{};
         uint32_t topId = 0;                                        // the highest grab id heard since the last Forget

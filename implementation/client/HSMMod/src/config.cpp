@@ -137,6 +137,8 @@ constexpr char kDefaultIni[] =
     ";late_send=1\n"
     "; 1: every blow also goes once unreliably beside the reliable copy (a lost packet costs nothing)\n"
     ";combat_copies=1\n"
+    "; 1: the pose, vitals and other streams a tick makes leave together at the end of that tick (one packet per player); 0: each at once\n"
+    ";coalesce_sends=1\n"
     "; 1: also send your input timeline (~36 KB/s to each player; only for the netstats input margin numbers)\n"
     ";input_timeline=0\n"
     "; warn in the chat when your frame rate stays under this (0: never)\n"
@@ -146,6 +148,8 @@ constexpr char kDefaultIni[] =
     ";playout_margin_ms=4\n"
     "; show the other fighters this many ms nearer the present, extrapolated (0-120)\n"
     ";standin_lead_ms=0\n"
+    "; 1: the other fighters' playback clock follows its target at +-2% of real time (no jump or stall); 0: as before\n"
+    ";playout_rate_slew=1\n"
     "; host: a fixed input delay for every player's buttons and movement, so inputs arrive in time: 0, auto or 1-4 frames\n"
     ";input_delay=auto\n"
     "; check each blow against where your fighter really was: off, log (count only) or on (drop a blow that missed)\n"
@@ -219,7 +223,7 @@ constexpr char kDefaultIni[] =
     "; ue4ss=1 (default): HSMMod loads UE4SS (ue4ss/UE4SS.dll next to the game exe, or UE4SS.dll beside it), and always replaces any other build there with its own (4.0.0); 0: neither.\n"
     "; ue4ss_order=after (default): load it once HSMMod's hooks are in; before: load it first. UE4SS mods are never synced.\n"
     "; ue4ss_console=0 (default): HSMMod turns UE4SS's console and cheat manager mods off in mods.txt at every start (a Vanilla lobby refuses them); 1: leaves them as you set them.\n"
-    "; ue4ss_wait=1 (default): with ue4ss_order=after, UE4SS loads once the game has finished starting its engine (at most 60 s later), so its stock mods do not crash at the splash screen; 0: load it at once.\n"
+    "; ue4ss_wait=1 (default): with ue4ss_order=after, UE4SS loads once the game has finished starting its engine (at most 60 s later), so its stock mods do not crash at the splash screen (it waits for the first actor tick on the game thread); call: wait for the game's first ProcessEvent call from any thread instead (the wait before 0.9.0-beta2); 0: load it at once.\n"
     "ue4ss_wait=1\n"
     "ue4ss=1\n"
     "ue4ss_order=after\n"
@@ -442,6 +446,7 @@ Config LoadConfig() {
     const bool cp = c.competitive;   // the competitive preset only changes defaults: a key in the file still wins
     c.lateSend = ReadString(ini, L"late_send", cp ? "1" : "0") == "1";
     c.combatCopies = ReadString(ini, L"combat_copies", cp ? "1" : "0") == "1";
+    c.coalesceSends = ReadString(ini, L"coalesce_sends", "1") != "0";
     c.inputTimeline = ReadString(ini, L"input_timeline", "0") == "1";
     c.minFps = std::atoi(ReadString(ini, L"min_fps", cp ? "60" : "0").c_str());
     if (c.minFps != 0) c.minFps = Clamp(c.minFps, 20, 240);
@@ -450,6 +455,7 @@ Config LoadConfig() {
     c.playoutQuantile = std::clamp(std::atof(ReadString(ini, L"playout_quantile", cp ? "0.85" : "0.95").c_str()), 0.5, 0.99);
     c.playoutMarginMs = std::clamp(std::atof(ReadString(ini, L"playout_margin_ms", cp ? "4" : "6").c_str()), 0.0, 50.0);
     c.standinLeadMs = std::clamp(std::atof(ReadString(ini, L"standin_lead_ms", "0").c_str()), 0.0, 120.0);
+    c.playoutRateSlew = ReadString(ini, L"playout_rate_slew", "1") != "0";
     {
         const std::string d = ReadString(ini, L"input_delay", cp ? "auto" : "0");
         c.inputDelay = ParseMatchInputDelay(d);
@@ -590,7 +596,9 @@ Config LoadConfig() {
     c.serverAdmins = ReadString(ini, L"server_admins", "");
     c.serverVoteKick = ReadString(ini, L"votekick", ReadString(ini, L"server_votekick", "1").c_str()) != "0";
     c.ue4ss = ReadModString(ini, L"ue4ss", "1") != "0";
-    c.ue4ssWait = ReadModString(ini, L"ue4ss_wait", "1") != "0";
+    const std::string ue4ssWait = ReadModString(ini, L"ue4ss_wait", "1");
+    c.ue4ssWait = ue4ssWait != "0";
+    c.ue4ssWaitAnyCall = ue4ssWait == "call";
     c.ue4ssConsole = ReadModString(ini, L"ue4ss_console", "0") == "1";
     c.hookRelayLegacy = ReadModString(ini, L"hook_relay", "jmp") == "legacy";
     c.ue4ssBefore = ue4ss::ParseOrder(ReadModString(ini, L"ue4ss_order", "after")) == ue4ss::Order::Before;
@@ -667,9 +675,9 @@ Config LoadConfig() {
     HSM_LOG("config: standin_blob_wait_ms=%d", c.standInBlobWaitMs);
     HSM_LOG("config: netcode competitive=%d late_send=%d combat_copies=%d min_fps=%d input_timeline=%d", c.competitive ? 1 : 0, c.lateSend ? 1 : 0,
             c.combatCopies ? 1 : 0, c.minFps, c.inputTimeline ? 1 : 0);
-    HSM_LOG("config: lobby_rejoin=%d", c.lobbyRejoin ? 1 : 0);
-    HSM_LOG("config: netcode direct_p2p=%d playout_quantile=%.2f playout_margin_ms=%.0f standin_lead_ms=%.0f input_delay=%s claim_check=%s blow_speed_cap=%.0f deflect=%d",
-            c.directP2P ? 1 : 0, c.playoutQuantile, c.playoutMarginMs, c.standinLeadMs,
+    HSM_LOG("config: lobby_rejoin=%d coalesce_sends=%d", c.lobbyRejoin ? 1 : 0, c.coalesceSends ? 1 : 0);
+    HSM_LOG("config: netcode direct_p2p=%d playout_quantile=%.2f playout_margin_ms=%.0f standin_lead_ms=%.0f playout_rate_slew=%d input_delay=%s claim_check=%s blow_speed_cap=%.0f deflect=%d",
+            c.directP2P ? 1 : 0, c.playoutQuantile, c.playoutMarginMs, c.standinLeadMs, c.playoutRateSlew ? 1 : 0,
             c.inputDelay.mode == MatchDelayMode::Auto ? "auto" : std::to_string(c.inputDelay.frames).c_str(),
             combat::ClaimCheckModeName(c.claimCheck), c.blowSpeedCap, c.deflect ? 1 : 0);
     HSM_LOG("config: voice=%d reach=%s cut=%d mode=%s device=%s level_db=%.0f key=0x%02x near_m=%.0f far_m=%.0f cutoff=%.0f%% volume=%.0f%% votekick=%d", c.voice ? 1 : 0,

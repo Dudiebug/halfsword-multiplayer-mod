@@ -86,11 +86,14 @@ void Classify(UFunction* fn, const ObjectIdent& ident) {
 }
 
 std::atomic<unsigned long> g_gameThreadId{0};
+std::atomic<bool> g_gameThreadConfirmed{false};   // NoteGameThread ran: an actor ticked on the real game thread
 
 // Stats (GetProcessEventHookStats): game thread only. t_inHooks is the depth of hook callbacks this thread is in.
 uint64_t g_hookCalls = 0, g_hookNs = 0, g_allCalls = 0;
 struct FnCost { uint64_t calls = 0, ns = 0; };
-std::unordered_map<UFunction*, FnCost> g_fnCost;   // per hooked function, since the last TopHookFunctions
+// Per hooked function's name (its FName key, from the identity checked on entry), since the last TopHookFunctions. Keyed by
+// name, not address: a function freed within the window (a Crypts block unloading) is never read again to print it.
+std::unordered_map<uint64_t, FnCost> g_fnCost;
 thread_local int t_inHooks = 0;
 thread_local uint64_t t_discountNs = 0;   // DiscountHookTime, summed
 
@@ -156,7 +159,7 @@ void Detour(UObject* obj, UFunction* fn, void* params) {
                 const uint64_t ns = spent > discount ? spent - discount : 0;
                 ++g_hookCalls;
                 g_hookNs += ns;
-                FnCost& f = g_fnCost[fn];
+                FnCost& f = g_fnCost[ident.name];
                 ++f.calls;
                 f.ns += ns;
             }
@@ -245,8 +248,10 @@ void ClearHooks() {
 }
 
 unsigned long GameThreadId() { return g_gameThreadId.load(); }
+bool GameThreadConfirmed() { return g_gameThreadConfirmed.load(); }
 
 void NoteGameThread() {
+    if (!g_gameThreadConfirmed.load(std::memory_order_relaxed)) g_gameThreadConfirmed.store(true);
     const unsigned long me = GetCurrentThreadId();
     if (g_gameThreadId.load(std::memory_order_relaxed) == me) return;
     const unsigned long was = g_gameThreadId.exchange(me);
@@ -256,14 +261,14 @@ void NoteGameThread() {
 void DiscountHookTime(uint64_t ns) { t_discountNs += ns; }
 
 std::string TopHookFunctions(int n, double frames) {
-    std::vector<std::pair<UFunction*, FnCost>> v(g_fnCost.begin(), g_fnCost.end());
+    std::vector<std::pair<uint64_t, FnCost>> v(g_fnCost.begin(), g_fnCost.end());
     g_fnCost.clear();
     std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
     if (frames < 1.0) frames = 1.0;
     std::string out;
     char b[200];
     for (int i = 0; i < n && i < int(v.size()); ++i) {
-        std::snprintf(b, sizeof b, "%s%s %.2f ms/%.0f", out.empty() ? "" : ", ", ObjectName(reinterpret_cast<UObject*>(v[size_t(i)].first)).c_str(),
+        std::snprintf(b, sizeof b, "%s%s %.2f ms/%.0f", out.empty() ? "" : ", ", NameToString(NameOfKey(v[size_t(i)].first)).c_str(),
                       double(v[size_t(i)].second.ns) / 1e6 / frames, double(v[size_t(i)].second.calls) / frames);
         out += b;
     }

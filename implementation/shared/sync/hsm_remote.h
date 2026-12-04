@@ -151,16 +151,32 @@ public:
         const double len = RemoteLen(impulse);
         if (len < kDeflectMinImpulse) return false;
         double& last = last_[size_t(target)][size_t(slot)];
-        if (last > 0 && nowMs - last < kDeflectEveryMs && nowMs >= last) return false;
-        last = nowMs > 0 ? nowMs : 1e-9;
+        Sent& sent = sent_[size_t(target)][size_t(slot)];
         const double k = len > kDeflectMaxImpulse ? kDeflectMaxImpulse / len : 1.0;
+        V3 vec{ impulse.x * k, impulse.y * k, impulse.z * k };
+        if (last > 0 && nowMs - last < kDeflectEveryMs && nowMs >= last) {
+            // A graze opened the window and a harder contact followed (a heavy clash a frame later): one upgrade per window,
+            // the difference to what the harder contact would have sent, so the knock adds up to the capped impulse.
+            if (upgradeFactor <= 0.0 || sent.upgraded || len <= upgradeFactor * sent.len) return false;
+            vec = V3{ vec.x - sent.vec.x, vec.y - sent.vec.y, vec.z - sent.vec.z };
+            const double dl = RemoteLen(vec);
+            if (dl < kDeflectMinImpulse) return false;
+            if (dl > kDeflectMaxImpulse) { const double c = kDeflectMaxImpulse / dl; vec = V3{ vec.x * c, vec.y * c, vec.z * c }; }
+            sent.upgraded = true;
+        } else {
+            last = nowMs > 0 ? nowMs : 1e-9;
+            sent = Sent{ len, vec, false };
+        }
         out = RemoteWriteMsg{};
         out.kind = RemoteKind::Deflect; out.from = from; out.target = target; out.bone = uint8_t(slot); out.seq = ++seq_;
-        out.vec = V3{ impulse.x * k, impulse.y * k, impulse.z * k };
+        out.vec = vec;
         return true;
     }
-    void Clear() { last_ = {}; }
+    void Clear() { last_ = {}; sent_ = {}; }
+    double upgradeFactor = 2.0;   // a later contact in the window over this times the sent one sends the rest once; 0 turns it off ([net] deflect_upgrade)
 private:
+    struct Sent { double len = 0; V3 vec; bool upgraded = false; };   // len: the contact's uncapped length that opened the window
+    std::array<std::array<Sent, kPoseWeapons>, kMaxWillies + 1> sent_{};
     std::array<std::array<double, kPoseWeapons>, kMaxWillies + 1> last_{};
     uint16_t seq_ = 0;
 };

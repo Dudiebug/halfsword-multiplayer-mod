@@ -9,6 +9,7 @@ namespace hsm {
 
 namespace {
 constexpr double kMaxAgeMs = 5000;   // an older Steam receive stamp is not believed (the poll time is used)
+constexpr double kMaxHoldMs = 4.0;   // Poll's backstop: a held message older than this goes (a tick's end normally flushes it)
 }  // namespace
 
 uint32_t SteamTransport::AllowPeer(uint64_t steamId) {
@@ -30,6 +31,7 @@ void SteamTransport::DropPeer(uint64_t steamId) {
     NetEvent e; e.kind = NetEvent::Disconnected; e.peer = it->second; e.steamId = steamId;
     routes_.Forget(steamId);
     pings_.Forget(steamId);
+    held_.erase(steamId);
     bySlot_.erase(it->second); byId_.erase(it);
     steam::CloseSession(steamId);
     queue_.push_back(std::move(e));
@@ -40,17 +42,40 @@ uint64_t SteamTransport::SteamOf(uint32_t peer) const { auto it = bySlot_.find(p
 
 void SteamTransport::Stop() {
     for (auto& [id, peer] : byId_) steam::CloseSession(id);
-    byId_.clear(); bySlot_.clear(); queue_.clear(); head_ = 0; routes_.Clear();
+    byId_.clear(); bySlot_.clear(); queue_.clear(); head_ = 0; routes_.Clear(); held_.clear();
 }
 
 void SteamTransport::Send(uint32_t peer, uint8_t channel, const std::vector<uint8_t>& data, bool reliable) {
     uint64_t id = SteamOf(peer);
     if (!id) return;
+    if (coalesce_ && SendCoalesces(data.data(), data.size(), reliable)) {
+        // Queue the one held before (no NoNagle: Steam keeps it for the packet), hold this one for FlushSends.
+        Held& h = held_[id];
+        if (h.have) RawSend(id, h.channel, h.data, steam::kAutoRestart);
+        h.channel = channel; h.have = true; h.since = NetSteadyMs(); h.data = data;
+        return;
+    }
     // Streams and a blow's messages go now; other reliable traffic keeps Steam's batching (protocol/hsm_send_policy.h).
-    int flags = steam::kAutoRestart | (reliable ? steam::kReliable : 0) | (SendFlushes(data.data(), data.size(), reliable) ? steam::kNoNagle : 0);
+    RawSend(id, channel, data, steam::kAutoRestart | (reliable ? steam::kReliable : 0) | (SendFlushes(data.data(), data.size(), reliable) ? steam::kNoNagle : 0));
+}
+
+void SteamTransport::RawSend(uint64_t id, uint8_t channel, const std::vector<uint8_t>& data, int flags) {
     if (!steam::Send(id, channel, data.data(), uint32_t(data.size()), flags) && !sendFailLogged_) {
         sendFailLogged_ = true;
         HSM_LOG("steam-net: SendMessageToUser to %llu failed (further failures not logged)", (unsigned long long)id);
+    }
+}
+
+// The held message of each peer goes with NoNagle: Steam sends it and everything queued for that peer in one packet.
+void SteamTransport::FlushSends() { FlushOlderThan(-1.0); }
+
+void SteamTransport::FlushOlderThan(double ageMs) {
+    if (held_.empty()) return;
+    const double now = NetSteadyMs();
+    for (auto& [id, h] : held_) {
+        if (!h.have || now - h.since < ageMs) continue;
+        h.have = false;
+        RawSend(id, h.channel, h.data, steam::kAutoRestart | steam::kNoNagle);
     }
 }
 
@@ -74,7 +99,7 @@ void SteamTransport::Pump() {
 }
 
 bool SteamTransport::Poll(NetEvent& out) {
-    if (head_ >= queue_.size()) { queue_.clear(); head_ = 0; Pump(); }
+    if (head_ >= queue_.size()) { queue_.clear(); head_ = 0; FlushOlderThan(kMaxHoldMs); Pump(); }
     if (head_ >= queue_.size()) return false;
     out = std::move(queue_[head_++]);
     return true;

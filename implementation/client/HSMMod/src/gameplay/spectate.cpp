@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace hsm::game {
@@ -48,6 +49,7 @@ struct Follow {
     UObject* cam = nullptr;
     UObject* camComp = nullptr;   // its CameraComponent: what the audio listener is attached to while spectating (#190)
     int32_t camIndex = -1;
+    bool listener = false;   // the audio listener is on camComp (reset whenever the camera goes or is spawned)
     FVector pos;          // where the camera was last put
     FVector anchor;       // the (smoothed) head it orbits
     double pull = 0;      // the orbit distance after the wall pull-in (eased back out)
@@ -94,8 +96,9 @@ namespace {
 UObject* EnsureCamera(Adapter& a, const FVector& at, bool& created) {
     Follow& f = g_follow;
     created = false;
-    if (f.cam && !a.StillValid(f.cam, f.camIndex)) { f.cam = nullptr; f.camComp = nullptr; f.camIndex = -1; }
+    if (f.cam && !a.StillValid(f.cam, f.camIndex)) { f.cam = nullptr; f.camComp = nullptr; f.camIndex = -1; f.listener = false; }
     if (f.cam) return f.cam;
+    f.listener = false;
     f.cam = SpawnCamera(a, at, f.camComp);
     if (!f.cam) {
         if (!f.failLogged) { f.failLogged = true; HSM_LOG("spectate: the follow camera could not be spawned"); }
@@ -104,6 +107,21 @@ UObject* EnsureCamera(Adapter& a, const FVector& at, bool& created) {
     f.camIndex = ObjectIndex(f.cam);
     created = true;
     return f.cam;
+}
+
+// The view is this camera's, so the ears go with it: player 0's listener attenuation otherwise stays where the game put
+// it once, the own fighter's First Person Camera (Adapter::KeepAudioListener re-points it there too), and a spectator
+// hears the fight from its dead fighter's position (#190). Attached to the camera's component as the game attaches its
+// own; session.cpp puts it back when spectating ends. Follow and free camera share it: done once per camera, and again
+// when `again` (the follow view snapped).
+void AttachAudioListener(Adapter& a, Follow& f, bool again) {
+    if (!f.camComp || (f.listener && !again)) return;
+    if (UObject* ctrl = LocalController(a)) {
+        Call(ctrl, "SetAudioListenerAttenuationOverride").set<UObject*>("AttachToComponent", f.camComp).invoke();
+        f.listener = true;
+        static bool logged = false;
+        if (!logged) { logged = true; HSM_LOG("spectate: the audio listener rides the spectator camera"); }
+    }
 }
 
 void PlaceCamera(Follow& f, const FVector& pos, double yaw, double pitch) {
@@ -146,16 +164,7 @@ UObject* FollowCamera(Adapter& a, UObject* target, UObject* alsoIgnore, bool sna
     const freecam::Vec3 anchor{f.anchor.x, f.anchor.y, f.anchor.z};
     const freecam::Vec3 pos = freecam::OrbitCameraPos(anchor, orbit, f.pull);
     PlaceCamera(f, FVector{pos.x, pos.y, pos.z}, orbit.yaw, orbit.pitch);
-    // The view is this camera's, so the ears go with it: player 0's listener attenuation otherwise stays where the game put
-    // it once, the own fighter's First Person Camera (Adapter::KeepAudioListener re-points it there too), and a spectator
-    // hears the fight from its dead fighter's position (#190). Attached to the camera's component as the game attaches its
-    // own; session.cpp puts it back when spectating ends. Redone when the camera is spawned and each time the view snaps.
-    if (f.camComp && (created || snap))
-        if (UObject* ctrl = LocalController(a)) {
-            Call(ctrl, "SetAudioListenerAttenuationOverride").set<UObject*>("AttachToComponent", f.camComp).invoke();
-            static bool logged = false;
-            if (!logged) { logged = true; HSM_LOG("spectate: the audio listener rides the follow camera"); }
-        }
+    AttachAudioListener(a, f, created || snap);   // redone when the camera is spawned and each time the view snaps
     if (snap && f.logged < 20) { ++f.logged; HSM_LOG("spectate: follow camera on %s", ObjectName(target).c_str()); }
     return f.cam;
 }
@@ -165,6 +174,7 @@ UObject* FreeCamera(Adapter& a, const freecam::Pose& pose) {
     bool created = false;
     if (!EnsureCamera(a, FVector{pose.pos.x, pose.pos.y, pose.pos.z}, created)) return nullptr;
     PlaceCamera(f, FVector{pose.pos.x, pose.pos.y, pose.pos.z}, pose.yaw, pose.pitch);
+    AttachAudioListener(a, f, created);
     return f.cam;
 }
 
@@ -202,7 +212,7 @@ bool ReadMouse(Adapter& a, MouseDelta& out) {
 void EndFollowCamera(Adapter& a) {
     Follow& f = g_follow;
     if (f.cam && a.StillValid(f.cam, f.camIndex)) a.DestroyActor(f.cam);
-    f.cam = nullptr; f.camComp = nullptr; f.camIndex = -1; f.placed = false; f.pull = 0;
+    f.cam = nullptr; f.camComp = nullptr; f.camIndex = -1; f.listener = false; f.placed = false; f.pull = 0;
 }
 
 bool SetViewTarget(Adapter& a, UObject* target, float blendSeconds) {
@@ -223,9 +233,14 @@ void ClearCameraFade(Adapter& a) {
 std::string WidgetsOnScreen() {
     UClass* uw = FindClass("UserWidget");
     std::string out;
+    std::unordered_map<const UClass*, bool> widgetClass;   // per pass: each class is checked once (alive, then a UserWidget)
     for (int32_t i = 0, n = ObjectCount(); i < n && uw; ++i) {
         UObject* o = ObjectAt(i);
-        if (!o || IsDefaultObject(o) || !IsA(o, uw)) continue;
+        if (!o || IsDefaultObject(o) || IsGarbage(o)) continue;
+        const UClass* c = ClassOf(o);
+        auto it = widgetClass.find(c);
+        if (it == widgetClass.end()) it = widgetClass.emplace(c, LiveClass(c) && IsA(o, uw)).first;
+        if (!it->second) continue;
         Call v(o, "IsInViewport");
         if (!v.invoke() || !v.get<bool>("ReturnValue")) continue;
         if (!out.empty()) out += ", ";
@@ -285,17 +300,31 @@ void HideDeathOverlays(UObject* own, bool log) {
         Call(o, "SetVisibility").set<uint8_t>("InVisibility", kSlateHidden).invoke();
         g_hidden.push_back({o, ObjectIndex(o), was});
     };
+    // Each class is named and squashed once per pass (not once per object): kind 0 = not interesting or not a live class.
+    enum Kind { kNone, kPostProcess, kHud, kOverlay };
+    std::unordered_map<const UClass*, int> kindOf;
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* o = ObjectAt(i);
-        if (!o || IsDefaultObject(o)) continue;
-        const std::string cls = Squash(ObjectName(reinterpret_cast<UObject*>(ClassOf(o))));
-        if (log && cls == "bpcustompostprocessc") ++postProcess;
-        if (cls == "uihudc") {   // the HUD's own full-screen images: its Tick sets their opacity from the fighter every frame
-            for (const char* name : kHudDarkImages)
-                if (UObject** img = Field<UObject*>(o, name); img && *img) hide(*img, std::string("UI_HUD.") + name);
-            continue;
+        if (!o || IsDefaultObject(o) || IsGarbage(o)) continue;
+        const UClass* c = ClassOf(o);
+        auto it = kindOf.find(c);
+        if (it == kindOf.end()) {
+            int kind = kNone;
+            if (LiveClass(c)) {
+                const std::string cls = Squash(ObjectName(reinterpret_cast<const UObject*>(c)));
+                kind = cls == "bpcustompostprocessc" ? kPostProcess : cls == "uihudc" ? kHud : IsDeathOverlay(cls) ? kOverlay : kNone;
+            }
+            it = kindOf.emplace(c, kind).first;
         }
-        if (IsDeathOverlay(cls)) hide(o, ObjectName(reinterpret_cast<UObject*>(ClassOf(o))));
+        switch (it->second) {
+            case kPostProcess: if (log) ++postProcess; break;
+            case kHud:   // the HUD's own full-screen images: its Tick sets their opacity from the fighter every frame
+                for (const char* name : kHudDarkImages)
+                    if (UObject** img = Field<UObject*>(o, name); img && *img && InObjectArray(*img) && !IsGarbage(*img)) hide(*img, std::string("UI_HUD.") + name);
+                break;
+            case kOverlay: hide(o, ObjectName(reinterpret_cast<const UObject*>(c))); break;
+            default: break;
+        }
     }
     if (!log) return;
     double consciousness = -1.0;

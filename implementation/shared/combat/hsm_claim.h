@@ -20,6 +20,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace hsm::combat {
@@ -126,6 +127,9 @@ struct HitClaim {
     // attacker's screen showed at the blow (0 = unknown: the victim cannot check it), and the contact point there, world.
     uint32_t victimViewTsMs = 0;
     V3 worldLocation;
+    // rev 57: the name of the armour collision piece (a Hit Component tagged 'CM', Willie_BP.cpp:3456) the blow struck on the
+    // attacker's stand-in of the victim; empty: the body mesh. The victim looks the piece up by name on its own fighter.
+    std::string armorPiece;
 };
 
 // Stuck claims: Raw Damage above this is not a stuck blade's. Build 26568321 raised the lodged-blade multiplier from x10 to
@@ -664,101 +668,149 @@ inline bool GetXform(hsm::Reader& r, Xform& x) {
     return ok;
 }
 
+// ---- the claim on the wire (rev 57; before it every number was a binary64 and every optional block was always sent,
+// ~360 bytes a claim). Numbers are binary32 (a bone-local contact, a blow's impulse and a damage figure are far inside its
+// 24 bits; the world contact point is a few millimetres off at 100 m); the blocks a claim most often does not use are
+// behind a flags byte. A sender clamps a double past binary32's range to it instead of sending infinity, as the decoder
+// refuses a number that is not finite.
+inline void PutF32(hsm::Writer& w, double v) {
+    constexpr double kMax = 3.4028234663852886e38;
+    if (std::isfinite(v)) v = std::clamp(v, -kMax, kMax);   // NaN stays NaN: the decoder refuses it, as it did a binary64 NaN
+    w.f32(float(v));
+}
+inline bool GetF32(hsm::Reader& r, double& out) {
+    const float v = r.f32();   // not finite: the reader is spoilt
+    out = double(v);
+    return r.ok();
+}
+inline void PutV3f(hsm::Writer& w, const V3& v) { PutF32(w, v.x); PutF32(w, v.y); PutF32(w, v.z); }
+inline bool GetV3f(hsm::Reader& r, V3& v) {
+    bool ok = GetF32(r, v.x);
+    ok &= GetF32(r, v.y);
+    ok &= GetF32(r, v.z);
+    return ok;
+}
+
+// kinds byte: bits 0-1 StrikeSource, bits 2-3 StrikerKind, the rest zero.
+// flags byte: bit 0 lowerThreshold, 1 damageParentBone, 2 extraHighVelocity, 3 Hit Box block (transform + extent),
+//   4 view block (victimViewTsMs + worldLocation), 5 armour piece (a name, last); bits 6 and 7 zero.
+// The Prop block (propId + propVelocity) is there iff the striker is a Prop, and rawDamage iff it is a Stuck blade.
+constexpr uint8_t kClaimFlagLower = 1, kClaimFlagParent = 2, kClaimFlagHighVel = 4, kClaimFlagHitBox = 8, kClaimFlagView = 16, kClaimFlagPiece = 32;
+constexpr uint8_t kClaimFlagsKnown = kClaimFlagLower | kClaimFlagParent | kClaimFlagHighVel | kClaimFlagHitBox | kClaimFlagView | kClaimFlagPiece;
+
+static_assert(double(float(kMaxStuckRawDamage)) == kMaxStuckRawDamage && double(float(kMaxStuckCuttingPower)) == kMaxStuckCuttingPower,
+              "the decoder's bounds are binary32 values, so rounding to binary32 never carries a figure past them");
+
+inline bool ClaimHasView(const HitClaim& m) {
+    return m.victimViewTsMs != 0 || m.worldLocation.x != 0 || m.worldLocation.y != 0 || m.worldLocation.z != 0;
+}
+
 inline void PutClaim(hsm::Writer& w, const HitClaim& m) {
     w.u32(m.claimId);
     w.u8(m.attacker);
     w.u8(m.victim);
     w.u32(m.attackerTsMs);
     w.str(m.hitBone, kMaxClaimString);
-    PutV3(w, m.location);
-    PutV3(w, m.normal);
-    PutV3(w, m.hitVelocity);
-    PutV3(w, m.hitImpulse);
-    PutF64(w, m.cuttingPower);
-    PutF64(w, m.stabRate);
-    PutF64(w, m.rigidity);
-    PutF64(w, m.kickPower);
-    PutF64(w, m.drawCut);
+    w.u8(uint8_t(uint8_t(m.source) | uint8_t(m.striker) << 2));
+    w.u8(uint8_t((m.lowerThreshold ? kClaimFlagLower : 0) | (m.damageParentBone ? kClaimFlagParent : 0) |
+                 (m.extraHighVelocity ? kClaimFlagHighVel : 0) | (m.hasHitBox ? kClaimFlagHitBox : 0) |
+                 (ClaimHasView(m) ? kClaimFlagView : 0) | (m.armorPiece.empty() ? 0 : kClaimFlagPiece)));
+    PutV3f(w, m.location);
+    PutV3f(w, m.normal);
+    PutV3f(w, m.hitVelocity);
+    PutV3f(w, m.hitImpulse);
+    PutF32(w, m.cuttingPower);
+    PutF32(w, m.stabRate);
+    PutF32(w, m.rigidity);
+    PutF32(w, m.kickPower);
+    PutF32(w, m.drawCut);
     w.u32(uint32_t(m.bluntDestruction));
-    w.u8(m.lowerThreshold ? 1 : 0);
-    w.u8(m.damageParentBone ? 1 : 0);
-    w.u8(m.extraHighVelocity ? 1 : 0);
-    w.u8(uint8_t(m.source));
     w.str(m.strikeComponent, kMaxClaimString);
     w.str(m.strikeBone, kMaxClaimString);
-    w.u8(m.hasHitBox ? 1 : 0);
-    PutXform(w, m.hitBoxLocal);
-    PutV3(w, m.hitBoxExtent);
-    w.u8(uint8_t(m.striker));
-    w.u64(m.propId);
-    PutV3(w, m.propVelocity);
     w.u8(m.victimLife);
-    PutF64(w, m.rawDamage);
-    w.u32(m.victimViewTsMs);
-    PutV3(w, m.worldLocation);
+    if (m.hasHitBox) {
+        PutV3f(w, m.hitBoxLocal.pos);
+        PutF32(w, m.hitBoxLocal.rot.x); PutF32(w, m.hitBoxLocal.rot.y); PutF32(w, m.hitBoxLocal.rot.z); PutF32(w, m.hitBoxLocal.rot.w);
+        PutV3f(w, m.hitBoxLocal.scale);
+        PutV3f(w, m.hitBoxExtent);
+    }
+    if (m.striker == StrikerKind::Prop) {
+        w.u64(m.propId);
+        PutV3f(w, m.propVelocity);
+    }
+    if (m.striker == StrikerKind::Stuck) PutF32(w, m.rawDamage);   // kMaxStuckRawDamage is a binary32 value: a damage within it never rounds past it
+    if (ClaimHasView(m)) {
+        w.u32(m.victimViewTsMs);
+        PutV3f(w, m.worldLocation);
+    }
+    if (!m.armorPiece.empty()) w.str(m.armorPiece, kMaxClaimString);
 }
 
 inline bool GetClaim(hsm::Reader& r, HitClaim& m) {
-    m.claimId = r.u32();
-    m.attacker = r.u8();
-    m.victim = r.u8();
-    m.attackerTsMs = r.u32();
-    m.hitBone = r.str(kMaxClaimString);
+    HitClaim c;   // out is only written on success
+    c.claimId = r.u32();
+    c.attacker = r.u8();
+    c.victim = r.u8();
+    c.attackerTsMs = r.u32();
+    c.hitBone = r.str(kMaxClaimString);
+    const uint8_t kinds = r.u8();
+    const uint8_t flags = r.u8();
 
     bool numOk = true;
-    numOk &= GetV3(r, m.location);
-    numOk &= GetV3(r, m.normal);
-    numOk &= GetV3(r, m.hitVelocity);
-    numOk &= GetV3(r, m.hitImpulse);
-    numOk &= GetF64(r, m.cuttingPower);
-    numOk &= GetF64(r, m.stabRate);
-    numOk &= GetF64(r, m.rigidity);
-    numOk &= GetF64(r, m.kickPower);
-    numOk &= GetF64(r, m.drawCut);
-
-    m.bluntDestruction = int32_t(r.u32());
-    uint8_t lt = r.u8(), dpb = r.u8(), ehv = r.u8();
-    uint8_t srcRaw = r.u8();
-    m.strikeComponent = r.str(kMaxClaimString);
-    m.strikeBone = r.str(kMaxClaimString);
-    uint8_t hasBox = r.u8();
-    numOk &= GetXform(r, m.hitBoxLocal);
-    numOk &= GetV3(r, m.hitBoxExtent);
-    const uint8_t strikerRaw = r.u8();
-    m.propId = r.u64();
-    numOk &= GetV3(r, m.propVelocity);
-    m.victimLife = r.u8();
-    numOk &= GetF64(r, m.rawDamage);
-    m.victimViewTsMs = r.u32();
-    numOk &= GetV3(r, m.worldLocation);
-
-    if (!r.done() || !numOk) return false;
-    if (lt > 1 || dpb > 1 || ehv > 1 || hasBox > 1) return false;
-    if (srcRaw > uint8_t(StrikeSource::Ammo)) return false;
+    numOk &= GetV3f(r, c.location);
+    numOk &= GetV3f(r, c.normal);
+    numOk &= GetV3f(r, c.hitVelocity);
+    numOk &= GetV3f(r, c.hitImpulse);
+    numOk &= GetF32(r, c.cuttingPower);
+    numOk &= GetF32(r, c.stabRate);
+    numOk &= GetF32(r, c.rigidity);
+    numOk &= GetF32(r, c.kickPower);
+    numOk &= GetF32(r, c.drawCut);
+    c.bluntDestruction = int32_t(r.u32());
+    c.strikeComponent = r.str(kMaxClaimString);
+    c.strikeBone = r.str(kMaxClaimString);
+    c.victimLife = r.u8();
+    if (!r.ok() || kinds >> 4 || (flags & ~kClaimFlagsKnown)) return false;
+    const uint8_t srcRaw = kinds & 3, strikerRaw = (kinds >> 2) & 3;
     if (strikerRaw > uint8_t(StrikerKind::Stuck)) return false;
-    const bool noProp = m.propId == 0 && m.propVelocity.x == 0 && m.propVelocity.y == 0 && m.propVelocity.z == 0;
+    c.hasHitBox = (flags & kClaimFlagHitBox) != 0;
+    if (c.hasHitBox) {
+        numOk &= GetV3f(r, c.hitBoxLocal.pos);
+        numOk &= GetF32(r, c.hitBoxLocal.rot.x); numOk &= GetF32(r, c.hitBoxLocal.rot.y);
+        numOk &= GetF32(r, c.hitBoxLocal.rot.z); numOk &= GetF32(r, c.hitBoxLocal.rot.w);
+        numOk &= GetV3f(r, c.hitBoxLocal.scale);
+        numOk &= GetV3f(r, c.hitBoxExtent);
+    }
     if (strikerRaw == uint8_t(StrikerKind::Prop)) {
-        if (!ValidPropId(m.propId) || srcRaw != uint8_t(StrikeSource::Body)) return false;   // a prop, never from a hand
-    } else if (!noProp) {
-        return false;                                                                        // a fighter's names no prop
+        c.propId = r.u64();
+        numOk &= GetV3f(r, c.propVelocity);
+        if (!ValidPropId(c.propId) || srcRaw != uint8_t(StrikeSource::Body)) return false;   // a prop, never from a hand
     }
     if (strikerRaw == uint8_t(StrikerKind::Stuck)) {
+        numOk &= GetF32(r, c.rawDamage);
         // A stuck blade: in a hand, in a named bone, with a damage a Get Damage can take (rev 25).
-        if (srcRaw == uint8_t(StrikeSource::Body) || m.hitBone.empty()) return false;   // a lodged blade or bolt (rev 38)
-        if (!(m.rawDamage > 0 && m.rawDamage <= kMaxStuckRawDamage)) return false;
-        if (!(m.cuttingPower >= 0 && m.cuttingPower <= kMaxStuckCuttingPower)) return false;
-    } else if (m.rawDamage != 0) {
-        return false;                                                                        // only a stuck blade has one
+        if (srcRaw == uint8_t(StrikeSource::Body) || c.hitBone.empty()) return false;   // a lodged blade or bolt (rev 38)
+        if (!(c.rawDamage > 0 && c.rawDamage <= kMaxStuckRawDamage)) return false;
+        if (!(c.cuttingPower >= 0 && c.cuttingPower <= kMaxStuckCuttingPower)) return false;
     } else if (srcRaw == uint8_t(StrikeSource::Ammo)) {
         return false;                                                                        // a bolt's claim is a lodged one
     }
+    if (flags & kClaimFlagView) {
+        c.victimViewTsMs = r.u32();
+        numOk &= GetV3f(r, c.worldLocation);
+    }
+    if (flags & kClaimFlagPiece) {
+        c.armorPiece = r.str(kMaxClaimString);
+        if (c.armorPiece.empty()) return false;   // flagged but nameless: the sender never writes it
+    }
+    if (!r.done() || !numOk) return false;
 
-    m.lowerThreshold = lt == 1;
-    m.damageParentBone = dpb == 1;
-    m.extraHighVelocity = ehv == 1;
-    m.source = StrikeSource(srcRaw);
-    m.hasHitBox = hasBox == 1;
-    m.striker = StrikerKind(strikerRaw);
+    c.lowerThreshold = (flags & kClaimFlagLower) != 0;
+    c.damageParentBone = (flags & kClaimFlagParent) != 0;
+    c.extraHighVelocity = (flags & kClaimFlagHighVel) != 0;
+    c.source = StrikeSource(srcRaw);
+    c.striker = StrikerKind(strikerRaw);
+    m = std::move(c);
     return true;
 }
 

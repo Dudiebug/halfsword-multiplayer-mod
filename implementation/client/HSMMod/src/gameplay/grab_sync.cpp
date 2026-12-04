@@ -2,6 +2,7 @@
 #include "combat/hsm_claim.h"
 #include "gameplay/owner_sync.h"
 #include "log.h"
+#include "util/hsm_names.h"
 #include <cmath>
 #include <cstdio>
 
@@ -17,7 +18,7 @@ constexpr int32_t kMaxListNames = 1024;
 bool InList(UObject* w, const char* field, const std::string& bone) {
     const FNameArray* l = Field<FNameArray>(w, field);
     if (!l || !l->data || l->num <= 0 || l->num > kMaxListNames) return false;
-    for (int32_t i = 0; i < l->num; ++i) if (NameToString(l->data[i]) == bone) return true;
+    for (int32_t i = 0; i < l->num; ++i) if (SameNameAscii(NameToString(l->data[i]), bone)) return true;
     return false;
 }
 }  // namespace
@@ -281,7 +282,7 @@ void GrabSync::SetLimbFlags(UObject* willie, const std::string& bone, uint8_t ha
     if (InList(willie, "R Arm Bones", bone)) SetBool(willie, "R Arm Being Grabbed", true);
     else if (InList(willie, "L Arm Bones", bone)) SetBool(willie, "L Arm Being Grabbed", true);
     else if (InList(willie, "R Leg Bones", bone) || InList(willie, "L Leg Bones", bone)) SetBool(willie, "R Leg Being Grabbed", true);
-    else if (bone == "neck_02") SetBool(willie, hand == 0 ? "My Throat Is Held R" : "My Throat Is Held L", true);
+    else if (SameNameAscii(bone, "neck_02")) SetBool(willie, hand == 0 ? "My Throat Is Held R" : "My Throat Is Held L", true);
 }
 
 // Item 6: a hold on my fighter turns its body's collision with the grabber's hand and forearm off, as the game does on

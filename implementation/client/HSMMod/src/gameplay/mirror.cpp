@@ -176,7 +176,7 @@ void Mirror::Receive(double nowMs) {
         if (t == MsgType::Pose) {
             PoseMsg m;
             sync::PoseFrame f;
-            if (!Decode(p.bytes.data(), p.size, m, &f)) { ++decodeFailed_; continue; }
+            if (!Decode(p.bytes.data(), p.size, m, &f, &poseIds_)) { ++decodeFailed_; continue; }
             sync::OffsetPose(f, offset_);
             m.rootX += float(offset_.x); m.rootY += float(offset_.y); m.rootZ += float(offset_.z);
             standIns_.OnPose(m, f, nowMs);

@@ -1717,6 +1717,11 @@ FighterRig::TwoHandResult FighterRig::ApplyTwoHandPose(const sync::PoseFrame& ta
     sync::TwoHandPoseReason reason = sync::TwoHandPoseStatus(target, policy);
     if (reason != sync::TwoHandPoseReason::Ready) {
         result.reason = sync::TwoHandPoseReasonName(reason);
+        if (reason == sync::TwoHandPoseReason::NotReady) {   // which input of localReady is missing: the log line tells the tester
+            const bool offOn = offJoint_ && FieldAt(gripOffset_[1]) == offJoint_;
+            result.reason = !wp.read ? "not-ready:weapon-unread" : !now.weaponValid[0] ? "not-ready:weapon-invalid"
+                          : !offJoint_ ? "not-ready:no-offjoint" : !offOn ? "not-ready:offjoint-stale" : "not-ready:grip-unlockable";
+        }
         // The streamed off-hand flag can flicker during a swing. Keep the last target until ApplyGrip's existing
         // release hysteresis actually removes its joint; do not introduce a one-frame switch to a guessed seat.
         if (reason == sync::TwoHandPoseReason::NotTwoHanded && offJoint_ && target.weapons[0].present &&

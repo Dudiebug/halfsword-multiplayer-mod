@@ -119,6 +119,33 @@ constexpr const char* kBoneCue = "Bone_Cue";
 constexpr double kArmorMatchUu = 1500.0;       // a stand-in picks up the nearest loose piece of the owner's class within this
 constexpr const char* kArmorBone = "pelvis";   // Remove Armor's spawn transform travels in the pelvis frame
 
+// Per-hit engine reads (each damage call and paint call), prepared once against the native base class that declares the function:
+// those classes outlive every level, and invoke refuses a target of another class or a pointer that is not an object any more.
+// When a function does not resolve the callers fall back to a plain Call.
+void Prepare(PreparedCall& slot, const char* cls, const char* fn, std::initializer_list<const char*> params) {
+    if (slot.valid()) return;
+    if (UClass* c = FindClass(cls)) slot = PreparedCall(c, fn, params);
+}
+
+// A hit box's world transform and unscaled extent; false when either could not be read.
+bool ReadBox(UObject* box, FTransform& world, FVector& extent) {
+    static PreparedCall toWorld, ext;
+    Prepare(toWorld, "SceneComponent", "K2_GetComponentToWorld", {"ReturnValue"});
+    Prepare(ext, "BoxComponent", "GetUnscaledBoxExtent", {"ReturnValue"});
+    if (toWorld.valid() && ext.valid()) {
+        if (!toWorld.invoke(box) || !ext.invoke(box)) return false;
+        world = toWorld.take<FTransform>(0);
+        extent = ext.take<FVector>(0);
+        return true;
+    }
+    Call w(box, "K2_GetComponentToWorld");
+    Call e(box, "GetUnscaledBoxExtent");
+    if (!w.invoke() || !e.invoke()) return false;
+    world = w.get<FTransform>("ReturnValue");
+    extent = e.get<FVector>("ReturnValue");
+    return true;
+}
+
 }  // namespace
 
 bool FxSync::Start(Adapter& adapter, StandIns& standIns, Env env) {
@@ -178,10 +205,9 @@ void FxSync::OnGetDamage(ScriptCall& c) {
     c.get("Bone", bone);
     UObject* box = nullptr;
     if (c.get("Hit Box", box) && box) {
-        Call world(box, "K2_GetComponentToWorld");
-        Call extent(box, "GetUnscaledBoxExtent");
-        if (world.invoke() && extent.invoke()) {
-            SendWound(entity, self, bone, ToXform(world.get<FTransform>("ReturnValue")), ToV(extent.get<FVector>("ReturnValue")));
+        FTransform world; FVector extent;
+        if (ReadBox(box, world, extent)) {
+            SendWound(entity, self, bone, ToXform(world), ToV(extent));
             return;
         }
     }
@@ -259,10 +285,9 @@ void FxSync::OnBoxVertexPaint(ScriptCall& c) {
     if (!c.get("Box", box) || !box) return;
     FName bone{};
     c.get("Hit Bone", bone);
-    Call world(box, "K2_GetComponentToWorld");
-    Call extent(box, "GetUnscaledBoxExtent");
-    if (!world.invoke() || !extent.invoke()) return;
-    SendWound(entity, self, bone, ToXform(world.get<FTransform>("ReturnValue")), ToV(extent.get<FVector>("ReturnValue")));
+    FTransform world; FVector extent;
+    if (!ReadBox(box, world, extent)) return;
+    SendWound(entity, self, bone, ToXform(world), ToV(extent));
 }
 
 // The blunt and bone sounds the blow just played here (combat::PlanHitSound decides them again on the receiver; a blow
@@ -536,12 +561,24 @@ bool FxSync::Send(PaintFxMsg& m, UObject* willie, FName bone, bool directions, c
 
 bool FxSync::BoneXform(UObject* mesh, FName bone, Xform& out) const {
     if (!mesh) return false;
-    Call index(mesh, "GetBoneIndex");
-    if (!index.setName("BoneName", bone).invoke() || index.get<int32_t>("ReturnValue") < 0) return false;
-    Call socket(mesh, "GetSocketTransform");
-    socket.setName("InSocketName", bone);   // TransformSpace stays 0 in the zeroed buffer: RTS_World
-    if (!socket.invoke()) return false;
-    const FTransform t = socket.get<FTransform>("ReturnValue");
+    static PreparedCall boneIndex, socketAt;
+    Prepare(boneIndex, "SkinnedMeshComponent", "GetBoneIndex", {"BoneName", "ReturnValue"});
+    Prepare(socketAt, "SceneComponent", "GetSocketTransform", {"InSocketName", "TransformSpace", "ReturnValue"});
+    FTransform t;
+    if (boneIndex.valid() && socketAt.valid()) {
+        boneIndex.put(0, bone);
+        if (!boneIndex.invoke(mesh) || boneIndex.take<int32_t>(1) < 0) return false;
+        socketAt.put(0, bone).put<uint8_t>(1, 0);   // RTS_World
+        if (!socketAt.invoke(mesh)) return false;
+        t = socketAt.take<FTransform>(2);
+    } else {
+        Call index(mesh, "GetBoneIndex");
+        if (!index.setName("BoneName", bone).invoke() || index.get<int32_t>("ReturnValue") < 0) return false;
+        Call socket(mesh, "GetSocketTransform");
+        socket.setName("InSocketName", bone);   // TransformSpace stays 0 in the zeroed buffer: RTS_World
+        if (!socket.invoke()) return false;
+        t = socket.get<FTransform>("ReturnValue");
+    }
     if (!std::isfinite(t.translation.x) || !std::isfinite(t.rotation.w)) return false;
     out = ToXform(t);
     return true;

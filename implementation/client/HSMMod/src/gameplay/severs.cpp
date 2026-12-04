@@ -164,8 +164,10 @@ void Severs::Tick(double nowMs, const Owned& owned) {
         const Joint& j = it->second;
         bool broken = false;
         if (Live(j.constraint) && Live(j.owner) && Live(j.blade) && Live(j.mesh)) {
-            Call b(j.constraint.obj, "IsBroken");
-            if (!b.invoke() || !b.get<bool>("ReturnValue")) {
+            // Prepared once against the native PhysicsConstraintComponent (it outlives every level; invoke refuses another class).
+            static PreparedCall isBroken;
+            if (!isBroken.valid() && constraintClass_) isBroken = PreparedCall(constraintClass_, "IsBroken", {"ReturnValue"});
+            if (!isBroken.valid() || !isBroken.invoke(j.constraint.obj) || !isBroken.take<bool>(0)) {
                 ++it;
                 continue;
             }

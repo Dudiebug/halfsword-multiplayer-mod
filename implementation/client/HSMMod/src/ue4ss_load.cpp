@@ -148,7 +148,7 @@ void WaitForGame(const Config& cfg, bool hookIn) {
     const uint64_t start = GetTickCount64();
     bool logged = false;
     for (;;) {
-        w.gameRan = ue::GameThreadId() != 0;
+        w.gameRan = cfg.ue4ssWaitAnyCall ? ue::GameThreadId() != 0 : ue::GameThreadConfirmed();
         w.waitedMs = uint32_t(std::min<uint64_t>(GetTickCount64() - start, 0xFFFFFFFFull));
         const Ue4ssLoadGate g = Ue4ssLoadGateOf(w);
         if (g == Ue4ssLoadGate::NoWait) {
@@ -156,13 +156,16 @@ void WaitForGame(const Config& cfg, bool hookIn) {
             return;
         }
         if (g != Ue4ssLoadGate::Wait) {
-            HSM_LOG("ue4ss: %s after %u ms; loading UE4SS (Default__BlueprintPathsLibrary %s)", Ue4ssLoadGateText(g), unsigned(w.waitedMs), CdoText());
+            HSM_LOG("ue4ss: %s after %u ms; loading UE4SS (Default__BlueprintPathsLibrary %s; waited for %s; game thread %lu)",
+                    Ue4ssLoadGateText(g), unsigned(w.waitedMs), CdoText(),
+                    cfg.ue4ssWaitAnyCall ? "the first ProcessEvent call" : "the first game-thread tick", ue::GameThreadId());
             return;
         }
         if (!logged) {
             logged = true;
-            HSM_LOG("ue4ss: waiting for the game's first ProcessEvent call before loading UE4SS (at most %u s; ue4ss_wait=0 loads it at once); "
-                    "Default__BlueprintPathsLibrary %s", unsigned(kUe4ssLoadWaitMs / 1000), CdoText());
+            HSM_LOG("ue4ss: waiting for the game's %s before loading UE4SS (at most %u s; ue4ss_wait=0 loads it at once); "
+                    "Default__BlueprintPathsLibrary %s", cfg.ue4ssWaitAnyCall ? "first ProcessEvent call" : "first game-thread tick",
+                    unsigned(kUe4ssLoadWaitMs / 1000), CdoText());
         }
         Sleep(50);
     }

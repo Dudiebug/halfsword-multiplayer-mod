@@ -168,7 +168,7 @@ inline void Match::Start(const MatchConfig& cfg, const std::vector<FighterInfo>&
     }
     for (const FighterInfo& f : fighters) AddFighter(f);
     if (IsQueueFormat(cfg_.format)) StartQueue();
-    phase_ = MatchPhase::Countdown; phaseStart_ = nowMs;
+    phase_ = MatchPhase::Countdown; phaseStart_ = nowMs; lastNowMs_ = nowMs;
     RefreshInfectionScores();
 }
 
@@ -207,7 +207,7 @@ inline void Match::RemoveFighter(uint8_t entity) {
     fighters_.erase(entity); skipVotes_.erase(entity); gone_.erase(entity); benched_.erase(entity);
     if (own) score_.erase(int(entity));
     RefreshInfectionScores();
-    if (IsInfection(cfg_.format) && CombatPhase(phase_)) CheckInfectionEnd(phaseStart_);   // the last survivor leaving ends it (the infected win)
+    if (IsInfection(cfg_.format) && CombatPhase(phase_)) CheckInfectionEnd(lastNowMs_);   // the last survivor leaving ends it (the infected win)
 }
 
 inline bool Match::Leave(uint8_t entity, uint32_t nowMs) {
@@ -596,6 +596,7 @@ inline Match::Events Match::Tick(uint32_t nowMs) {
 
 inline Match::Events Match::Advance(uint32_t nowMs) {
     Events ev;
+    lastNowMs_ = nowMs;
     uint32_t elapsed = nowMs - phaseStart_;
     if (endedPending_) { ev.ended = true; endedPending_ = false; }    // before the rematch branch can return
     if (phase_ == MatchPhase::Countdown && elapsed >= kCountdownMs) {
@@ -689,7 +690,7 @@ inline uint32_t Match::BreakLeftMs(uint32_t nowMs) const {
 }
 inline size_t Match::SkipVotesNeeded() const {
     size_t n = 0;
-    for (const auto& [e, f] : fighters_) n += f.human;
+    for (const auto& [e, f] : fighters_) n += f.human && !gone_.count(e);
     return n;
 }
 inline bool Match::VoteSkip(uint8_t entity, uint32_t nowMs) {

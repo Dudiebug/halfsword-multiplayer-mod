@@ -67,6 +67,7 @@
 #include "session/hsm_global_bans.h"
 #include "match/hsm_chaos_stats.h"
 #include "session/hsm_version_refusal.h"
+#include "sync/hsm_deflect_seen.h"
 #include "sync/hsm_inputline.h"
 #include "sync/hsm_remote.h"
 #include "log.h"
@@ -276,6 +277,7 @@ bool ValidateForHost(const uint8_t* d, size_t n, uint8_t) {
         case MsgType::Chat: { ChatLine m; return Decode(d, n, m); }
         case MsgType::Ping: case MsgType::Pong: { Ping m; bool p; return DecodePing(d, n, m, p); }
         case MsgType::Pose: { PoseMsg m; return DecodePoseEnvelope(d, n, m); }   // fully decoded once, after the receive budget
+        case MsgType::Batch: { BatchMsg m; if (!Decode(d, n, m)) return false; for (const auto& it : m.items) if (!ValidateForHost(it.data(), it.size(), 0)) return false; return true; }   // rev 57: each item passes as if alone
         case MsgType::Vitals: { VitalsMsg m; return Decode(d, n, m); }
         case MsgType::DeathReport: { DeathReport m; return Decode(d, n, m); }
         case MsgType::GiveUp: { GiveUpMsg m; return Decode(d, n, m); }
@@ -332,6 +334,7 @@ bool ValidateForClient(const uint8_t* d, size_t n, uint8_t) {
         case MsgType::CombatEvent: { CombatEvent m; return Decode(d, n, m); }
         case MsgType::Ping: case MsgType::Pong: { Ping m; bool p; return DecodePing(d, n, m, p); }
         case MsgType::Pose: { PoseMsg m; return DecodePoseEnvelope(d, n, m); }   // session checks the skeleton before use/relay
+        case MsgType::Batch: { BatchMsg m; if (!Decode(d, n, m)) return false; for (const auto& it : m.items) if (!ValidateForClient(it.data(), it.size(), 0)) return false; return true; }   // rev 57: each item passes as if alone
         case MsgType::Vitals: { VitalsMsg m; return Decode(d, n, m); }
         case MsgType::HitClaim: { HitClaimMsg m; return Decode(d, n, m); }
         case MsgType::HitFx: { HitFxMsg m; return Decode(d, n, m); }
@@ -1512,6 +1515,8 @@ public:
         fighterOfFrame_.clear();
         spawnIgnoreState_ = SpawnIgnoreState::InTick;
         struct EndOfTick { SpawnIgnoreState& s; ~EndOfTick() { s = SpawnIgnoreState::Outside; } } endOfTick{spawnIgnoreState_};
+        // P1-1 phase A: what the tick's unreliable streams held back for one packet per peer leaves with the tick, on every return path.
+        struct FlushAtEnd { std::unique_ptr<ITransport>& net; ~FlushAtEnd() { if (net) net->FlushSends(); } } flushAtEnd{net_};
         sampling_ = net_ && InFightLevel();                               // sampled only where the health line is logged
         if (!sampling_) { frameMs_.clear(); tickMs_.clear(); ClearPumpCost(); }
         else if (frameMs_.size() < kFrameSamples) frameMs_.push_back(double(dt) * 1000.0);
@@ -3083,6 +3088,10 @@ public:
         }
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         HSM_LOG("session: %s: started the game (pid %lu) with %s; quitting this one", what, pi.dwProcessId, args.c_str());
+        // P1-9: this exit is on purpose. The shutdown below runs with the hooks and UE4SS live (unhooking while they may be running
+        // is the worse risk), and a fault there must neither write a minidump nor file a crash report at the next start.
+        NoteRestarting();
+        LogExit();
         quitRequested_ = true;
         quitWhy_ = modOff ? "restarting with the mod off" : "restarting";
         return true;
@@ -3837,6 +3846,7 @@ private:
         lobbyGate_.Clear();
         auto st = std::make_unique<SteamTransport>(lobby_.IsHost() ? ValidateForHost : ValidateForClient);
         steamNet_ = st.get();
+        steamNet_->SetCoalesce(cfg_.coalesceSends);
         net_ = std::move(st);
         ++sessionGen_;
         if (lobby_.IsHost()) {
@@ -3851,6 +3861,7 @@ private:
         if (!migration_.Active()) { migrateBoard_ = ScoreCarry{}; migrateObjects_.clear(); }
         if (net_) { HSM_LOG("session: network reset (%s)", why); net_->Stop(); }
         steamNet_ = nullptr; net_.reset(); menuAfterResults_ = false; hostEndedRun_ = false;
+        deflectSeen_.Clear();
         ++sessionGen_; reportOffer_ = ReportOffer{}; autoAttachDue_ = false;   // R2: no offer or late report outlives its session
         game::shareddice::Clear();                   // the game's own randomness again
         claims_.Stop();                              // the hooks go before any fighter does
@@ -3908,7 +3919,7 @@ private:
         rouletteView_ = {}; rouletteBody_.clear(); rouletteShot_ = 0;
         seekerHeld_.store(false); if (seekerBlind_) { adapter_.SetBlind(false); seekerBlind_ = false; }   // Hide and Seek: nobody stays blind after the session
         ownDeathReported_ = false; nextKeepAlive_ = 0; streamsDropped_ = claimsRejected_ = 0;
-        lifeBook_.Clear(); clientLife_.fill(0); staleLife_ = 0;
+        lifeBook_.Clear(); poseIds_.Clear(); clientLife_.fill(0); staleLife_ = 0;
         vote_.Clear(); pendingDrops_.clear(); rejected_.reset(); rejectedDetail_.clear();
         modListSent_ = ~0u; sessionMods_ = SessionModsMsg{}; sessionModsSeen_ = false; sessionModsDirty_ = true; hostRuleSet_ = false; nextModTick_ = 0;
         if (cryptsLeft) { gatherMenuAt_ = NowMs() + 1000; HSM_LOG("crypts: the session is over; leaving the Crypts run"); }
@@ -4174,6 +4185,7 @@ private:
         if (net_ && !IsHost() && FighterLevel()) ownDeadPending_ = true;
         // Owner sync: every stand-in died with the level (the feeds stay: their owners keep streaming).
         for (uint8_t e = 1; e <= kMaxWillies; ++e) { standIns_.Detach(e); severs_.Forget(e); claims_.Forget(e); fx_.Forget(e); equip_.Forget(e); }
+        deflectSeen_.Clear();                        // a new level: every sender's knock count starts afresh
         gore_.Clear();
         grabs_.Clear();
         props_.Clear();                              // every prop actor died with the level
@@ -4444,7 +4456,7 @@ private:
     void StartOwner() {
         InstallVmHook(true);   // the parts below ask once whether the hook is in
         streams_.Start(game::SteadyNowMs());
-        standIns_.SetPlayout(cfg_.playoutQuantile, cfg_.playoutMarginMs, cfg_.standinLeadMs);   // rev 42 (Phase 2)
+        standIns_.SetPlayout(cfg_.playoutQuantile, cfg_.playoutMarginMs, cfg_.standinLeadMs, cfg_.playoutRateSlew);   // rev 42 (Phase 2)
         frameFloor_ = sync::FrameFloor(cfg_.minFps);
         standIns_.SetRttOf([this](uint8_t e) { return RttToOwner(e); });
         claims_.SetClaimCheck(cfg_.claimCheck);
@@ -5243,6 +5255,7 @@ private:
     void OnLeaseChanged(uint8_t e, const sync::Lease& was, const char* reason) {
         const sync::Lease& l = leases_.Of(e);
         const double now = game::SteadyNowMs();
+        deflectSeen_.Reset(e);   // another machine now sends this fighter's knocks, with its own count
         if (!was.Active() && l.Active()) leaseSince_[e] = now;
         if (was.Active() && !l.Active()) reAskAt_[e] = now + kReAskMs;
         if (HeldHere(e)) { if (!taken_[e]) TakeFighter(e); }
@@ -5481,13 +5494,8 @@ private:
         }
     }
     // A Deflect is applied once: the newest seq per sender (wrap-aware), so its unreliable copy is dropped.
-    bool DeflectFresh(const sync::RemoteWriteMsg& m) {
-        if (m.from > kMaxWillies) return false;
-        if (deflectSeen_[m.from] && int16_t(uint16_t(m.seq - deflectSeq_[m.from])) <= 0) return false;
-        deflectSeen_[m.from] = true;
-        deflectSeq_[m.from] = m.seq;
-        return true;
-    }
+    // The memory is reset per sender entity wherever its occupant, lease or body changes (P0-8), and on a new level or session.
+    bool DeflectFresh(const sync::RemoteWriteMsg& m) { return deflectSeen_.Fresh(m.from, m.seq, game::SteadyNowMs()); }
 
     // ---- rev 42: late send (HSMMod.ini late_send) --------------------------------------------------------------------
     // The game-mode tick runs before the physics step, so a pose read there is the previous step's and waits there for
@@ -5520,6 +5528,7 @@ public:
         for (const LateOwned& o : lateOwned_) if (adapter_.StillValid(o.obj, o.index)) owned.push_back({o.entity, o.obj});
         ++lateSends_;
         StreamNow(game::SteadyNowMs(), lateDt_, owned);
+        if (net_) net_->FlushSends();   // a widget tick may come after the game mode's tick ended: nothing waits for the next one
     }
 private:
 
@@ -5675,11 +5684,16 @@ private:
             FVector body{}, eye{};
             if (adapter_.BoneLocation(me, "spine_05", body) && adapter_.CameraLocation(eye)) {
                 std::vector<lockon::Candidate> cands;
+                const bool ff = IsHost() ? match_.config().friendlyFire : info_.friendlyFire;
+                const int8_t myTeam = KnownTeam(world_.myEntity());
                 for (uint8_t e = 1; e <= kMaxWillies; ++e) {
                     UObject* w = e == world_.myEntity() ? nullptr : standIns_.ActorOf(e);
                     bool down = false;
                     FVector at{};
                     if (!w || adapter_.IsDead(w) || (GetBool(w, "Fallen", down) && down) || !adapter_.BoneLocation(w, "spine_05", at)) continue;   // a fallen fighter's beacon is off
+                    // Downed, knocked out or at 0 health: the stand-in's beacon is off too (owner_sync.cpp, downShown: dead || flags & 6 || health <= 0).
+                    if (const VitalsMsg* v = standIns_.Vitals(e); v && ((v->flags & 1u) != 0 || (v->flags & 6u) != 0 || v->health <= 0.f)) continue;
+                    if (!HitAllowed(true, myTeam, KnownTeam(e), ff)) continue;   // a teammate with friendly fire off is no target
                     cands.push_back({e, {at.x, at.y, at.z}});
                 }
                 found = lockon::Pick({body.x, body.y, body.z}, {eye.x, eye.y, eye.z}, lockon::Forward({yaw, pitch}), cands);
@@ -5899,7 +5913,8 @@ private:
         if (t == MsgType::Pose) {
             PoseMsg m; sync::PoseFrame frame;
             // A hand-off: a stream of another epoch than the lease's for that fighter is a straggler from before a switch.
-            if (!DecodePoseFrame(d, n, m, frame) || !MayStream(peer.slot, m.entity, leases_.holders()) || m.epoch != leases_.Epoch(m.entity)) { ++streamsDropped_; return; }
+            if (!DecodePoseEnvelope(d, n, m) || !MayStream(peer.slot, m.entity, leases_.holders()) || m.epoch != leases_.Epoch(m.entity) ||
+                !DecodePoseBody(d, m, frame, &poseIds_)) { ++streamsDropped_; return; }   // rev 57: the identity cache only hears who may stream
             standIns_.OnPose(m, frame, ArrivalMs(ev));
             VitalsMsg v;   // rev 56: the Vitals riding in the pose (same entity and epoch, checked by the decoder)
             if (PoseVitals(d, n, v)) {
@@ -5918,9 +5933,17 @@ private:
             NoteVitals(v);
             VoiceVitals(v);
         }
-        // A client that hears this sender directly (its MeshHeard mask) is skipped; with mesh off every mask is 0 and all get it.
-        // One pass over peers_ gives the connected slots and each slot's peer (the first, as PeerOfSlot): no vectors and no
-        // peers_ scan per target, on the host's busiest path (every client's every pose).
+        RelayToClients(peer.slot, ev.data, kChanUnreliable, false, true);
+    }
+
+    // Host: `data` as it came, to every other connected client, on `chan`. skipMesh: a client that hears this sender directly
+    // (its MeshHeard mask) is skipped; with mesh off every mask is 0 and all get it. One pass over peers_ gives the connected
+    // slots and each slot's peer (the first, as PeerOfSlot): no vectors and no peers_ scan per target, on the host's busiest
+    // paths (every client's every Pose, BodyState and grab refresh). Only unreliable repeats of a state stream may skip by
+    // mesh: a client's direct copy of a reliable event is not tracked by the mask, so those go to everyone (the receiver
+    // applies the second copy once, MeshDedupe / newest-wins).
+    void RelayToClients(uint8_t fromSlot, const std::vector<uint8_t>& data, uint8_t chan, bool reliable, bool skipMesh) {
+        static const MeshMasks kNoMeshMasks;
         uint32_t connected = 1u << kHostSlot;
         std::array<uint32_t, kMaxFighters> peerOf{};
         bool slotPastRoster = false;
@@ -5930,16 +5953,16 @@ private:
         }
         if (slotPastRoster) {   // never in a session: the general path
             const std::vector<uint8_t> all = ConnectedSlots();
-            const std::vector<uint8_t> to = RelayTargets(peer.slot, all, meshMasks_);
-            meshRelaySkipped_ += uint32_t(RelayTargets(peer.slot, all).size() - to.size());
+            const std::vector<uint8_t> to = skipMesh ? RelayTargets(fromSlot, all, meshMasks_) : RelayTargets(fromSlot, all);
+            if (skipMesh) meshRelaySkipped_ += uint32_t(RelayTargets(fromSlot, all).size() - to.size());
             for (uint8_t slot : to)
-                if (std::optional<uint32_t> p = PeerOfSlot(slot)) net_->Send(*p, kChanUnreliable, ev.data, false);
+                if (std::optional<uint32_t> p = PeerOfSlot(slot)) net_->Send(*p, chan, data, reliable);
             return;
         }
         uint32_t all = 0;
-        const uint32_t to = RelayTargetMask(peer.slot, connected, meshMasks_, &all);
-        meshRelaySkipped_ += uint32_t(std::popcount(all) - std::popcount(to));
-        for (uint32_t m = to; m != 0; m &= m - 1) net_->Send(peerOf[size_t(std::countr_zero(m))], kChanUnreliable, ev.data, false);
+        const uint32_t to = skipMesh ? RelayTargetMask(fromSlot, connected, meshMasks_, &all) : RelayTargetMask(fromSlot, connected, kNoMeshMasks, &all);
+        if (skipMesh) meshRelaySkipped_ += uint32_t(std::popcount(all) - std::popcount(to));
+        for (uint32_t m = to; m != 0; m &= m - 1) net_->Send(peerOf[size_t(std::countr_zero(m))], chan, data, reliable);
     }
 
     // ------------------------------------------------------------------ mesh (host side)
@@ -6045,7 +6068,9 @@ private:
         else if (net_ && hostPeer_) net_->Send(hostPeer_, kChanReliable, Encode(m), true);
     }
     // The sender owns `from` (checked on receipt); the write goes to the target's owner alone, never back to the sender.
-    void RouteHostRemote(uint8_t senderSlot, const sync::RemoteWriteMsg& m) {
+    // `reliable` is the channel it came in on: the unreliable copy of a knock (combat_copies) goes on unreliably, so it still
+    // skips the resend wait it exists for (P0-8). A host-made write is reliable (its own copy goes direct, SendDeflect).
+    void RouteHostRemote(uint8_t senderSlot, const sync::RemoteWriteMsg& m, bool reliable = true) {
         if (m.kind == sync::RemoteKind::Talk) {   // for the bots, which are here; the host's own lines reach them natively
             if (senderSlot != kHostSlot) ApplyTalk(m);
             return;
@@ -6053,7 +6078,7 @@ private:
         const uint8_t owner = OwnerSlotOf(m.target, leases_.holders());
         if (owner == 0xFF || owner == senderSlot) { ++remoteDropped_; return; }
         if (owner == kHostSlot) ApplyRemote(m);
-        else if (std::optional<uint32_t> to = PeerOfSlot(owner); to && net_) net_->Send(*to, kChanReliable, Encode(m), true);
+        else if (std::optional<uint32_t> to = PeerOfSlot(owner); to && net_) net_->Send(*to, reliable ? kChanReliable : kChanUnreliable, Encode(m), reliable);
     }
     // The owner makes the write on its own fighter, after its own checks: a push as it came (Decode capped it), a revive
     // only from a teammate (Team Int, as Get_Up_Pal tests it, here) and once a second, a let-go only of that hold.
@@ -6714,6 +6739,7 @@ private:
         if (typed) CountFrameMsg(t);
         peerSilence_.Seen(ev.peer, NowMs(), typed && t == MsgType::Ping);
         if (!typed) { if (IsForeignHello(d, n)) OnHello(ev); return; }
+        if (t == MsgType::Batch) { BatchMsg b; if (Decode(d, n, b)) for (auto& it : b.items) { NetEvent e = ev; e.data = std::move(it); HostReceive(e); } return; }   // rev 57: each item as if it came alone (its budget, its relay rules)
         if (t == MsgType::Hello) { OnHello(ev); return; }
         if (t == MsgType::Ping) {
             Ping p; bool pong; DecodePing(d, n, p, pong);
@@ -6778,7 +6804,7 @@ private:
         } else if (t == MsgType::RemoteWrite) {
             sync::RemoteWriteMsg m;
             if (!Decode(d, n, m) || !MayStream(peer.slot, m.from, leases_.holders())) { ++streamsDropped_; return; }
-            RouteHostRemote(peer.slot, m);
+            RouteHostRemote(peer.slot, m, ev.channel != kChanUnreliable);
         } else if (t == MsgType::PaintFx) {
             combat::PaintFxMsg m;
             if (!Decode(d, n, m) || !fx_.Accept(m)) { ++streamsDropped_; return; }   // names and rate (M1, M2, M7): before it is applied or relayed
@@ -6792,31 +6818,26 @@ private:
             }
             if (!MayStream(peer.slot, m.entity, leases_.holders())) { ++streamsDropped_; return; }
             fx_.Apply(m);
-            for (uint8_t slot : RelayTargets(peer.slot, ConnectedSlots()))
-                if (std::optional<uint32_t> to = PeerOfSlot(slot)) net_->Send(*to, kChanReliable, ev.data, true);
+            RelayToClients(peer.slot, ev.data, kChanReliable, true, false);
         } else if (t == MsgType::Equip) {
             combat::EquipStateMsg m;
             if (!Decode(d, n, m) || !MayStream(peer.slot, m.entity, leases_.holders())) { ++streamsDropped_; return; }
             equip_.Apply(m);
-            for (uint8_t slot : RelayTargets(peer.slot, ConnectedSlots()))
-                if (std::optional<uint32_t> to = PeerOfSlot(slot)) net_->Send(*to, kChanReliable, ev.data, true);
+            RelayToClients(peer.slot, ev.data, kChanReliable, true, false);
         } else if (t == MsgType::GrabState) {
             GrabStateMsg m;
             if (!Decode(d, n, m) || !MayStream(peer.slot, m.grabber, leases_.holders())) { ++streamsDropped_; return; }
             grabs_.OnGrabState(m, game::SteadyNowMs());
-            for (uint8_t slot : RelayTargets(peer.slot, ConnectedSlots()))
-                if (std::optional<uint32_t> to = PeerOfSlot(slot)) net_->Send(*to, ev.channel, ev.data, ev.channel == kChanReliable);
+            RelayToClients(peer.slot, ev.data, ev.channel, ev.channel == kChanReliable, ev.channel != kChanReliable);   // an unreliable refresh skips who hears it directly
         } else if (t == MsgType::BodyState) {
             if (props_.OnBodyState(d, n, peer.slot))      // only the granted streamer's newer state is relayed
-                for (uint8_t slot : RelayTargets(peer.slot, ConnectedSlots()))
-                    if (std::optional<uint32_t> to = PeerOfSlot(slot)) net_->Send(*to, kChanUnreliable, ev.data, false);
+                RelayToClients(peer.slot, ev.data, kChanUnreliable, false, true);   // not to a client that hears this sender directly
         } else if (t == MsgType::ObjectAnnounce || t == MsgType::ObjectEvent) {
             // Same gate as a lease: what a client says before it reported Ready for this travel belongs to the previous level.
             if (!LeaseSeqCurrent(peer.slot, director_.ReadySeq(peer.slot), travelSeq_)) { ++streamsDropped_; }
             else if (t == MsgType::ObjectAnnounce) props_.OnObjectAnnounce(d, n, peer.slot);   // the canonical answer goes to everyone
             else if (props_.OnObjectEvent(d, n, peer.slot))                                     // the streamer's, about an object the host knows
-                for (uint8_t slot : RelayTargets(peer.slot, ConnectedSlots()))
-                    if (std::optional<uint32_t> to = PeerOfSlot(slot)) net_->Send(*to, kChanReliable, ev.data, true);
+                RelayToClients(peer.slot, ev.data, kChanReliable, true, false);
         } else if (t == MsgType::PropLease) {
             // A client that has not reported Ready for this travel is still in the previous level: what it asked for there
             // is not granted here (W6; LeaseSeqCurrent).
@@ -6975,6 +6996,7 @@ private:
             director_.Forget(e);   // not live any more: SpawnDue respawns it and sends everyone a fresh Spawn
             // A restarted machine: its stream, claim ids, gore and holds start afresh, here and everywhere.
             standIns_.Forget(e); severs_.Forget(e); gore_.Forget(e); claims_.Forget(e); fx_.Forget(e); equip_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);
+            deflectSeen_.Reset(e);
             Despawn dp; dp.entity = e;   // the others drop its old body
             for (const auto& [peer, p] : peers_)
                 if (peer != ev.peer && p.key != key) net_->Send(peer, kChanReliable, Encode(dp), true);
@@ -7216,7 +7238,7 @@ private:
         DespawnFighter(slot);
         standIns_.Forget(Roster::EntityForSlot(slot)); severs_.Forget(Roster::EntityForSlot(slot)); gore_.Forget(Roster::EntityForSlot(slot)); lives_.erase(Roster::EntityForSlot(slot));
         claims_.Forget(Roster::EntityForSlot(slot)); fx_.Forget(Roster::EntityForSlot(slot)); equip_.Forget(Roster::EntityForSlot(slot));
-        grabs_.Forget(Roster::EntityForSlot(slot));
+        grabs_.Forget(Roster::EntityForSlot(slot)); deflectSeen_.Reset(Roster::EntityForSlot(slot));
         VoiceForget(Roster::EntityForSlot(slot));
         props_.SlotLeft(slot); props_.ForgetEntity(Roster::EntityForSlot(slot));
         hostBlobs_.DropSlot(slot);
@@ -10442,9 +10464,13 @@ private:
         CreatePuppets();
         if (MatchLevel()) {
             const uint32_t t = NowMs();
-            if (ForeignPurgeDue(cfg_.purgeEarly, info_.phase != uint8_t(MatchPhase::Idle), t - gateOpenAt_, t - lastForeignPurgeAt_)) {
+            // purge_early's burst ran AllWillies (two GObjects scans) every frame for 6 s; every 100 ms catches the same actors (P2-4).
+            const bool burst = cfg_.purgeEarly && t - gateOpenAt_ < ForeignPurgeTiming{}.burstMs;
+            constexpr uint32_t kEarlyPurgeEveryMs = 100;
+            if (ForeignPurgeDue(cfg_.purgeEarly, info_.phase != uint8_t(MatchPhase::Idle), t - gateOpenAt_, t - lastForeignPurgeAt_) &&
+                (!burst || t - lastForeignPurgeAt_ >= kEarlyPurgeEveryMs)) {
                 lastForeignPurgeAt_ = t;
-                PurgeForeignClient(cfg_.purgeEarly && t - gateOpenAt_ < ForeignPurgeTiming{}.burstMs);
+                PurgeForeignClient(burst);
             }
         }
         RetryOwnRespawn();
@@ -10753,6 +10779,7 @@ private:
         const uint8_t slot = meshPeers_.SlotOfPeer(ev.peer);
         MsgType t;
         if (slot >= kMaxFighters || !PeekType(d, n, t)) { ++meshDropped_; return; }
+        if (t == MsgType::Batch) { BatchMsg b; if (Decode(d, n, b)) for (auto& it : b.items) { NetEvent e = ev; e.data = std::move(it); MeshEvent(e); } else ++meshDropped_; return; }   // rev 57
         CountFrameMsg(t);
         if (t == MsgType::Ping || t == MsgType::Pong) { if (peerPingOn_) MeshPing(ev.peer, slot, d, n); else ++meshDropped_; return; }
         if (!meshOn_ || (t != MsgType::Pose && t != MsgType::Vitals && t != MsgType::InputBatch && t != MsgType::Forward && !MeshDirectType(t))) { ++meshDropped_; return; }
@@ -10771,7 +10798,8 @@ private:
     bool MeshStreamIn(MsgType t, const uint8_t* d, size_t n, uint8_t fromSlot, double arrivalMs) {
         if (t == MsgType::Pose) {
             PoseMsg m; sync::PoseFrame frame;
-            if (!DecodePoseFrame(d, n, m, frame) || !MayStream(fromSlot, m.entity, leases_.holders()) || !ClientStreamGate(m.entity, m.epoch)) return false;
+            if (!DecodePoseEnvelope(d, n, m) || !MayStream(fromSlot, m.entity, leases_.holders()) || !DecodePoseBody(d, m, frame, &poseIds_) ||
+                !ClientStreamGate(m.entity, m.epoch)) return false;
             standIns_.OnPose(m, frame, arrivalMs);
             VitalsMsg v;   // rev 56: the Vitals riding in the pose
             if (PoseVitals(d, n, v)) {
@@ -11066,6 +11094,7 @@ private:
     void ClientReceive(const NetEvent& ev) {
         const uint8_t* d = ev.data.data(); size_t n = ev.data.size();
         MsgType t; PeekType(d, n, t);
+        if (t == MsgType::Batch) { BatchMsg b; if (Decode(d, n, b)) for (auto& it : b.items) { NetEvent e = ev; e.data = std::move(it); ClientReceive(e); } return; }   // rev 57: each item as if it came alone
         CountFrameMsg(t);
         if (!hostBudget_.Allow(t, NowMs())) { BudgetDropped(hostBudget_, t, "client", kHostSlot); return; }   // M3: a hostile host's flood
         switch (t) {
@@ -11170,6 +11199,7 @@ private:
                     standIns_.Forget(dp.entity); severs_.Forget(dp.entity); gore_.Forget(dp.entity); claims_.Forget(dp.entity); fx_.Forget(dp.entity); equip_.Forget(dp.entity);
                     grabs_.Forget(dp.entity); props_.ForgetEntity(dp.entity);
                 }
+                deflectSeen_.Reset(dp.entity);   // a rejoined machine numbers its knocks from 1 again
                 meshDedupe_.Forget(dp.entity);             // a rejoined machine numbers its claims and fx from 1 again
                 if (world_.OnDespawn(dp.entity)) DestroyPuppet(dp.entity);
                 if (dp.entity == world_.myEntity()) ownDeadPending_ = true;   // a respawn follows
@@ -11223,7 +11253,7 @@ private:
             }
             case MsgType::Pose: {
                 PoseMsg m; sync::PoseFrame frame;
-                if (DecodePoseFrame(d, n, m, frame) && m.entity != ClientOwnEntity() && ClientStreamGate(m.entity, m.epoch)) {
+                if (DecodePoseFrame(d, n, m, frame, &poseIds_) && m.entity != ClientOwnEntity() && ClientStreamGate(m.entity, m.epoch)) {
                     standIns_.OnPose(m, frame, ArrivalMs(ev));
                     VitalsMsg v;   // rev 56: the Vitals riding in the pose
                     if (PoseVitals(d, n, v)) {
@@ -11450,8 +11480,7 @@ private:
     sync::DeflectGate deflects_;
     uint64_t inputBatchesTx_ = 0, inputBatchesRx_ = 0, deflectsTx_ = 0;
     combat::ClaimCopyFilter claimCopies_;                // host: combat_copies' second copy of a client's blow
-    std::array<uint16_t, kMaxWillies + 1> deflectSeq_{};
-    std::array<bool, kMaxWillies + 1> deflectSeen_{};
+    sync::DeflectSeen deflectSeen_;
     std::vector<LateOwned> lateOwned_;                   // late_send: what the next widget tick streams
     float lateDt_ = 0;
     bool lateDue_ = false;
@@ -11793,6 +11822,7 @@ private:
     std::array<uint8_t, kMaxWillies + 1> clientLife_{};  // client: the life the host's last Spawn named, per entity
     uint32_t staleLife_ = 0;                             // claims and reports dropped for naming an old body
     uint32_t nextKeepAlive_ = 0, streamsDropped_ = 0, claimsRejected_ = 0;
+    PoseIdentityBook poseIds_;   // rev 57: each fighter's last weapon identity from its pose stream (protocol/hsm_owner.h)
     sync::RemoteGate remoteGate_;                          // the owner's side of RemoteWrite revives
     uint64_t remoteApplied_ = 0, remoteDropped_ = 0;
     sync::TalkGate talkGate_;                              // the host's side of RemoteWrite talk

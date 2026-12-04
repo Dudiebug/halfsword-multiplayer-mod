@@ -130,6 +130,30 @@ static void TestClosedLoopNoOvershoot() {
     CHECK(worst < 2.0);              // overshot by less than 10% of the error
 }
 
+// P2-6: at 240 FPS the 48-state history used to cover 0.2 s, so a pose 300 ms late found no state to compare with. The
+// history now keeps one state per 16 ms (0.77 s), and the correction still converges without overshoot.
+static void TestHighFrameRateHistoryCoversRoundTrip() {
+    Reconciler r;
+    const double dt = 1000.0 / 240.0, delay = 300.0;
+    double x = -20.0, carried = 0, worst = 0;
+    int applied = 0;
+    for (int f = 0; f < 960; ++f) {   // 4 s
+        const double t = 1000.0 + f * dt;
+        r.Record(t, Body(x));
+        CHECK(r.HistorySize() <= kReconcileHistory);
+        if (t - delay >= 1000.0) applied += r.OnAuth(Pose(uint32_t(std::lround(t - delay)), 0.0)).applied ? 1 : 0;
+        carried += r.Step(dt).linUu[size_t(kBonePelvis)].x;
+        x += carried * dt / 1000.0;
+        worst = std::max(worst, x);
+    }
+    CHECK(applied > 100);            // before: none (300 ms is past the 200 ms the ring held)
+    CHECK(std::fabs(x) < 0.5);
+    CHECK(worst < 2.0);
+    Reconciler spaced;               // states closer than kReconcileMinSpacingMs are not kept
+    spaced.Record(1000, Body(0)); spaced.Record(1004, Body(0)); spaced.Record(1010, Body(0)); spaced.Record(1016, Body(0));
+    CHECK(spaced.HistorySize() == 2);
+}
+
 static void TestNetStats() {
     Series s;
     for (int i = 1; i <= 100; ++i) s.Add(1000 + i, double(i));
@@ -186,6 +210,7 @@ int main() {
     TestWeaponAbsent();
     TestSpeedCap();
     TestClosedLoopNoOvershoot();
+    TestHighFrameRateHistoryCoversRoundTrip();
     TestNetStats();
     if (g_fail == 0) std::printf("test_hsm_reconcile: all passed\n");
     return g_fail == 0 ? 0 : 1;

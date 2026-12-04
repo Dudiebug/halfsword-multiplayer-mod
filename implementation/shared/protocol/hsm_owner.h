@@ -147,16 +147,41 @@ inline bool PoseVitals(const uint8_t* d, size_t n, VitalsMsg& v) {
     return n > end && Decode(d + end, n - end, v);
 }
 
+// Rev 57: a pose frame carries each weapon's identity (class, object id, blade) only on a change and every half second
+// (sync/hsm_pose_codec.h PoseIdentitySender), so a receiver keeps the last one of every stream. One cache per fighter,
+// forgotten when its lease epoch changes (another machine simulates it then and starts its own sequence).
+class PoseIdentityBook {
+public:
+    sync::PoseIdentityCache* For(uint8_t entity, uint8_t epoch) {
+        if (entity == 0 || entity > kMaxWillies) return nullptr;
+        Entry& e = e_[entity];
+        if (!e.used || e.epoch != epoch) { e = Entry{}; e.used = true; e.epoch = epoch; }
+        return &e.cache;
+    }
+    void Forget(uint8_t entity) { if (entity >= 1 && entity <= kMaxWillies) e_[entity] = Entry{}; }
+    void Clear() { for (Entry& e : e_) e = Entry{}; }
+private:
+    struct Entry { bool used = false; uint8_t epoch = 0; sync::PoseIdentityCache cache; };
+    std::array<Entry, kMaxWillies + 1> e_{};
+};
+
 // Complete validation and decoding directly from the received bytes, with no payload allocation. The same path
 // is used for host relays, direct mesh traffic and detour payloads; callers still check sender/lease/epoch.
-inline bool DecodePoseFrame(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame& frame) {
-    return DecodePoseEnvelope(d, n, m) && sync::DecodePose(d + kPoseMsgHeaderBytes, PosePayloadLen(d), frame);
+// book: the receiving machine's identity caches (null: a frame without identity decodes unidentified).
+inline bool DecodePoseFrame(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame& frame, PoseIdentityBook* book = nullptr) {
+    if (!DecodePoseEnvelope(d, n, m)) return false;
+    return sync::DecodePose(d + kPoseMsgHeaderBytes, PosePayloadLen(d), frame, book ? book->For(m.entity, m.epoch) : nullptr);
+}
+// The two steps apart, for a receiver that checks who may stream that fighter before a frame touches its identity cache:
+// DecodePoseEnvelope, the checks, then this on the same bytes and the envelope it filled.
+inline bool DecodePoseBody(const uint8_t* d, const PoseMsg& m, sync::PoseFrame& frame, PoseIdentityBook* book) {
+    return sync::DecodePose(d + kPoseMsgHeaderBytes, PosePayloadLen(d), frame, book ? book->For(m.entity, m.epoch) : nullptr);
 }
 
 // Owning protocol API: retain the exact payload for callers which need to re-encode it. Never copy invalid data.
-inline bool Decode(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame* frame = nullptr) {
+inline bool Decode(const uint8_t* d, size_t n, PoseMsg& m, sync::PoseFrame* frame = nullptr, PoseIdentityBook* book = nullptr) {
     sync::PoseFrame scratch;
-    if (!DecodePoseFrame(d, n, m, frame ? *frame : scratch)) return false;
+    if (!DecodePoseFrame(d, n, m, frame ? *frame : scratch, book)) return false;
     m.pose.assign(d + kPoseMsgHeaderBytes, d + kPoseMsgHeaderBytes + PosePayloadLen(d));
     return true;
 }

@@ -321,7 +321,7 @@ public:
             state_.ConfirmSnap();   // the pelvis is on its target now: any running error clock starts over
             state_.StartRamp(nowMs);
         }
-        if (useAcc_) aim_.Observe(target, static_cast<double>(s.info.playTsMs), s.info.cut, s.info.stale);
+        if (useAcc_) aim_.Observe(target, s.info.playTsExactMs, s.info.cut, s.info.stale);
         s.cmd = ServoFighter(body, target, aim_, s.info.stale, ClampDt(nextDtS, params_), state_.Effective(nowMs, params_));
         lastCmd_ = s.cmd;
         return s;
@@ -381,7 +381,7 @@ public:
 
     // Encodes `f` and hands it to the link at local time nowMs. False if the link lost or refused it.
     bool Send(const PoseFrame& f, double nowMs) {
-        EncodePoseInto(f, buf_);
+        EncodePoseInto(f, buf_, &ids_);   // as the owner streams it: weapon identities on change and keyframes
         ++stats_.encoded;
         PosePacket p;
         p.size = static_cast<uint16_t>(std::min(buf_.size(), p.bytes.size()));
@@ -394,7 +394,7 @@ public:
         PosePacket p;
         while (link_.Receive(nowMs, p)) {
             PoseFrame f;
-            if (!DecodePose(p.bytes.data(), p.size, f)) { ++stats_.decodeFailed; continue; }
+            if (!DecodePose(p.bytes.data(), p.size, f, &cache_)) { ++stats_.decodeFailed; continue; }
             if (player_.Push(f, static_cast<int64_t>(std::llround(nowMs)))) ++stats_.pushed;
             else ++stats_.rejected;
         }
@@ -409,6 +409,8 @@ private:
     PosePlayer player_;
     PosePipeStats stats_{};
     std::vector<uint8_t> buf_;
+    PoseIdentitySender ids_;
+    PoseIdentityCache cache_;
 };
 
 }  // namespace hsm::sync

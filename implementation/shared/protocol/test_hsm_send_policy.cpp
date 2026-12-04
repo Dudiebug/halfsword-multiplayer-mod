@@ -30,6 +30,24 @@ static void TestStreamsFlush() {
         CHECK(Flushes(t, false));
 }
 
+static bool Coalesces(MsgType t, bool reliable) {
+    Writer w;
+    w.header(t);
+    return SendCoalesces(w.buf.data(), w.buf.size(), reliable);
+}
+
+static void TestCoalescing() {
+    for (MsgType t : {MsgType::Pose, MsgType::Vitals, MsgType::BodyState, MsgType::GrabState, MsgType::Input, MsgType::InputBatch,
+                      MsgType::RelayInput})
+        CHECK(Coalesces(t, false) && !Coalesces(t, true));
+    // A blow's unreliable copy, a knock and the pings leave at once; reliable traffic is never held.
+    for (MsgType t : {MsgType::HitClaim, MsgType::RemoteWrite, MsgType::Ping, MsgType::Pong, MsgType::Voice, MsgType::SeverClaim})
+        CHECK(!Coalesces(t, false) && !Coalesces(t, true));
+    const std::vector<uint8_t> bad{0, 0, 0, 0};
+    CHECK(!SendCoalesces(bad.data(), bad.size(), false));
+    CHECK(!SendCoalesces(nullptr, 0, false));
+}
+
 static void TestMalformed() {
     const std::vector<uint8_t> bad{0, 0, 0, 0};
     CHECK(!SendFlushes(bad.data(), bad.size(), true));
@@ -42,6 +60,7 @@ int main() {
     TestOtherReliableBatches();
     TestStreamsFlush();
     TestMalformed();
+    TestCoalescing();
     if (g_fail) { std::printf("test_hsm_send_policy: %d failures\n", g_fail); return 1; }
     std::printf("test_hsm_send_policy: ok\n");
     return 0;

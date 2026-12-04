@@ -23,7 +23,7 @@
 namespace hsm::voice {
 
 constexpr uint32_t kSampleRate = 24000;              // Steam decompresses to this; waveOut plays it (stereo)
-constexpr size_t kMaxSpeakers = 20;                  // indexed by entity (fighters 1..9; 0 unused); room to spare
+constexpr size_t kMaxSpeakers = 21;                  // indexed by entity: 0 is HEAR MYSELF, fighters 1..20 (== kMaxFighters; the test asserts it)
 constexpr uint32_t kPrebufferMs = 80;                // a speaker starts playing once this much is queued
 constexpr uint32_t kMaxQueueMs = 500;                // older audio is dropped beyond this (a stalled link catches up)
 
@@ -204,6 +204,7 @@ private:
 class Mixer {
 public:
     static constexpr size_t kPrebuffer = size_t(kSampleRate) * kPrebufferMs / 1000;
+    static constexpr size_t kFadeSamples = 48;   // 2 ms
     static constexpr size_t kMaxQueue = size_t(kSampleRate) * kMaxQueueMs / 1000;
 
     void Push(size_t speaker, const int16_t* pcm, size_t n) {
@@ -217,7 +218,8 @@ public:
 
     // Fills frames stereo samples (interleaved L R). Each speaker's gain moves linearly to its target over the buffer.
     void Mix(int16_t* out, size_t frames) {
-        std::vector<float> acc(frames * 2, 0.f);
+        acc_.assign(frames * 2, 0.f);   // member buffer: no allocation once it has reached the buffer size
+        std::vector<float>& acc = acc_;
         for (Ch& c : ch_) {
             if (!c.playing && c.q.size() >= kPrebuffer) c.playing = true;
             if (!c.playing) continue;
@@ -226,7 +228,10 @@ public:
                 const float t = frames > 1 ? float(i) / float(frames - 1) : 1.f;
                 const float gl = c.cur.left + (c.target.left - c.cur.left) * t, gr = c.cur.right + (c.target.right - c.cur.right) * t;
                 const float s = float(c.q[i]);
-                acc[2 * i] += s * gl; acc[2 * i + 1] += s * gr;
+                // The queue runs dry inside this buffer: ramp the last few samples down instead of cutting at full level.
+                const size_t left = c.q.size() <= frames ? c.q.size() - i : kFadeSamples + 1;
+                const float f = left > kFadeSamples ? 1.f : float(left - 1) / float(kFadeSamples);
+                acc[2 * i] += s * gl * f; acc[2 * i + 1] += s * gr * f;
             }
             c.q.erase(c.q.begin(), c.q.begin() + long(n));
             c.cur = c.target;
@@ -242,6 +247,7 @@ public:
 private:
     struct Ch { std::deque<int16_t> q; Gains cur, target; bool playing = false; };
     std::array<Ch, kMaxSpeakers> ch_{};
+    std::vector<float> acc_;
     float volume_ = 1.f;
     uint64_t dropped_ = 0;
 };

@@ -22,8 +22,6 @@ static bool NearV3(const V3& a, const V3& b, double tol = 1e-6) {
     return Near(a.x, b.x, tol) && Near(a.y, b.y, tol) && Near(a.z, b.z, tol);
 }
 static bool EqV3(const V3& a, const V3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
-static bool EqQ4(const Q4& a, const Q4& b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
-static bool EqXform(const Xform& a, const Xform& b) { return EqV3(a.pos, b.pos) && EqQ4(a.rot, b.rot) && EqV3(a.scale, b.scale); }
 
 // Test-local quaternion helpers (independent of the library's internals) for building fixtures.
 static Q4 TQMul(const Q4& a, const Q4& b) {
@@ -528,23 +526,40 @@ static HitClaim RandClaim(std::mt19937& rng) {
         c.propId = rng() % 2 ? hsm::MakeLevelPropId(uint16_t(rng())) : hsm::MakeDropPropId(uint8_t(1 + rng() % 16), uint8_t(rng() % 2), uint8_t(rng()), uint32_t(rng()));
         c.propVelocity = RandV3(rng);
         c.source = StrikeSource::Body;
+    } else if (rng() % 4 == 0) {   // a lodged blade or bolt
+        c.striker = StrikerKind::Stuck;
+        c.source = StrikeSource(1 + rng() % 3);
+        c.rawDamage = 1 + std::fabs(RandFinite(rng)) * 1000.0;
+        c.cuttingPower = std::fabs(RandFinite(rng)) * 0.1;
+        if (c.hitBone.empty()) c.hitBone = "b";
     }
+    c.victimLife = uint8_t(rng());
+    if (rng() % 3 == 0) c.armorPiece = RandStr(rng, kMaxClaimString);   // empty: none
+    if (rng() % 2) { c.victimViewTsMs = uint32_t(rng()) | 1u; c.worldLocation = RandV3(rng); }
     return c;
 }
+// Numbers cross the wire as binary32 (rev 57): equal when they round to the same float.
+static bool F32Eq(double a, double b) { return float(a) == float(b); }
+static bool V3F32Eq(const V3& a, const V3& b) { return F32Eq(a.x, b.x) && F32Eq(a.y, b.y) && F32Eq(a.z, b.z); }
 static bool ClaimEq(const HitClaim& a, const HitClaim& b) {
     return a.claimId == b.claimId && a.attacker == b.attacker && a.victim == b.victim &&
            a.attackerTsMs == b.attackerTsMs && a.hitBone == b.hitBone &&
-           EqV3(a.location, b.location) && EqV3(a.normal, b.normal) &&
-           EqV3(a.hitVelocity, b.hitVelocity) && EqV3(a.hitImpulse, b.hitImpulse) &&
-           a.cuttingPower == b.cuttingPower && a.stabRate == b.stabRate && a.rigidity == b.rigidity &&
-           a.kickPower == b.kickPower && a.drawCut == b.drawCut &&
+           V3F32Eq(a.location, b.location) && V3F32Eq(a.normal, b.normal) &&
+           V3F32Eq(a.hitVelocity, b.hitVelocity) && V3F32Eq(a.hitImpulse, b.hitImpulse) &&
+           F32Eq(a.cuttingPower, b.cuttingPower) && F32Eq(a.stabRate, b.stabRate) && F32Eq(a.rigidity, b.rigidity) &&
+           F32Eq(a.kickPower, b.kickPower) && F32Eq(a.drawCut, b.drawCut) &&
            a.bluntDestruction == b.bluntDestruction &&
            a.lowerThreshold == b.lowerThreshold && a.damageParentBone == b.damageParentBone &&
            a.extraHighVelocity == b.extraHighVelocity && a.source == b.source &&
            a.strikeComponent == b.strikeComponent && a.strikeBone == b.strikeBone &&
-           a.hasHitBox == b.hasHitBox && EqXform(a.hitBoxLocal, b.hitBoxLocal) &&
-           EqV3(a.hitBoxExtent, b.hitBoxExtent) && a.striker == b.striker && a.propId == b.propId &&
-           EqV3(a.propVelocity, b.propVelocity) && a.rawDamage == b.rawDamage;
+           a.hasHitBox == b.hasHitBox &&
+           (!a.hasHitBox || (V3F32Eq(a.hitBoxLocal.pos, b.hitBoxLocal.pos) && F32Eq(a.hitBoxLocal.rot.x, b.hitBoxLocal.rot.x) &&
+                             F32Eq(a.hitBoxLocal.rot.y, b.hitBoxLocal.rot.y) && F32Eq(a.hitBoxLocal.rot.z, b.hitBoxLocal.rot.z) &&
+                             F32Eq(a.hitBoxLocal.rot.w, b.hitBoxLocal.rot.w) && V3F32Eq(a.hitBoxLocal.scale, b.hitBoxLocal.scale) &&
+                             V3F32Eq(a.hitBoxExtent, b.hitBoxExtent))) &&
+           a.striker == b.striker && a.propId == b.propId &&
+           V3F32Eq(a.propVelocity, b.propVelocity) && F32Eq(a.rawDamage, b.rawDamage) &&
+           a.armorPiece == b.armorPiece && a.victimLife == b.victimLife && a.victimViewTsMs == b.victimViewTsMs && V3F32Eq(a.worldLocation, b.worldLocation);
 }
 
 static void TestSerializationRoundTrip() {
@@ -581,11 +596,10 @@ static void TestHostileDecode() {
 
     hsm::Writer w0;
     PutClaim(w0, ref);
-    // Fixed wire layout for these string lengths: 10 (header) + 2 (hitBone) + 4*24 (vectors) +
-    // 5*8 (doubles) + 4 (bluntDestruction) + 4 (bools+source) + 2 (strikeComponent) + 1 (strikeBone)
-    // + 1 (hasHitBox) + 80 (hitBoxLocal) + 24 (hitBoxExtent) + 1 (striker) + 8 (propId) + 24 (propVelocity) + 1 (victimLife, rev 19) + 8 (rawDamage, rev 25)
-    // + 4 (victimViewTsMs, rev 42) + 24 (worldLocation, rev 42) = 334.
-    CHECK(w0.buf.size() == 334);
+    // Fixed wire layout for these string lengths (rev 57): 10 (header) + 2 (hitBone) + 1 (kinds) + 1 (flags) + 4*12 (vectors)
+    // + 5*4 (floats) + 4 (bluntDestruction) + 2 (strikeComponent) + 1 (strikeBone) + 1 (victimLife) = 90; the Hit Box,
+    // Prop, rawDamage and view blocks are not there (rev 56: 334 bytes).
+    CHECK(w0.buf.size() == 90);
 
     {
         HitClaim back;
@@ -608,93 +622,81 @@ static void TestHostileDecode() {
         HitClaim tmp;
         CHECK(!GetClaim(r, tmp));
     }
-    // NaN injection into cuttingPower (offset 108, 8 bytes).
-    {
-        std::vector<uint8_t> buf = w0.buf;
-        uint64_t nanBits = 0x7FF8000000000000ull;
-        std::memcpy(buf.data() + 108, &nanBits, 8);
+    auto bad = [&](const std::vector<uint8_t>& buf) {
         hsm::Reader r(buf.data(), buf.size());
         HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
+        return !GetClaim(r, tmp);
+    };
+    auto put32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) { std::memcpy(buf.data() + off, &v, 4); };
+    constexpr size_t kKinds = 12, kFlags = 13, kCut = 62, kCompLen = 86;
+    constexpr uint32_t kNaN = 0x7FC00000u, kInf = 0x7F800000u;
+    { std::vector<uint8_t> b = w0.buf; put32(b, kCut, kNaN); CHECK(bad(b)); }                  // NaN in cuttingPower
+    { std::vector<uint8_t> b = w0.buf; put32(b, kCut, kInf); CHECK(bad(b)); }                  // infinity in the same field
+    { std::vector<uint8_t> b = w0.buf; put32(b, kCut, 0xFF800000u); CHECK(bad(b)); }           // -infinity
+    { std::vector<uint8_t> b = w0.buf; put32(b, 14, kNaN); CHECK(bad(b)); }                    // location.x
+    { std::vector<uint8_t> b = w0.buf; b[10] = 200; CHECK(bad(b)); }                           // hitBone's length beyond kMaxClaimString
+    { std::vector<uint8_t> b = w0.buf; b[kCompLen] = 255; CHECK(bad(b)); }                     // strikeComponent's
+    { std::vector<uint8_t> b = w0.buf; b[kKinds] = uint8_t(b[kKinds] | 12); CHECK(bad(b)); }   // StrikerKind 3
+    { std::vector<uint8_t> b = w0.buf; b[kKinds] = uint8_t(b[kKinds] | 0x10); CHECK(bad(b)); } // a reserved kinds bit
+    { std::vector<uint8_t> b = w0.buf; b[kKinds] = uint8_t(b[kKinds] | 0x80); CHECK(bad(b)); }
+    { std::vector<uint8_t> b = w0.buf; b[kFlags] = uint8_t(b[kFlags] | 0x80); CHECK(bad(b)); } // a reserved flags bit
+    { std::vector<uint8_t> b = w0.buf; b[kFlags] = uint8_t(b[kFlags] | 0x40); CHECK(bad(b)); }
+    { std::vector<uint8_t> b = w0.buf; b[kFlags] = uint8_t(b[kFlags] | kClaimFlagPiece); CHECK(bad(b)); }   // a piece flagged but missing
+    { std::vector<uint8_t> b = w0.buf; b[kFlags] = uint8_t(b[kFlags] | kClaimFlagHitBox); CHECK(bad(b)); }   // a block flagged but missing
+    { std::vector<uint8_t> b = w0.buf; b[kFlags] = uint8_t(b[kFlags] | kClaimFlagView); CHECK(bad(b)); }
+    { std::vector<uint8_t> b = w0.buf; b[kKinds] = 4; CHECK(bad(b)); }                          // Prop striker without its block (and from a hand)
+    { std::vector<uint8_t> b = w0.buf; b[kKinds] = uint8_t((b[kKinds] & ~3) | 8); CHECK(bad(b)); }   // Stuck without rawDamage
+    { std::vector<uint8_t> b = w0.buf; b[kKinds] = 3; CHECK(bad(b)); }                         // Ammo on a plain claim
+    // A Hit Box block: round trips, and a NaN in its quaternion (pos 90..101, rot 102..117) is refused.
+    {
+        HitClaim hb = ref;
+        hb.hasHitBox = true; hb.hitBoxLocal.pos = {1, 2, 3}; hb.hitBoxLocal.rot = {0, 0, 0, 1}; hb.hitBoxLocal.scale = {1, 1, 1};
+        hb.hitBoxExtent = {5, 6, 7};
+        hsm::Writer w; PutClaim(w, hb);
+        CHECK(w.buf.size() == 90 + 12 + 16 + 12 + 12);
+        HitClaim back; hsm::Reader r(w.buf.data(), w.buf.size());
+        CHECK(GetClaim(r, back) && ClaimEq(hb, back));
+        std::vector<uint8_t> b = w.buf; put32(b, 102, kNaN); CHECK(bad(b));
+        for (size_t n = 0; n < w.buf.size(); ++n) { hsm::Reader rt(w.buf.data(), n); HitClaim t; CHECK(!GetClaim(rt, t)); }
     }
-    // Infinity injection into the same field.
+    // A view block: only when the claim has one.
     {
-        std::vector<uint8_t> buf = w0.buf;
-        uint64_t infBits = 0x7FF0000000000000ull;
-        std::memcpy(buf.data() + 108, &infBits, 8);
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
+        HitClaim v = ref; v.victimViewTsMs = 1234; v.worldLocation = {10, 20, 30};
+        hsm::Writer w; PutClaim(w, v);
+        CHECK(w.buf.size() == 90 + 4 + 12);
+        HitClaim back; hsm::Reader r(w.buf.data(), w.buf.size());
+        CHECK(GetClaim(r, back) && back.victimViewTsMs == 1234 && back.worldLocation.z == 30);
+        HitClaim onlyLoc = ref; onlyLoc.worldLocation = {0, 0, 5};   // a contact point alone still travels
+        hsm::Writer w2; PutClaim(w2, onlyLoc);
+        hsm::Reader r2(w2.buf.data(), w2.buf.size());
+        CHECK(GetClaim(r2, back) && back.victimViewTsMs == 0 && back.worldLocation.z == 5);
     }
-    // NaN injection into a hit-box quaternion component (hitBoxLocal.rot starts at offset 184).
+    // An armour piece (rev 57): a name after the other blocks; a flagged empty name, a long one, and truncations are refused.
     {
-        std::vector<uint8_t> buf = w0.buf;
-        uint64_t nanBits = 0x7FF8000000000000ull;
-        std::memcpy(buf.data() + 184, &nanBits, 8);
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
+        HitClaim pc = ref; pc.armorPiece = "NODE_AddStaticMeshComponent-50_1";
+        hsm::Writer w; PutClaim(w, pc);
+        CHECK(w.buf.size() == 90 + 1 + pc.armorPiece.size());
+        HitClaim back; hsm::Reader r(w.buf.data(), w.buf.size());
+        CHECK(GetClaim(r, back) && back.armorPiece == pc.armorPiece && ClaimEq(pc, back));
+        for (size_t n = 0; n < w.buf.size(); ++n) { hsm::Reader rt(w.buf.data(), n); HitClaim t; CHECK(!GetClaim(rt, t)); }
+        std::vector<uint8_t> b = w.buf; b[90] = 0; b.resize(91); CHECK(bad(b));                  // flagged, nameless
+        b = w.buf; b[90] = 200; CHECK(bad(b));                                                  // longer than kMaxClaimString
+        HitClaim both = pc; both.victimViewTsMs = 77; both.worldLocation = {1, 2, 3}; both.hasHitBox = true;
+        hsm::Writer w2; PutClaim(w2, both);
+        hsm::Reader r2(w2.buf.data(), w2.buf.size());
+        CHECK(GetClaim(r2, back) && ClaimEq(both, back));                                       // with every other block
+        HitClaim plain = ref; hsm::Writer w3; PutClaim(w3, plain);
+        hsm::Reader r3(w3.buf.data(), w3.buf.size());
+        CHECK(GetClaim(r3, back) && back.armorPiece.empty());                                   // none by default: 90 bytes
     }
-    // Overlong string: hitBone's length byte (offset 10) set beyond kMaxClaimString.
+    // binary32 precision: a bone-local contact keeps 1e-7 relative; a claim far past binary32 clamps, never turns infinite.
     {
-        std::vector<uint8_t> buf = w0.buf;
-        buf[10] = 200;
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
-    }
-    // Overlong string: strikeComponent's length byte (offset 156).
-    {
-        std::vector<uint8_t> buf = w0.buf;
-        buf[156] = 255;
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
-    }
-    // Bad enum: source byte (offset 155) set to an undefined StrikeSource value.
-    {
-        std::vector<uint8_t> buf = w0.buf;
-        buf[155] = 3;
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
-    }
-    // Bad bool: lowerThreshold byte (offset 152) set to something other than 0/1.
-    {
-        std::vector<uint8_t> buf = w0.buf;
-        buf[152] = 2;
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
-    }
-    // Bad bool: hasHitBox byte (offset 159).
-    {
-        std::vector<uint8_t> buf = w0.buf;
-        buf[159] = 42;
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
-    }
-    // Bad enum: striker byte (offset 264) set to an undefined StrikerKind value.
-    {
-        std::vector<uint8_t> buf = w0.buf;
-        buf[264] = 3;
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
-    }
-    // A fighter's claim names no prop: a prop id (offset 265) or a prop velocity (offset 273) on one is garbage.
-    {
-        std::vector<uint8_t> buf = w0.buf;
-        buf[265] = 1;
-        hsm::Reader r(buf.data(), buf.size());
-        HitClaim tmp;
-        CHECK(!GetClaim(r, tmp));
-        buf = w0.buf;
-        const double one = 1.0;
-        std::memcpy(buf.data() + 273 + 16, &one, 8);   // propVelocity.z
-        hsm::Reader r2(buf.data(), buf.size());
-        CHECK(!GetClaim(r2, tmp));
+        HitClaim p = ref; p.location = {123.456789, -0.000123, 1e5}; p.cuttingPower = 1e300; p.rigidity = -1e300;
+        hsm::Writer w; PutClaim(w, p);
+        HitClaim back; hsm::Reader r(w.buf.data(), w.buf.size());
+        CHECK(GetClaim(r, back));
+        CHECK(std::fabs(back.location.x - 123.456789) < 1e-4 && std::fabs(back.location.z - 1e5) < 0.01);
+        CHECK(back.cuttingPower > 3e38 && std::isfinite(back.cuttingPower) && back.rigidity < -3e38);
     }
 
     // Purely random bytes, random lengths: must never crash (ASan/UBSan aborts the test on a real
@@ -771,9 +773,8 @@ static void TestPropClaimDecode() {
     m = ref; m.source = StrikeSource::WeaponRight;  CHECK(!roundTrips(m, back));   // no hand holds a thrown prop
     m = ref; m.source = StrikeSource::WeaponLeft;   CHECK(!roundTrips(m, back));
     m = ref; m.propVelocity = {0, 0, 0};            CHECK(roundTrips(m, back));    // a prop at rest still strikes
-    m = ref; m.striker = StrikerKind::Fighter;      CHECK(!roundTrips(m, back));   // a fighter's claim names no prop
-    m.propId = 0;                                   CHECK(!roundTrips(m, back));   // ... nor a prop velocity
-    m.propVelocity = {0, 0, 0};                     CHECK(roundTrips(m, back));
+    m = ref; m.striker = StrikerKind::Fighter;      CHECK(roundTrips(m, back) && back.propId == 0 && back.propVelocity.x == 0);   // a fighter's claim sends no prop block
+    m.source = StrikeSource::Body;                  CHECK(roundTrips(m, back) && back.striker == StrikerKind::Fighter);
     hsm::Writer w;
     PutClaim(w, ref);
     for (size_t n = 0; n < w.buf.size(); ++n) {   // every truncation fails
@@ -781,8 +782,8 @@ static void TestPropClaimDecode() {
         CHECK(!GetClaim(r, back));
     }
     std::vector<uint8_t> buf = w.buf;
-    const uint64_t nanBits = 0x7FF8000000000000ull;
-    std::memcpy(buf.data() + buf.size() - 61, &nanBits, 8);   // propVelocity.x (victimLife, rawDamage, victimViewTsMs and worldLocation follow)
+    const uint32_t nan32 = 0x7FC00000u;
+    std::memcpy(buf.data() + buf.size() - 12, &nan32, 4);   // propVelocity.x, the last field of a prop claim without a view block
     hsm::Reader r(buf.data(), buf.size());
     CHECK(!GetClaim(r, back));
 }
@@ -817,6 +818,7 @@ static void TestStuckClaimDecode() {
     m = ref; m.rawDamage = 0;                                CHECK(!roundTrips(m, back));             // nothing to apply
     m = ref; m.rawDamage = -1;                               CHECK(!roundTrips(m, back));
     m = ref; m.rawDamage = kMaxStuckRawDamage * 1.001;       CHECK(!roundTrips(m, back));
+    m = ref; m.rawDamage = std::nextafter(kMaxStuckRawDamage, 0.0); CHECK(roundTrips(m, back) && back.rawDamage <= kMaxStuckRawDamage);   // binary32 never rounds it past the bound
     m = ref; m.rawDamage = std::numeric_limits<double>::infinity();  CHECK(!roundTrips(m, back));
     m = ref; m.rawDamage = std::nan("");                     CHECK(!roundTrips(m, back));
     m = ref; m.cuttingPower = -0.5;                          CHECK(!roundTrips(m, back));
@@ -827,12 +829,11 @@ static void TestStuckClaimDecode() {
     m = PropRef(); m.source = StrikeSource::Ammo;            CHECK(!roundTrips(m, back));
     m = ref; m.source = StrikeSource::Body;                  CHECK(!roundTrips(m, back));             // a blade is in a hand
     m = ref; m.hitBone = "";                                 CHECK(!roundTrips(m, back));             // it names a bone
-    m = ref; m.propId = hsm::MakeLevelPropId(14);            CHECK(!roundTrips(m, back));             // and no prop
-    m = ref; m.propVelocity = {0, 0, 1};                     CHECK(!roundTrips(m, back));
+    m = ref; m.propId = hsm::MakeLevelPropId(14);            CHECK(roundTrips(m, back) && back.propId == 0);   // names no prop: none is sent
+    m = ref; m.propVelocity = {0, 0, 1};                     CHECK(roundTrips(m, back) && back.propVelocity.z == 0);
     // Negative controls: a damage on any other kind of claim is garbage; so is a stuck kind with the byte flipped back.
-    m = ref; m.striker = StrikerKind::Fighter;               CHECK(!roundTrips(m, back));
-    m.rawDamage = 0;                                         CHECK(roundTrips(m, back));              // the plain claim it was
-    m = PropRef(); m.rawDamage = 5;                          CHECK(!roundTrips(m, back));
+    m = ref; m.striker = StrikerKind::Fighter;               CHECK(roundTrips(m, back) && back.rawDamage == 0);   // a damage on any other claim is not sent
+    m = PropRef(); m.rawDamage = 5;                          CHECK(roundTrips(m, back) && back.rawDamage == 0);
     // Truncation and trailing bytes.
     hsm::Writer w;
     PutClaim(w, ref);
@@ -841,8 +842,8 @@ static void TestStuckClaimDecode() {
         CHECK(!GetClaim(r, back));
     }
     std::vector<uint8_t> buf = w.buf;
-    const uint64_t nanBits = 0x7FF8000000000000ull;
-    std::memcpy(buf.data() + buf.size() - 8, &nanBits, 8);   // rawDamage is the last field
+    const uint32_t nan32 = 0x7FC00000u;
+    std::memcpy(buf.data() + buf.size() - 4, &nan32, 4);   // rawDamage is the last field
     hsm::Reader r(buf.data(), buf.size());
     CHECK(!GetClaim(r, back));
     buf = w.buf;

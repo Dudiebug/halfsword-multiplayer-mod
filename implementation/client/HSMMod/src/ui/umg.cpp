@@ -103,6 +103,18 @@ const ColorLayout& SlateColors() {
     return layout;
 }
 
+// A kept font replays its FontObject pointer on every SetFont; the font asset can be freed by a level change meanwhile. A
+// FontObject that is not a live object any more is replaced by null (the engine's own default font) in this copy.
+void ClearDeadFontObject(std::vector<uint8_t>& font) {
+    const FontLayout& l = Fonts();
+    if (!l.face || l.fontObject + sizeof(UObject*) > font.size()) return;
+    UObject* face = nullptr;
+    std::memcpy(&face, font.data() + l.fontObject, sizeof face);
+    if (!face || (InObjectArray(face) && !IsGarbage(face))) return;
+    face = nullptr;
+    std::memcpy(font.data() + l.fontObject, &face, sizeof face);
+}
+
 // A TextBlock's FSlateFontInfo as raw bytes, for SetFont on another block (the engine copies it into the new widget; a
 // struct holding a TSharedPtr is never memcpy'd into a widget's own field).
 bool ReadFont(UObject* textBlock, std::vector<uint8_t>& out) {
@@ -110,6 +122,7 @@ bool ReadFont(UObject* textBlock, std::vector<uint8_t>& out) {
     FProperty* p = font ? FindProperty(ClassOf(textBlock), "Font") : nullptr;
     if (!p || PropertySize(p) <= 0) return false;
     out.assign(static_cast<uint8_t*>(font), static_cast<uint8_t*>(font) + PropertySize(p));
+    ClearDeadFontObject(out);
     return true;
 }
 
@@ -310,6 +323,7 @@ void Text::Font(float size, int32_t outline, Rgba outlineColor) {
     if (!font_.empty()) {
         const FontLayout& layout = Fonts();
         std::vector<uint8_t> f = font_;
+        ClearDeadFontObject(f);
         patched = layout.ok && layout.end <= f.size();
         if (patched) {
             if (size > 0) std::memcpy(f.data() + layout.size, &size, sizeof size);
@@ -528,6 +542,7 @@ template <class W> W Kit::Made(UObject* o) const {
 Text Kit::MakeText() {
     Text t = Made<Text>(Spawn(WidgetClass(kTextBlockClass)));
     if (t && !font_.empty()) {
+        ClearDeadFontObject(font_);   // the kit's copy is what every new block replays
         t.font_ = font_;
         Call c(t.w_, "SetFont");   // the copied font as it is, until Font() patches it
         FProperty* p = c.function() ? FindProperty(c.function(), "InFontInfo") : nullptr;
@@ -705,10 +720,11 @@ UObject* GameAsset(const char* name, const char* cls) {
     struct Entry { UObject* o = nullptr; int32_t index = -1; ULONGLONG next = 0; };
     static std::unordered_map<std::string, Entry> cache;
     Entry& e = cache[std::string(cls) + "/" + name];
-    if (e.o && ObjectAt(e.index) == e.o) return e.o;
+    if (e.o && ObjectAt(e.index) == e.o && !IsGarbage(e.o)) return e.o;
     const ULONGLONG now = GetTickCount64();
     if (now < e.next) return nullptr;
     e.o = FindObject(name, cls);
+    if (e.o && IsGarbage(e.o)) e.o = nullptr;   // destroyed, not yet freed: not an asset to hand out
     e.index = e.o ? ObjectIndex(e.o) : -1;
     if (!e.o) e.next = now + 2000;
     return e.o;

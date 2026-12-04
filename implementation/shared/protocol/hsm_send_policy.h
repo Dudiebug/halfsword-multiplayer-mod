@@ -24,4 +24,21 @@ inline bool SendFlushes(const uint8_t* d, size_t n, bool reliable) {
     }
 }
 
+
+// P1-1 phase A (net coalesce_sends): the unreliable streams that wait for the end of the tick instead of leaving as a datagram
+// each. The transport queues them without NoNagle and the tick's last one per peer goes with NoNagle (SteamTransport::FlushSends),
+// which sends everything queued for that peer in one packet. Everything else keeps SendFlushes: a blow's unreliable copy, a
+// knock and the pings (a Pong held to the tick's end would read as round trip) go now.
+inline bool SendCoalesces(const uint8_t* d, size_t n, bool reliable) {
+    MsgType t;
+    if (reliable || !PeekType(d, n, t)) return false;
+    switch (t) {
+        case MsgType::Pose: case MsgType::Vitals: case MsgType::BodyState: case MsgType::GrabState: case MsgType::Input:
+        case MsgType::InputBatch: case MsgType::RelayInput:
+            return true;
+        default: break;
+    }
+    return false;
+}
+
 }  // namespace hsm

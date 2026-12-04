@@ -6,6 +6,7 @@
 #include "util/hsm_validate.h"
 #include "log.h"
 #include "ue/script_hook.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -181,7 +182,8 @@ bool Claims::OnDealComplexDamage(ScriptCall& c) {
     const bool isProp = comp && env_.prop && env_.propActor && env_.prop(OuterOf(comp), prop);
     UObject* striker = comp && !isProp ? adapter_->FighterOf(OuterOf(comp)) : nullptr;
     if (const uint8_t victim = standIns_->EntityOf(self)) {
-        pending_ = {};
+        // A claim still waiting for this stand-in's own run of an earlier blow is stale (that run never returned here).
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [self](const Pending& p) { return p.standIn == self; }), pending_.end());
         Strike* audit = AuditStrike(comp);
         if (audit) ++audit->contacts;
         uint8_t attacker = striker ? env_.ownedEntity(striker) : 0;
@@ -233,12 +235,13 @@ bool Claims::OnDealComplexDamage(ScriptCall& c) {
         }
         if (!isProp) CapHitSpeed(c, comp, attacker, victim);
         MakeClaim(c, self, victim, attacker, striker, comp, isProp ? &prop : nullptr);
+        const bool made = !pending_.empty() && pending_.back().standIn == self;   // MakeClaim pushed it (the stale ones are gone above)
         if (audit) {
-            if (pending_.standIn) pending_.audit = AuditKey(comp);
+            if (made) pending_.back().audit = AuditKey(comp);
             else ++audit->noClaim;
         }
         // The body leaves its outputs alone when it returns early (Damage Out read ~1e32): they start at zero.
-        if (pending_.standIn) c.ZeroOutputs();
+        if (made) c.ZeroOutputs();
         return false;
     }
     if (isProp && env_.ownedEntity(self) && combat::DecidePropContact(true, prop.streamedHere) == combat::PropContact::Block) {
@@ -257,14 +260,18 @@ bool Claims::OnDealComplexDamage(ScriptCall& c) {
 // The stand-in's own run of a blow just claimed. Its Damage Out scales with the hit velocity (a contact with no impulse
 // still did 700-840), so it, not the impulse, decides which contacts of one blow become claims (SendPending).
 void Claims::AfterDealComplexDamage(ScriptCall& c) {
-    if (!pending_.standIn || c.self() != pending_.standIn) return;
+    // The newest waiting claim of this stand-in. A call nested inside another's body (its own run returns first) leaves the
+    // outer claim below it; one above the match is a nested call whose own run never returned: dropped as stale.
+    const auto it = std::find_if(pending_.rbegin(), pending_.rend(), [&c](const Pending& p) { return p.standIn == c.self(); });
+    if (it == pending_.rend()) return;
+    pending_.erase(it.base(), pending_.end());
     ++(c.get<double>("Damage Out") > 0.0 ? contacts_.afterSome : contacts_.afterZero);
     SendPending(c);
 }
 
 void Claims::SendPending(ScriptCall& c) {
-    Pending p = std::move(pending_);
-    pending_ = {};
+    Pending p = std::move(pending_.back());   // AfterDealComplexDamage left the claim of this run on top
+    pending_.pop_back();
     const double damage = c.get<double>("Damage Out");
     Strike* audit = audit_ && !p.audit.empty() ? &strikes_[p.audit] : nullptr;
     const combat::BlowCoalescer::Verdict verdict = coalescer_.Allow(p.key, damage, SteadyNowMs());
@@ -564,12 +571,17 @@ void Claims::MakeClaim(ScriptCall& c, UObject* standIn, uint8_t victim, uint8_t 
     UObject* box = nullptr;
     if (c.get("Hit Box", box)) ReadHitBox(box, in);
     // Build 26568321: a hit on a separate armour collision piece (a Hit Component tagged 'CM') takes that piece's armour
-    // values from its tags (Willie_BP.cpp:3463). A claim names no hit component, so the owner replays it on its body mesh,
-    // without them. Counted and logged: whether stand-ins take such hits at all is for a tester's log to show.
+    // values from its tags (Willie_BP.cpp:3463). Rev 57: the claim names the piece (its component name, e.g.
+    // NODE_AddStaticMeshComponent-50_1, the same on every machine that dressed the same armour in the same order) and its
+    // owner replays the blow on its own piece of that name (ArmorPieceOn), else on the body mesh as before.
+    std::string armorPiece;
     if (UObject* hit = nullptr; c.get("Hit Component", hit) && hit && hit != adapter_->Mesh(standIn))
-        if (Call tag(hit, "ComponentHasTag"); tag.valid() && tag.setName("Tag", MakeName("CM")).invoke() && tag.get<bool>("ReturnValue") && n_.armorPiece++ < 5)
-            HSM_LOG("claims: e%u's stand-in was hit on an armour collision piece (%s): its owner replays the blow on the body mesh (%llu)", victim,
-                    ObjectName(hit).c_str(), static_cast<unsigned long long>(n_.armorPiece));
+        if (Call tag(hit, "ComponentHasTag"); tag.valid() && tag.setName("Tag", MakeName("CM")).invoke() && tag.get<bool>("ReturnValue")) {
+            armorPiece = ObjectName(hit);
+            if (n_.armorPiece++ < 5)
+                HSM_LOG("claims: e%u's stand-in was hit on an armour collision piece (%s): the claim names it for its owner (%llu)", victim,
+                        armorPiece.c_str(), static_cast<unsigned long long>(n_.armorPiece));
+        }
     Xform boneWorld;
     if (!BoneXform(adapter_->Mesh(standIn), bone, boneWorld)) {
         ++n_.noBone;
@@ -588,11 +600,13 @@ void Claims::MakeClaim(ScriptCall& c, UObject* standIn, uint8_t victim, uint8_t 
     key.bodyPart = combat::BodyPartOfBone(in.hitBone);
     const uint32_t ts = streams_->ClockMs(SteadyNowMs());
     HitClaim claim = combat::MakeClaim(in, boneWorld, 0, attacker, victim, ts, source, key.strikeComponent, std::string{});
+    claim.armorPiece = std::move(armorPiece);
     if (prop) combat::StruckByProp(claim, prop->id, prop->velocity, boneWorld);
     // Rev 42: the victim's own pose time this stand-in showed, and the contact in world space, so the victim can check the
     // blow against where its fighter really was then (combat/hsm_claimcheck.h). 0: no shown pose yet, nothing to check.
     if (uint32_t shown = 0; standIns_->ShownOwnerTs(victim, shown)) { claim.victimViewTsMs = shown; claim.worldLocation = in.location; }
-    pending_ = Pending{standIn, std::move(claim), std::move(key), prop != nullptr, {}};
+    if (pending_.size() >= kMaxPendingClaims) pending_.erase(pending_.begin());   // runs nest a few deep at most
+    pending_.push_back(Pending{standIn, std::move(claim), std::move(key), prop != nullptr, {}});
 }
 
 bool Claims::BoneXform(UObject* mesh, FName bone, Xform& out) const {
@@ -674,6 +688,7 @@ void Claims::ReplayNow(const HitClaim& c, double nowMs) {
         return;
     }
     const DcdInputs in = combat::ReplayInputs(c, boneWorld);
+    UObject* const hitComponent = c.armorPiece.empty() ? mesh : ArmorPieceOn(victim, c, mesh);
     // The claim already passed the impulse gate on the attacker's screen. Last Damage Taken and Last Damaged Bone stay:
     // the victim's own Reset Last Damage Taken clears them 0.2 s after a blow, as in a solo fight.
     if (double* p = Field<double>(victim, "Last Complex Damage Impulse")) *p = 0.0;
@@ -681,7 +696,7 @@ void Claims::ReplayNow(const HitClaim& c, double nowMs) {
     if (!striker) ++n_.noStriker;   // the blow still lands; blood is painted on nothing
     UObject* box = in.hasHitBox ? HitBox(victim, c, in) : nullptr;
     DcdOut out;
-    if (!CallDealComplexDamage(victim, mesh, striker, bone, in, box, &out)) {
+    if (!CallDealComplexDamage(victim, hitComponent, striker, bone, in, box, &out)) {
         ++n_.failed;
         if (landed) ++landed->missed;
         if (n_.failed <= 3) HSM_LOG("claims: #%u from e%u: Deal Complex Damage could not be called", c.claimId, c.attacker);
@@ -744,6 +759,23 @@ void Claims::ReplayStuck(const HitClaim& c, double nowMs) {
         HSM_LOG("claims: replayed #%u e%u -> e%u stuck blade '%s' in bone %s: raw damage %.1f cut %.2f%s box %d: damage out %.2f", c.claimId,
                 c.attacker, c.victim, c.strikeComponent.c_str(), c.hitBone.c_str(), c.rawDamage, c.cuttingPower,
                 striker ? "" : " (no striker)", box ? 1 : 0, damage);
+}
+
+// The armour collision piece the claim names, on my own fighter: the component of that name, when it carries the 'CM' tag
+// (the game then reads its armour values, as for a native hit on it). Else the body mesh, as before rev 57.
+UObject* Claims::ArmorPieceOn(UObject* victim, const HitClaim& c, UObject* mesh) {
+    UObject* piece = ComponentNamed(victim, c.armorPiece);
+    if (piece && piece != mesh)
+        if (Call tag(piece, "ComponentHasTag"); tag.valid() && tag.setName("Tag", MakeName("CM")).invoke() && tag.get<bool>("ReturnValue")) {
+            if (++n_.pieceResolved <= 5)
+                HSM_LOG("claims: #%u from e%u struck my armour collision piece %s (%llu)", c.claimId, c.attacker, c.armorPiece.c_str(),
+                        static_cast<unsigned long long>(n_.pieceResolved));
+            return piece;
+        }
+    if (++n_.pieceMissing <= 5)
+        HSM_LOG("claims: #%u from e%u names armour collision piece '%s', which my fighter has not (or without the tag): the body mesh takes it (%llu)",
+                c.claimId, c.attacker, c.armorPiece.c_str(), static_cast<unsigned long long>(n_.pieceMissing));
+    return mesh;
 }
 
 // The claim's striking component here: on my copy of the prop that struck (the named component, else its root), or on
@@ -999,7 +1031,7 @@ std::string Claims::HealthLine() {
                   "claims: sent %llu (props %llu gated %llu limited %llu friendly %llu coalesced %llu zero-impulse %llu "
                   "capped %llu, stuck %llu limited %llu) | replayed %llu (stuck %llu armour-held %llu armour-stopped %llu props %llu queued %llu dropped %llu dupes %llu stale %llu "
                   "age? %llu parried %llu novictim %llu nobone %llu nostriker %llu failed %llu) | blocked: on stand-ins %llu, "
-                  "on mine %llu, driven props on mine %llu, get damage %llu | fx %llu (skipped %llu) clashes %llu (unmatched %llu) | bad bone names %llu",
+                  "on mine %llu, driven props on mine %llu, get damage %llu | fx %llu (skipped %llu) clashes %llu (unmatched %llu) | bad bone names %llu | armour pieces hit %llu resolved %llu missing %llu",
                   d(a.sent, b.sent), d(a.propSent, b.propSent), d(a.gated, b.gated), d(a.limited, b.limited),
                   d(a.friendly, b.friendly), d(a.coalesced, b.coalesced), d(a.zeroImpulse, b.zeroImpulse), d(a.capped, b.capped),
                   d(a.stuckSent, b.stuckSent), d(a.stuckLimited, b.stuckLimited), d(a.replayed, b.replayed), d(a.stuckReplayed, b.stuckReplayed), d(a.stuckHeld, b.stuckHeld), d(a.armorStopped, b.armorStopped), d(a.propReplayed, b.propReplayed), d(a.queued, b.queued), d(a.dropped, b.dropped),
@@ -1007,7 +1039,8 @@ std::string Claims::HealthLine() {
                   d(a.parried, b.parried), d(a.noVictim, b.noVictim), d(a.noBone, b.noBone), d(a.noStriker, b.noStriker),
                   d(a.failed, b.failed), d(a.blockedStandIn, b.blockedStandIn), d(a.blockedOnMine, b.blockedOnMine),
                   d(a.blockedPropCopy, b.blockedPropCopy), d(a.getDamageBlocked, b.getDamageBlocked),
-                  d(a.effects, b.effects), d(a.effectsSkipped, b.effectsSkipped), d(a.clashes, b.clashes), d(a.clashUnmatched, b.clashUnmatched), d(a.badBone, b.badBone));
+                  d(a.effects, b.effects), d(a.effectsSkipped, b.effectsSkipped), d(a.clashes, b.clashes), d(a.clashUnmatched, b.clashUnmatched), d(a.badBone, b.badBone),
+                  d(a.armorPiece, b.armorPiece), d(a.pieceResolved, b.pieceResolved), d(a.pieceMissing, b.pieceMissing));
     reported_ = n_;
     std::string out = line;
     if (checkMode_ != combat::ClaimCheckMode::Off) out += " | " + sync::ClaimLine(check_, SteadyNowMs());   // rev 42

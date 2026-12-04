@@ -32,6 +32,24 @@ static void TestBoneNames() {
     CHECK(PoseBoneOf("thigh_twist_01_r") == 20 && PoseBoneOf("weapon") == -1 && PoseBoneOf("") == -1);
 }
 
+static void TestCaseAndScale() {
+    CHECK(PoseBoneOf("Head") == sync::kBoneHead && PoseBoneOf("HAND_R") == sync::kBoneHandR && PoseBoneOf("Calf_L") == 18);
+    CHECK(PoseBoneOf("Index_02_L") == sync::kBoneHandL);
+    SelfPoseHistory h = Walk();
+    HitClaim c = Blow(1300, 300); c.hitBone = "Head";   // the game's own spelling
+    CHECK(CheckClaim(h, c, 1400).verdict == ClaimVerdict::Ok);
+    SelfPoseHistory hs;   // a bone at scale 2: local point (0,0,5) is 10 uu up in the world
+    std::array<V3, sync::kPoseBones> sc; sc.fill(V3{2, 2, 2});
+    for (uint32_t t = 1000; t <= 1100; t += 20) {
+        sync::PoseFrame f; f.tsMs = t;
+        for (int i = 0; i < sync::kPoseBones; ++i) f.bones[size_t(i)].pos = V3{0, 0, 100.0};
+        hs.Push(f, &sc);
+    }
+    Xform x; CHECK(hs.BoneAt(1050, sync::kBoneHead, x) && x.scale.x == 2);
+    HitClaim d; d.hitBone = "head"; d.location = V3{0, 0, 5}; d.victimViewTsMs = 1050; d.worldLocation = V3{0, 0, 110};
+    CHECK(CheckClaim(hs, d, 1100, 200, 1).verdict == ClaimVerdict::Ok);
+}
+
 static void TestHistory() {
     SelfPoseHistory h = Walk();
     Xform x;
@@ -100,6 +118,17 @@ static void TestDeflect() {
     CHECK(g.Make(1, 2, 0, V3{3000, 0, 0}, 1000, m) && m.kind == RemoteKind::Deflect && m.bone == 0 && m.vec.x == 3000);
     CHECK(!g.Make(1, 2, 0, V3{3000, 0, 0}, 1050, m));                    // one knock per clash
     CHECK(g.Make(1, 2, 1, V3{3000, 0, 0}, 1050, m));                     // the other weapon
+    {   // a graze opens the window, a heavy clash a frame later is not lost: once, the difference
+        DeflectGate u;
+        CHECK(u.Make(1, 3, 0, V3{300, 0, 0}, 5000, m) && m.vec.x == 300);
+        CHECK(!u.Make(1, 3, 0, V3{500, 0, 0}, 5016, m));                 // under 2x: lockout holds
+        CHECK(u.Make(1, 3, 0, V3{2000, 0, 0}, 5016, m) && std::fabs(m.vec.x - 1700) < 1e-9);
+        CHECK(!u.Make(1, 3, 0, V3{9000, 0, 0}, 5032, m));                // one upgrade per window
+        CHECK(u.Make(1, 3, 0, V3{300, 0, 0}, 5000 + kDeflectEveryMs + 1, m) && m.vec.x == 300);   // next window starts fresh
+        CHECK(u.Make(1, 3, 0, V3{1e6, 0, 0}, 5000 + kDeflectEveryMs + 20, m) && std::fabs(m.vec.x - (kDeflectMaxImpulse - 300)) < 1e-6);   // total capped
+        DeflectGate off; off.upgradeFactor = 0;
+        CHECK(off.Make(1, 3, 0, V3{300, 0, 0}, 5000, m) && !off.Make(1, 3, 0, V3{3000, 0, 0}, 5016, m));
+    }
     CHECK(g.Make(1, 2, 0, V3{0, 0, 1e6}, 1200, m) && std::fabs(m.vec.z - kDeflectMaxImpulse) < 1e-6);   // capped
     CHECK(!g.Make(1, 1, 0, V3{3000, 0, 0}, 2000, m) && !g.Make(1, 2, 2, V3{3000, 0, 0}, 2000, m));
     RemoteWriteMsg o;
@@ -123,6 +152,7 @@ static void TestCopyFilter() {
 int main() {
     TestCopyFilter();
     TestBoneNames();
+    TestCaseAndScale();
     TestHistory();
     TestCheck();
     TestWire();

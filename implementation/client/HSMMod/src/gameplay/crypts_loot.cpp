@@ -80,6 +80,7 @@ struct State {
     int blocked[2] = {};
     bool armedBarricadeLogged = false;
     Env env;
+    std::vector<Ref> remotes;                  // host: env.remotes as validated refs (the raw pointers in env are never read between ticks)
     bool haveEnv = false;
 };
 State g;
@@ -90,10 +91,14 @@ std::string V(FVector v) { char b[96]; std::snprintf(b, sizeof b, "(%.0f,%.0f,%.
 double Dist(FVector a, FVector b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)); }
 std::string Leaf(const std::string& path) { const size_t d = path.rfind('.'); return d == std::string::npos ? path : path.substr(d + 1); }
 
+// Prepared once against the native Actor class (it outlives every level; invoke refuses a target that is not an Actor and a
+// pointer that is not an object any more): this runs for each tracked item every 300 ms and for each door every 1.5 s.
 bool ReadAt(UObject* o, FVector& at) {
-    Call l(o, "K2_GetActorLocation");
-    if (!l.invoke()) return false;
-    at = l.get<FVector>("ReturnValue");
+    static PreparedCall loc;
+    if (!loc.valid())
+        if (UClass* actor = FindClass("Actor")) loc = PreparedCall(actor, "K2_GetActorLocation", {"ReturnValue"});
+    if (!o || !loc.valid() || !loc.invoke(o)) return false;
+    at = loc.take<FVector>(0);
     return std::isfinite(at.x + at.y + at.z);
 }
 FRotator ReadRot(UObject* o) {
@@ -328,9 +333,25 @@ void ApplyDoor(uint16_t seq) {
 
 // Both sides, every ~1.5 s: finds the door actors, numbers them (host), and sends a change of state (a client only an unlocked gate).
 void ScanDoors(const Env& env) {
-    for (uint8_t kind = 0; kind < 3; ++kind) {
-        for (UObject* o : FindInstances(kDoorClass[kind])) {
-            if (IsGarbage(o)) continue;
+    // One pass over the object array for the three door classes (a FindInstances each walked it three times); each class is
+    // named once per pass.
+    std::unordered_map<const UClass*, int> kindOf;   // -1: not a door
+    for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
+        UObject* o = ObjectAt(i);
+        if (!o || IsDefaultObject(o) || IsGarbage(o)) continue;
+        const UClass* c = ClassOf(o);
+        auto found = kindOf.find(c);
+        if (found == kindOf.end()) {
+            int k = -1;
+            if (LiveClass(c)) {
+                const std::string name = ObjectName(reinterpret_cast<const UObject*>(c));
+                for (int d = 0; d < 3; ++d) if (name == kDoorClass[d]) k = d;
+            }
+            found = kindOf.emplace(c, k).first;
+        }
+        if (found->second < 0) continue;
+        const uint8_t kind = uint8_t(found->second);
+        {
             FVector at;
             if (!ReadAt(o, at)) continue;
             uint16_t seq = g.doors.Find(kind, float(at.x), float(at.y), float(at.z));
@@ -353,9 +374,9 @@ void ScanDoors(const Env& env) {
             if (env.host && kind == crypt::kDoorTearDown) {
                 bool init = true;
                 if (GetBool(o, "Initialized", init) && !init)
-                    for (UObject* r : env.remotes) {
+                    for (const Ref& r : g.remotes) {
                         FVector p;
-                        if (r && ReadAt(r, p) && Dist(p, at) <= kArmBarricadeCm) {
+                        if (Alive(r) && ReadAt(r.obj, p) && Dist(p, at) <= kArmBarricadeCm) {
                             SetBool(o, "Initialized", true);
                             if (!g.armedBarricadeLogged) { g.armedBarricadeLogged = true; HSM_LOG("crypt coop: door #%u (tear-down barricade) armed for a remote player", unsigned(seq)); }
                             break;
@@ -427,11 +448,15 @@ void Reset() {
     g.blocked[0] = g.blocked[1] = 0;
     g.armedBarricadeLogged = false;
     g.nextTaken = g.nextDoorScan = 0;
+    g.env = Env{}; g.haveEnv = false; g.remotes.clear();   // the previous run's callbacks and remote bodies are gone with its level
 }
 
 void Tick(uint32_t nowMs, const Env& env) {
     g.nowMs = nowMs;
     g.env = env; g.haveEnv = true;
+    g.remotes.clear();
+    for (UObject* r : env.remotes) if (r) g.remotes.push_back(MakeRef(r));
+    g.env.remotes.clear();
     for (const Ref& r : g.destroyQ) if (Alive(r)) Destroy(r.obj);
     g.destroyQ.clear();
     if (env.host) HostResolveCandidates(env);
@@ -479,9 +504,9 @@ void OnDoor(const CryptDoorMsg& m, bool fromClient) {
         if (!d || d->kind != m.kind || m.kind != crypt::kDoorGate || m.state != crypt::kDoorOpen || d->state != crypt::kDoorClosed) return;
         // The host checks the claim: some remote player's body must be at the gate (the key's collider is within a few metres of it).
         bool near = false;
-        for (UObject* r : g.env.remotes) {
+        for (const Ref& r : g.remotes) {
             FVector p;
-            if (r && !IsGarbage(r) && ReadAt(r, p) && Dist(p, FVector{d->x, d->y, d->z}) <= kClaimNearCm) { near = true; break; }
+            if (Alive(r) && ReadAt(r.obj, p) && Dist(p, FVector{d->x, d->y, d->z}) <= kClaimNearCm) { near = true; break; }
         }
         if (!near) {
             HSM_LOG("crypt coop: door #%u (gate): a client says it is open but no remote player is within %.0f cm of it; refused", unsigned(m.seq), kClaimNearCm);

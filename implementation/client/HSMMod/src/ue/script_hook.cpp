@@ -2,6 +2,7 @@
 #include "ue/hook.h"
 #include "log.h"
 #include "ue/profiler.h"
+#include "util/hsm_object_ident.h"
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
@@ -39,7 +40,15 @@ struct Rule {
 struct Entry { std::vector<Hook> hooks; bool hasObserver = false; };
 // Published snapshot read lock-free by the detour on every Blueprint call. Never modified once published; superseded
 // snapshots stay allocated (a call on another thread may still be reading one) and are small.
-struct Table { int n = 0; UFunction* fns[kMaxFunctions] = {}; const Entry* entries[kMaxFunctions] = {}; };
+// idents: the identity (object array slot and FName) of the function each entry was made for. The engine frees functions
+// inside a level (Crypts blocks stream out) and gives the address to the next one it makes; a call whose function is not
+// the one an entry was made for (another name) runs unhooked (audit P0-2; the ProcessEvent hook checks the same way).
+struct Table {
+    int n = 0;
+    UFunction* fns[kMaxFunctions] = {};
+    util::ObjectIdent idents[kMaxFunctions] = {};
+    const Entry* entries[kMaxFunctions] = {};
+};
 
 std::mutex g_mu;
 std::vector<Rule> g_rules;
@@ -102,11 +111,20 @@ void RunObserved(const Entry& e, UObject* ctx, void* stack, void* result) {
 }
 
 // The work every executor entry pays: count it and look its function up in the published table.
+std::atomic<uint64_t> g_replacedCalls{0};
 inline const Entry* Lookup(UFunction* node) {
     g_calls.store(g_calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     if (const Table* t = g_table.load(std::memory_order_acquire))
         for (int i = 0; i < t->n; ++i)
-            if (t->fns[i] == node) return t->entries[i];
+            if (t->fns[i] == node) {
+                // The same function reloaded (same FName, new slot) keeps its hooks; its parameters are looked up afresh
+                // (ScriptCall::prop checks the identity). Another function at that address runs unhooked.
+                if (IdentityOf(reinterpret_cast<const UObject*>(node)).name == t->idents[i].name) return t->entries[i];
+                if (util::ReportDue(g_replacedCalls.fetch_add(1, std::memory_order_relaxed) + 1))
+                    HSM_LOG("vm: hooked function %p was replaced by another function; its call runs unhooked until the hooks are resolved again",
+                            static_cast<void*>(node));
+                return nullptr;
+            }
     return nullptr;
 }
 
@@ -198,6 +216,7 @@ int Publish(int* lastRule = nullptr, bool all = false) {
     for (UFunction* fn : order) {
         if (t->n == kMaxFunctions) { HSM_LOG("vm: more than %d hooked functions; %s dropped", kMaxFunctions, FullName(reinterpret_cast<UObject*>(fn)).c_str()); continue; }
         t->fns[t->n] = fn;
+        t->idents[t->n] = IdentityOf(reinterpret_cast<const UObject*>(fn));
         t->entries[t->n] = byFn[fn].get();
         ++t->n;
         g_entries.push_back(std::move(byFn[fn]));
@@ -209,7 +228,11 @@ int Publish(int* lastRule = nullptr, bool all = false) {
 }
 
 std::mutex g_propMu;
-std::map<std::pair<UFunction*, std::string>, FProperty*> g_props;
+// A parameter looked up once per function and name. The identity of the function it was found in is kept with it: a
+// freed function's address can come back as another function (or a reload of the same one, whose properties are new
+// objects), and its cached FProperty* would then point into freed memory (audit P0-2).
+struct PropCached { FProperty* p; util::ObjectIdent ident; };
+std::map<std::pair<UFunction*, std::string>, PropCached> g_props;
 std::set<std::pair<UFunction*, std::string>> g_sizeWarned;
 }  // namespace
 
@@ -218,11 +241,13 @@ UFunction* ScriptCall::function() const { return Read<UFunction*>(stack_, kFrame
 
 FProperty* ScriptCall::prop(const std::string& name) const {
     std::lock_guard<std::mutex> lock(g_propMu);
-    auto key = std::make_pair(function(), name);
+    UFunction* fn = function();
+    const util::ObjectIdent ident = IdentityOf(reinterpret_cast<const UObject*>(fn));
+    auto key = std::make_pair(fn, name);
     auto it = g_props.find(key);
-    if (it != g_props.end()) return it->second;
-    FProperty* p = FindProperty(function(), name);
-    g_props.emplace(key, p);
+    if (it != g_props.end() && it->second.ident == ident) return it->second.p;
+    FProperty* p = FindProperty(fn, name);
+    g_props[key] = {p, ident};
     return p;
 }
 

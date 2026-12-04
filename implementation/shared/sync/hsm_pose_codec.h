@@ -6,7 +6,7 @@
 // reference offsets) x the sender's skeleton scale (derived from the frame's own bone positions,
 // median of the per-bone offset ratios), with an exact per-bone override wherever the live offset
 // differs from the reference by > 0.1 uu; per-body linear (uu/s) and angular (deg/s) velocity,
-// 8-bit mu-law; up to two weapons (world pose, velocities, blade base/tip in weapon space, hand,
+// 8-bit mu-law; up to two weapons (world pose, velocities, blade base/tip in weapon space (rev 57), hand,
 // 32-bit class hash); then, after all weapons, each flail head (world rotation, position relative to its weapon's
 // decoded root, velocities), flagged by bit 2 + slot of the flags byte. The encoder is closed-loop: every child quantity is measured against the
 // parent pose the DECODER will rebuild, not the true parent pose, so a bone's error depends only
@@ -38,7 +38,14 @@ namespace hsm::sync {
 // 3 (protocol rev 56): velocities are sent only for the bodies in kPoseSendsVel (pelvis, head, both hands; weapons and flail
 // heads keep theirs). The other bodies decode with zero velocity and the receiver rebuilds them from consecutive frames
 // (RebuildVelocities; PosePlayer::SetRebuildVelocities). 18 of 22 velocity blocks gone: ~108 bytes a frame.
-constexpr uint8_t kPoseCodecVersion = 3;
+// 4 (protocol rev 57): the weapons' blade base / tip are in the weapon's own space (they were world coordinates in a +-2048 uu
+// field: clamped past 20 m from the origin); the frame still holds them in world space.
+// Weapon identity (class hash, object id, blade base/tip in the weapon's space) is the same frame after frame, 24-32 bytes a
+// weapon. It rides a frame only when it changed, for kPoseIdentityRepeat frames after a change, and at least every
+// kPoseIdentityKeyEvery frames (a lost packet heals within half a second at 60 Hz); the receiver keeps the last one per
+// stream (PoseIdentityCache) and puts it back into every decoded frame, so nothing downstream sees the difference.
+// Without a cache the frame decodes with an unknown class (0), no object id, and base = tip = the weapon's root.
+constexpr uint8_t kPoseCodecVersion = 4;
 
 
 // ---- quaternion / vector helpers (double precision; safe for NaN/Inf inputs where noted) -----
@@ -93,7 +100,7 @@ constexpr unsigned kRootQBits = 15;        // pelvis world rotation
 constexpr unsigned kChildQBits = 13;       // every other bone / weapon rotation, parent-relative
 constexpr unsigned kOvrBits = 16;          // per-bone position override component
 constexpr unsigned kWeaponPosBits = 16;    // weapon position component, relative to pelvis
-constexpr unsigned kBladeBits = 16;        // weapon-space blade base/tip component
+constexpr unsigned kBladeBits = 16;        // weapon-space blade base/tip component (rev 57: really weapon space)
 constexpr unsigned kHeadPosBits = 16;      // flail head position component, relative to its weapon's root
 constexpr double kOverrideUu = 0.1;        // FK offset vs. reference beyond this: send exactly
 constexpr double kOvrStep = 1.0 / 64.0;
@@ -473,7 +480,7 @@ constexpr size_t kBitsVelAll = size_t(kPoseSentVelBodies) * (3 * 8 + 3 * 8);
 constexpr size_t kBitsOverrideMask = kNumChildBones;
 constexpr size_t kBitsOverrideValuesMax = size_t(kNumChildBones) * 3 * kOvrBits;
 constexpr size_t kBitsPerWeapon =
-    1 /* hand */ + 32 /* classHash */ + 3 * kWeaponPosBits /* pos */ + QuatWireBits(kChildQBits) /* rot */ +
+    1 /* hand */ + 1 /* identity bit */ + 32 /* classHash */ + 3 * kWeaponPosBits /* pos */ + QuatWireBits(kChildQBits) /* rot */ +
     3 * 8 + 3 * 8 /* vel, angVel */ + 3 * kBladeBits /* base */ + 3 * kBladeBits /* tip */;
 constexpr size_t kBitsPerHead =
     3 * kHeadPosBits /* pos */ + QuatWireBits(kChildQBits) /* rot */ + 3 * 8 + 3 * 8 /* vel, angVel */;
@@ -487,9 +494,39 @@ constexpr size_t kBitsMax =
 constexpr size_t kPoseFrameMaxBytes = kPoseHeaderBytes + (detail::kBitsMax + 7) / 8;
 static_assert((detail::kBitsMax + 7) / 8 <= detail::BitWriter::kCapBytes, "a pose's bits fit the BitWriter buffer");
 
+// ---- weapon identity: sender policy and receiver cache ------------------------------------------
+
+constexpr unsigned kPoseIdentityRepeat = 3;        // frames after a change that carry it again
+constexpr unsigned kPoseIdentityKeyEvery = 30;     // a frame in this many carries it unchanged
+constexpr double kPoseIdentityDriftUu = 0.5;       // base/tip (weapon space) moved this far from what was sent: sent again
+
+// The sender's side, one per stream (one fighter's poses): what each weapon slot last sent.
+struct PoseIdentitySender {
+    struct Slot {
+        bool sent = false;
+        uint32_t classHash = 0;
+        uint64_t objectId = 0;
+        V3 base, tip;                 // weapon space, as last sent
+        unsigned repeat = 0, sinceKey = 0;
+    };
+    std::array<Slot, kPoseWeapons> slot{};
+};
+
+// The receiver's side, one per stream: the identity of each weapon slot in the last frame that carried one.
+struct PoseIdentityCache {
+    struct Slot {
+        bool known = false;
+        uint32_t classHash = 0;
+        uint64_t objectId = 0;
+        V3 base, tip;                 // weapon space
+    };
+    std::array<Slot, kPoseWeapons> slot{};
+};
+
 // ---- encode / decode ------------------------------------------------------------------------
 
-inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out) {
+// ids: the stream's identity state (see PoseIdentitySender); null sends every weapon's identity in every frame.
+inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out, PoseIdentitySender* ids = nullptr) {
     out.clear();
     out.reserve(kPoseFrameMaxBytes);
     out.push_back(kPoseCodecVersion);
@@ -498,8 +535,36 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out) {
 
     bool head[kPoseWeapons];
     for (int wi = 0; wi < kPoseWeapons; ++wi) head[wi] = f.weapons[wi].present && f.weapons[wi].hasHead;
+    // Which weapons carry their identity in this frame (the policy runs on the true weapon-space base/tip: the wire's are
+    // rounded to 1/16 uu against the rebuilt weapon pose, far inside kPoseIdentityDriftUu).
+    bool ident[kPoseWeapons];
+    for (int wi = 0; wi < kPoseWeapons; ++wi) {
+        const WeaponSample& wp = f.weapons[wi];
+        ident[wi] = wp.present;
+        if (!ids) continue;
+        PoseIdentitySender::Slot& st = ids->slot[size_t(wi)];
+        if (!wp.present) { st = PoseIdentitySender::Slot{}; continue; }
+        const Q4 inv = QuatConj(QuatNormalize(SafeQ4(wp.rot)));
+        const V3 lb = QuatRotateVec(inv, Vec3Sub(SafeV3(wp.base), SafeV3(wp.pos)));
+        const V3 lt = QuatRotateVec(inv, Vec3Sub(SafeV3(wp.tip), SafeV3(wp.pos)));
+        const bool changed = !st.sent || st.classHash != wp.classHash || st.objectId != wp.objectId ||
+                             Vec3Dist(st.base, lb) > kPoseIdentityDriftUu || Vec3Dist(st.tip, lt) > kPoseIdentityDriftUu;
+        if (changed) {
+            st.sent = true; st.classHash = wp.classHash; st.objectId = wp.objectId; st.base = lb; st.tip = lt;
+            st.repeat = kPoseIdentityRepeat; st.sinceKey = 0;
+            ident[wi] = true;
+        } else if (st.repeat > 0) {
+            --st.repeat;
+            ident[wi] = true;
+        } else if (++st.sinceKey >= kPoseIdentityKeyEvery) {
+            st.sinceKey = 0;
+            ident[wi] = true;
+        } else {
+            ident[wi] = false;
+        }
+    }
     bool hasId[kPoseWeapons];
-    for (int wi = 0; wi < kPoseWeapons; ++wi) hasId[wi] = f.weapons[wi].present && f.weapons[wi].objectId != 0;
+    for (int wi = 0; wi < kPoseWeapons; ++wi) hasId[wi] = f.weapons[wi].present && ident[wi] && f.weapons[wi].objectId != 0;
     const uint8_t flags = uint8_t((f.weapons[0].present ? 1 : 0) | (f.weapons[1].present ? 2 : 0) | (head[0] ? 4 : 0) |
                                   (head[1] ? 8 : 0) | (hasId[0] ? 0x10 : 0) | (hasId[1] ? 0x20 : 0) |
                                   (f.grip.twoHanded ? kPoseFlagTwoHanded : 0) | (f.grip.offSearching ? kPoseFlagOffSearching : 0));
@@ -564,13 +629,19 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out) {
         const WeaponSample& wp = f.weapons[wi];
         if (!wp.present) continue;
         w.Put(uint32_t(wp.hand & 1), 1);
-        w.Put(wp.classHash, 32);
+        w.Put(ident[wi] ? 1u : 0u, 1);
         recWeaponPos[wi] = Vec3Add(pelvisPos, detail::PutV3(w, Vec3Sub(SafeV3(wp.pos), pelvisPos), kWeaponPosStep, kWeaponPosBits));
-        detail::PutQuat(w, SafeQ4(wp.rot), kChildQBits);
+        const Q4 recWeaponRot = detail::PutQuat(w, SafeQ4(wp.rot), kChildQBits);
         detail::PutVelMu(w, SafeV3(wp.vel), kVLinMax);
         detail::PutVelMu(w, SafeV3(wp.angVelDeg), kVAngMax);
-        detail::PutV3(w, SafeV3(wp.base), kBladeStep, kBladeBits);
-        detail::PutV3(w, SafeV3(wp.tip), kBladeStep, kBladeBits);
+        if (!ident[wi]) continue;
+        w.Put(wp.classHash, 32);
+        // Blade base / tip (world in the frame) go out in the weapon's own space, against the weapon pose the decoder
+        // rebuilds (closed loop), so a fighter far from the world origin keeps the full 1/16 uu and the +-2048 uu field
+        // covers the weapon, not the map (protocol rev 57; before it the world position was clamped past 20 m).
+        const Q4 inv = QuatConj(recWeaponRot);
+        detail::PutV3(w, QuatRotateVec(inv, Vec3Sub(SafeV3(wp.base), recWeaponPos[wi])), kBladeStep, kBladeBits);
+        detail::PutV3(w, QuatRotateVec(inv, Vec3Sub(SafeV3(wp.tip), recWeaponPos[wi])), kBladeStep, kBladeBits);
     }
     // Heads after all weapons: one bit-packed block per flagged slot, slot 0 first.
     for (int wi = 0; wi < kPoseWeapons; ++wi) {
@@ -597,7 +668,9 @@ inline std::vector<uint8_t> EncodePose(const PoseFrame& f) {
     return out;
 }
 
-inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out) {
+// cache: the stream's last identities (see PoseIdentityCache), read for a frame that carries none and updated by one that
+// does, only when the frame decodes whole; null: a frame without identity decodes with the weapon unidentified.
+inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out, PoseIdentityCache* cache = nullptr) {
     if (data == nullptr || size < kPoseHeaderBytes) return false;
     size_t p = 0;
     const uint8_t ver = data[p++];
@@ -655,18 +728,27 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out) {
         res.bones[i].pos = Vec3Add(par.pos, QuatRotateVec(par.rot, t[i]));
     }
 
+    bool ident[kPoseWeapons] = {false, false};
+    std::array<PoseIdentityCache::Slot, kPoseWeapons> seen{};   // the identity this frame carried
     for (int wi = 0; wi < kPoseWeapons; ++wi) {
         WeaponSample ws{};
         if (present[wi]) {
-            uint32_t handBit, classHash;
-            V3 relPos, v, av, base, tip;
+            uint32_t handBit, identBit, classHash = 0;
+            V3 relPos, v, av, base{}, tip{};
             Q4 rot;
-            if (!r.Get(1, handBit) || !r.Get(32, classHash) ||
+            if (!r.Get(1, handBit) || !r.Get(1, identBit) ||
                 !detail::GetV3(r, kWeaponPosStep, kWeaponPosBits, relPos) || !detail::GetQuat(r, kChildQBits, rot) ||
-                !detail::GetVelMu(r, kVLinMax, v) || !detail::GetVelMu(r, kVAngMax, av) ||
-                !detail::GetV3(r, kBladeStep, kBladeBits, base) || !detail::GetV3(r, kBladeStep, kBladeBits, tip)) {
+                !detail::GetVelMu(r, kVLinMax, v) || !detail::GetVelMu(r, kVAngMax, av)) {
                 return false;
             }
+            ident[wi] = identBit != 0;
+            if (ident[wi] && (!r.Get(32, classHash) || !detail::GetV3(r, kBladeStep, kBladeBits, base) ||
+                              !detail::GetV3(r, kBladeStep, kBladeBits, tip))) {
+                return false;
+            }
+            if (!ident[wi] && hasId[wi]) return false;   // an object id belongs to a frame that carries the identity
+            if (ident[wi]) { seen[size_t(wi)].known = true; seen[size_t(wi)].classHash = classHash; seen[size_t(wi)].base = base; seen[size_t(wi)].tip = tip; }
+            else if (cache && cache->slot[size_t(wi)].known) { base = cache->slot[size_t(wi)].base; tip = cache->slot[size_t(wi)].tip; classHash = cache->slot[size_t(wi)].classHash; }
             ws.present = true;
             ws.hand = uint8_t(handBit);
             ws.classHash = classHash;
@@ -674,8 +756,8 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out) {
             ws.rot = rot;
             ws.vel = v;
             ws.angVelDeg = av;
-            ws.base = base;
-            ws.tip = tip;
+            ws.base = Vec3Add(ws.pos, QuatRotateVec(rot, base));   // weapon space on the wire, world in the frame
+            ws.tip = Vec3Add(ws.pos, QuatRotateVec(rot, tip));
         }
         res.weapons[wi] = ws;
     }
@@ -697,8 +779,17 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out) {
         const uint64_t id = uint64_t(lo) | (uint64_t(hi) << 32);
         if (id == 0) return false;   // flagged but empty: the encoder never sends it
         res.weapons[wi].objectId = id;
+        seen[size_t(wi)].objectId = id;
     }
 
+    if (cache) {
+        for (int wi = 0; wi < kPoseWeapons; ++wi) {
+            PoseIdentityCache::Slot& slot = cache->slot[size_t(wi)];
+            if (!present[wi]) slot = PoseIdentityCache::Slot{};
+            else if (ident[wi]) slot = seen[size_t(wi)];
+            else if (slot.known) res.weapons[wi].objectId = slot.objectId;
+        }
+    }
     out = res;
     return true;
 }

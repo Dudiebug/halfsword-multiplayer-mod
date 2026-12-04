@@ -5,6 +5,7 @@
 #include "session/hsm_crypt_walk.h"
 #include "ue/hook.h"
 #include "ue/script_hook.h"
+#include "util/hsm_object_ident.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -53,11 +54,15 @@ struct Room {
     crypt::RoomSpawn spawn;   // crypts_host_spawns: the mod fills it (started when a player first stands in its SpawnCharacters box)
 };
 
-// Kept across levels: what the hooks learned about this build's functions.
+// Kept across levels: what the hooks learned about this build's functions. Each answer carries the identity of the
+// function it was learned from: the Crypts free functions as their blocks stream out and the next function made can get
+// the same address, and a stale OtherActor offset would read another function's parameters (public #3343; audit P0-2).
+struct FnKind { uint8_t kind; util::ObjectIdent ident; };
+struct FnOffset { int32_t off; util::ObjectIdent ident; };
 struct Persist {
     std::function<bool(const UObject*)> isModFighter;
-    std::unordered_map<UFunction*, uint8_t> hookKind;
-    std::unordered_map<UFunction*, int32_t> otherActorOffset;
+    std::unordered_map<UFunction*, FnKind> hookKind;
+    std::unordered_map<UFunction*, FnOffset> otherActorOffset;
     bool ruleInstalled = false;
     bool hostSpawns = true;
     bool likeGame = true;         // crypts_spawns_like_game: the game's point set and rolls per room, and a boss arena's boss guaranteed
@@ -464,8 +469,9 @@ void SpawnRoom(Room& r, const Env& env, uint32_t now) {
 // ---- the hooks
 
 uint8_t HookKindOf(UFunction* fn) {
+    const util::ObjectIdent ident = IdentityOf(reinterpret_cast<const UObject*>(fn));
     auto it = p.hookKind.find(fn);
-    if (it != p.hookKind.end()) return it->second;
+    if (it != p.hookKind.end() && it->second.ident == ident) return it->second.kind;
     const std::string n = ObjectName(reinterpret_cast<UObject*>(fn));
     uint8_t k = kHkNone;
     if (n.find("Box_Collision_SpawnLevel") != std::string::npos)
@@ -473,19 +479,20 @@ uint8_t HookKindOf(UFunction* fn) {
     else if (n.find("Destroy_Fallen_Actors") != std::string::npos || n.find("Destroy Fallen Actors") != std::string::npos) k = kHkFall;
     else if (n.find("Box_Collision_SpawnCharacters") != std::string::npos) k = kHkSpawnChars;
     else if (n.find("Master_Box_K2Node") != std::string::npos) k = kHkBox;
-    p.hookKind.emplace(fn, k);
+    p.hookKind[fn] = {k, ident};
     return k;
 }
 
 UObject* OtherActorOf(UFunction* fn, void* params) {
     if (!params) return nullptr;
+    const util::ObjectIdent ident = IdentityOf(reinterpret_cast<const UObject*>(fn));
     auto it = p.otherActorOffset.find(fn);
     int32_t off = -1;
-    if (it != p.otherActorOffset.end()) off = it->second;
+    if (it != p.otherActorOffset.end() && it->second.ident == ident) off = it->second.off;
     else {
         FProperty* pr = FindProperty(fn, "OtherActor");
         off = pr ? PropertyOffset(pr) : -1;
-        p.otherActorOffset.emplace(fn, off);
+        p.otherActorOffset[fn] = {off, ident};
     }
     if (off < 0) return nullptr;
     return *reinterpret_cast<UObject**>(static_cast<uint8_t*>(params) + off);

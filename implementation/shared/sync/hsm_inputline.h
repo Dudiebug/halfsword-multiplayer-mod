@@ -32,6 +32,14 @@ namespace hsm::sync {
 
 constexpr double kInputDecay[] = {1.0, 2.0 / 3.0, 1.0 / 3.0, 0.0};   // predicted frame k's share of the last turn
 constexpr size_t kInputDecaySteps = sizeof(kInputDecay) / sizeof(kInputDecay[0]);
+// The share of the last turn a prediction has given by x owner frames after its first predicted one: the integral of the
+// decay (each frame's share held for one frame), so it comes out the same however often Step is called (a receiver at
+// 144 FPS asks every 7 ms for a 60 Hz input stream).
+inline double InputDecayCum(double x) {
+    double sum = 0;
+    for (size_t k = 0; k < kInputDecaySteps && x > 0; ++k, x -= 1.0) sum += kInputDecay[k] * std::min(x, 1.0);
+    return sum;
+}
 constexpr size_t kTimelineKeep = 64;          // buffered frames per fighter (a second at 60 Hz)
 constexpr double kTimelineStaleMs = 500.0;    // no frame for this long: the fighter is idle, stop predicting turns
 
@@ -138,31 +146,35 @@ public:
         if (lookDue) {
             for (size_t i = 0; i < kAxisCount; ++i) {
                 if (!IsLookAxis(Axis(i))) continue;
-                s.frame.axes[i] = IsDeltaAxis(Axis(i)) ? Clamp(look[i] - owedTurn_[i]) : look[i];
+                if (!IsDeltaAxis(Axis(i))) { s.frame.axes[i] = look[i]; continue; }
+                const float net = look[i] - owedTurn_[i], out = Clamp(net);
+                s.frame.axes[i] = out;
+                owedTurn_[i] = out - net;   // what the clamp cut is owed to the next real turn, not lost
             }
-            owedTurn_.fill(0.f);
-            lookRun_ = 0;
+            lookRun_ = 0; predGiven_ = 0;
         } else {
             const bool late = haveLook_ && ownerNowTs - double(lastLookAt_) > cadenceMs * 1.5;
             const bool idle = !haveLook_ || ownerNowTs - double(lastLookAt_) > kTimelineStaleMs;
+            // The share to give is the decay's integral up to now less what earlier calls gave, so the turn does not depend
+            // on how often Step runs (the first predicted frame was due one cadence after the last real one).
+            const double x = late ? std::max(0.0, (ownerNowTs - double(lastLookAt_)) / cadenceMs - 1.0) : 0.0;
+            const double share = late && !idle ? InputDecayCum(x) - predGiven_ : 0.0;
+            if (late && !idle) predGiven_ += share;
             for (size_t i = 0; i < kAxisCount; ++i) {
                 if (!IsLookAxis(Axis(i))) continue;
                 if (!IsDeltaAxis(Axis(i))) { s.frame.axes[i] = haveLook_ ? lastLook_.axes[i] : 0.f; continue; }
-                float v = 0.f;
-                if (late && !idle) {
-                    v = float(lastLook_.axes[i] * kInputDecay[std::min<size_t>(lookRun_, kInputDecaySteps - 1)]);
-                    owedTurn_[i] += v;
-                }
+                const float v = float(lastLook_.axes[i] * share);
+                owedTurn_[i] += v;
                 s.frame.axes[i] = v;
             }
-            if (late) { s.predicted = s.lookPredicted = true; ++lookRun_; }
+            if (late) { s.predicted = s.lookPredicted = true; lookRun_ = uint32_t(x + 1e-6); }
         }
         if (haveLook_) { s.frame.controlYaw = lastLook_.controlYaw; s.frame.controlPitch = lastLook_.controlPitch; }
         s.predictedFrames = std::max(mainRun_, lookRun_);
         return s;
     }
 
-    void Clear() { queue_.clear(); haveLast_ = haveLook_ = haveApplied_ = haveRx_ = false; mainRun_ = lookRun_ = 0; owedTurn_.fill(0.f); }
+    void Clear() { queue_.clear(); haveLast_ = haveLook_ = haveApplied_ = haveRx_ = false; mainRun_ = lookRun_ = 0; predGiven_ = 0; owedTurn_.fill(0.f); }
     size_t Buffered() const { return queue_.size(); }
     uint16_t OwnerDelayMs() const { return delayMs_; }
 
@@ -176,6 +188,7 @@ private:
     bool haveLast_ = false, haveLook_ = false, haveApplied_ = false, haveRx_ = false;
     uint32_t appliedSeq_ = 0, lastExec_ = 0, lastLookAt_ = 0;
     uint32_t mainRun_ = 0, lookRun_ = 0;
+    double predGiven_ = 0;      // the share of lastLook_'s turn the prediction has already given
     uint16_t delayMs_ = 0;
     std::array<float, kAxisCount> owedTurn_{};
 };

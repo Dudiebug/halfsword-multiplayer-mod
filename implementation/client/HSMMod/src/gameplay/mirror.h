@@ -69,6 +69,7 @@ private:
     int32_t standInIndex_ = -1;
     OwnerStreams streams_;
     StandIns standIns_;
+    PoseIdentityBook poseIds_;   // rev 57: the stream's weapon identities between its keyframes
     std::unique_ptr<sync::LinkSim<Packet, 256>> link_;
     Adapter* adapter_ = nullptr;             // for the damage guard (FighterOf)
     double nextLogMs_ = 0;

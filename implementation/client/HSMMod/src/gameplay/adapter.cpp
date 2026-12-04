@@ -1773,11 +1773,11 @@ bool Adapter::PushWeapon(UObject* willie, int slot, const FVector& impulse) {
     if (!willie || slot < 0 || slot > 1) return false;
     UObject** field = Field<UObject*>(willie, slot == 0 ? "Weapon R" : "Weapon L");
     UObject* weapon = field ? *field : nullptr;
-    if (!weapon || ObjectAt(ObjectIndex(weapon)) != weapon) return false;
+    if (!weapon || !InObjectArray(weapon) || IsGarbage(weapon)) return false;   // a slot variable can hold anything
     Call root(weapon, "K2_GetRootComponent");
     if (!root.invoke()) return false;
     UObject* comp = root.get<UObject*>("ReturnValue");
-    if (!comp || ObjectAt(ObjectIndex(comp)) != comp) return false;
+    if (!comp || !InObjectArray(comp) || IsGarbage(comp)) return false;
     return Call(comp, "AddImpulse").set<FVector>("Impulse", impulse).setName("BoneName", FName{}).set<bool>("bVelChange", false).invoke();
 }
 
@@ -2191,11 +2191,15 @@ constexpr const char* kGameManagerClass = "BP_GameManager_C";   // the level's o
 // The career's "Available Combat Events" (Str_Passport_CombatEvent1 elements): on the save object or the game instance.
 // The mod's own temporary save objects hold an empty list, so the longest list found is the career's.
 struct EventList { UObject* owner = nullptr; const uint8_t* data = nullptr; int32_t num = 0, stride = 0; };
+// A holder that is safe to read: not destroyed, and its class still in the object array (a dying object's ClassPrivate can be
+// garbage; public #4373, and the crashes right after "Available Combat Events: inner property unreadable").
+bool LiveHolder(const UObject* o) { return o && !IsGarbage(o) && LiveClass(ClassOf(o)); }
 EventList FindEventList(UObject* gi) {
     EventList best;
     std::vector<UObject*> holders = FindInstances(kSaveGameClass);
     if (gi) holders.push_back(gi);
     for (UObject* o : holders) {
+        if (!LiveHolder(o)) continue;
         FProperty* p = o ? FindProperty(ClassOf(o), "Available Combat Events") : nullptr;
         if (!p || PropertyType(p) != "ArrayProperty" || PropertySize(p) != int32_t(sizeof(ScriptArray))) continue;
         const FProperty* inner = ArrayInner(p);
@@ -2226,6 +2230,7 @@ std::string EventListWhy(UObject* o) {
 std::string GiIntText(const UObject* gi, const FProperty* p) {
     if (!gi || !p) return "?";
     const uint8_t* at = reinterpret_cast<const uint8_t*>(gi) + PropertyOffset(p);
+    if (PropertyOffset(p) < 0 || !ReadableMem(at, size_t(std::max<int32_t>(PropertySize(p), 0)))) return "unreadable";
     if (PropertySize(p) == 8) { int64_t v = 0; std::memcpy(&v, at, sizeof v); return std::to_string(v); }
     if (PropertySize(p) == 4) { int32_t v = 0; std::memcpy(&v, at, sizeof v); return std::to_string(v); }
     return std::to_string(PropertySize(p)) + " bytes";
@@ -2236,8 +2241,9 @@ void LogEventHolders(UObject* gi) {
     std::vector<UObject*> holders = FindInstances(kSaveGameClass);
     if (gi) holders.push_back(gi);
     for (UObject* o : holders)
-        if (o) HSM_LOG("progression: %s: Available Combat Events: %s", ObjectName(o).c_str(), EventListWhy(o).c_str());
+        if (LiveHolder(o)) HSM_LOG("progression: %s: Available Combat Events: %s", ObjectName(o).c_str(), EventListWhy(o).c_str());
     if (!gi) return;
+    if (!LiveHolder(gi)) return;
     const uint8_t* tier = Field<uint8_t>(gi, "Player Tier");
     const std::string tierText = tier ? std::to_string(*tier) : "?";
     HSM_LOG("progression: GI: Player Funds %s, Player Tier %s, BP_GameManager_C %s", GiIntText(gi, FindProperty(ClassOf(gi), "Player Funds")).c_str(),
@@ -2516,8 +2522,15 @@ void Adapter::QuitGame() {
 // its object path through KismetSystemLibrary (MakeSoftClassPath -> Conv_SoftClassPathToSoftClassRef ->
 // LoadClassAsset_Blocking). A hitch the first time; nullptr when the path does not resolve.
 UClass* Adapter::LoadClassBlocking(const std::string& path) {
-    UObject* ksl = nullptr;
-    if (UObject* cls = FindObject("KismetSystemLibrary", "Class")) ksl = DefaultObject(reinterpret_cast<UClass*>(cls));
+    // The library's default object, found once and checked by its slot on each reuse (a scan of the object array otherwise).
+    static UObject* cachedKsl = nullptr;
+    static int32_t cachedKslIndex = -1;
+    if (!cachedKsl || ObjectAt(cachedKslIndex) != cachedKsl || IsGarbage(cachedKsl)) {
+        cachedKsl = nullptr;
+        if (UObject* cls = FindObject("KismetSystemLibrary", "Class")) cachedKsl = DefaultObject(reinterpret_cast<UClass*>(cls));
+        cachedKslIndex = cachedKsl ? ObjectIndex(cachedKsl) : -1;
+    }
+    UObject* ksl = cachedKsl;
     if (!ksl) return nullptr;
     FStringArgHolder str(path);
     Call make(ksl, "MakeSoftClassPath");
@@ -2634,11 +2647,29 @@ std::vector<UObject*> Adapter::AllWillies() {
     std::vector<UObject*> out;
     // Destroyed fighters stay in the object array until garbage collection; once the destroy is over only their
     // garbage flag tells them apart (the purges destroyed them again every second, test 2).
-    // FindInstances matches class names exactly, so the zombie class (a child of Willie_BP_C, no new fields) is
-    // scanned on its own: without it the Zombies format's bots are invisible to every scan (#561).
-    for (const char* cls : {kWillieClass, kZombieClass})
-        for (UObject* w : FindInstances(cls))
-            if ((!destroyAware_ || (!IsGarbage(w) && !BeingDestroyed(w))) && !IsParked(w)) out.push_back(w);
+    // Class names match exactly, so the zombie class (a child of Willie_BP_C, no new fields) is its own match: without it the
+    // Zombies format's bots are invisible to every scan (#561). One pass over the object array for both, each class named
+    // once; fighters first, then zombies, as two scans gave them.
+    std::vector<UObject*> zombies;
+    std::unordered_map<const UClass*, int> kindOf;   // 0 neither, 1 Willie_BP_C, 2 zombie
+    for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
+        UObject* w = ObjectAt(i);
+        if (!w || IsDefaultObject(w) || IsGarbage(w)) continue;
+        const UClass* c = ClassOf(w);
+        auto it = kindOf.find(c);
+        if (it == kindOf.end()) {
+            int kind = 0;
+            if (LiveClass(c)) {
+                const std::string name = ObjectName(reinterpret_cast<const UObject*>(c));
+                kind = name == kWillieClass ? 1 : name == kZombieClass ? 2 : 0;
+            }
+            it = kindOf.emplace(c, kind).first;
+        }
+        if (it->second == 0) continue;
+        if ((destroyAware_ && BeingDestroyed(w)) || IsParked(w)) continue;
+        (it->second == 1 ? out : zombies).push_back(w);
+    }
+    out.insert(out.end(), zombies.begin(), zombies.end());
     return out;
 }
 

@@ -335,6 +335,9 @@ struct Config {
     // ue4ss_wait=1 (default): with order=after, UE4SS loads once the game has made its first ProcessEvent call (at most 60 s;
     // shared/session/hsm_ue4ss_wait.h, public #4221); 0: at once, as soon as HSMMod's hook is in.
     bool ue4ssWait = true;
+    // ue4ss_wait=call: the old wait, for the first ProcessEvent call from any thread. By default the wait is for the first
+    // actor tick on the game thread: the first call often comes from an asset-loading thread 13-31 s earlier (audit P0-4).
+    bool ue4ssWaitAnyCall = false;
     // ---- competitive netcode (protocol rev 42; docs/PLAN_COMPETITIVE_NETCODE.md). On by default: competitive=0 goes back to the old behaviour. ----
     // competitive=1: the competitive preset. Every netcode key below takes its competitive default (playout 0.85 / 4 ms,
     // input_delay auto, deflect 1, late_send 1, combat_copies 1, min_fps 60) unless the key itself is in the file.
@@ -345,6 +348,10 @@ struct Config {
     // combat_copies=1: every blow (HitClaim) and blade knock also goes once unreliably, beside the reliable copy: a lost
     // packet then costs nothing instead of a resend round trip. Duplicates are dropped by claim id. Sender's setting.
     bool combatCopies = false;
+    // coalesce_sends=1 ([net], default on): the unreliable streams (Pose, Vitals, BodyState, GrabState refreshes, inputs) a tick makes
+    // leave together at the end of that tick, one datagram per peer instead of one each (net/steam_transport.h). Nothing waits past
+    // its own tick. 0: every one goes at once, as before.
+    bool coalesceSends = true;
     // input_timeline=1: send this machine's input timeline (rev 42 InputBatch: the newest 8 input frames, ~600 bytes, every
     // input frame to the host and every mesh peer, relayed by the host). Receivers only measure it (the netstats line's input
     // margin and predicted share; docs/PLAN_COMPETITIVE_NETCODE.md Phase 4 is not done), and it is ~55% of a player's stream
@@ -364,6 +371,9 @@ struct Config {
     double playoutMarginMs = 6.0;
     // standin_lead_ms (0-120): sample the stand-ins this far toward the present (extrapolated, capped). Per machine.
     double standinLeadMs = 0.0;
+    // playout_rate_slew (default on): the stand-ins' playback clock follows its target at +-2% of real time instead of jumping or
+    // stalling (a miss past 250 ms still resyncs at once). 0: as before. Per machine.
+    bool playoutRateSlew = true;
     // input_delay = 0 (off) | auto | 1..4 frames: owner sync, every player's own buttons and movement wait this long
     // (never the look axes), so their inputs reach the other machines before they execute (sync/hsm_inputline.h).
     // Fixed for the match and the same for everyone: the host's value rules (lobby key hsm_delay). Read on the host.

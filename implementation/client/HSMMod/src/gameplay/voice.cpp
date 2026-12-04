@@ -126,7 +126,7 @@ void Voice::Chunk(std::vector<uint8_t> enc, const std::vector<int16_t>* pcm24, f
     const bool open = set_.mic == voice::Mic::Open ? gate_.Feed(db, nowMs) : keyDown;
     gateOpen_ = open;
     if (open && monitor_ && pcm24 && !pcm24->empty()) {
-        if (!audioRun_ && !deviceFailed_) StartDevice();
+        if (!audioRun_ && DeviceMayStart(nowMs)) StartDevice();
         std::lock_guard<std::mutex> lock(mu_);
         mixer_.SetGains(kSelf, {1.f, 1.f});
         mixer_.Push(kSelf, pcm24->data(), pcm24->size());
@@ -207,18 +207,17 @@ void Voice::Capture(bool mayTalk, bool keyAllowed, bool meter, uint32_t nowMs, C
 void Voice::Receive(uint8_t entity, uint16_t seq, bool adpcm, const uint8_t* data, size_t size, uint32_t nowMs) {
     if (entity == kSelf || entity >= voice::kMaxSpeakers) return;
     if (!seq_[entity].Accept(seq, nowMs)) { ++stats_.late; return; }
-    std::vector<int16_t> pcm;
+    std::vector<int16_t>& pcm = rxPcm_;
     if (adpcm) {
-        std::vector<int16_t> raw;
-        if (!voice::DecodeAdpcm(data, size, raw)) { ++stats_.badChunks; return; }
-        voice::Upsample16To24(raw.data(), raw.size(), pcm);
+        if (!voice::DecodeAdpcm(data, size, rxRaw_)) { ++stats_.badChunks; return; }
+        voice::Upsample16To24(rxRaw_.data(), rxRaw_.size(), pcm);
     } else if (!steam::DecompressVoice(data, size, voice::kSampleRate, pcm)) {
         ++stats_.badChunks; return;
     }
     if (pcm.empty()) { ++stats_.badChunks; return; }
     ++stats_.received; stats_.receivedBytes += uint32_t(size);
     heardAt_[entity] = nowMs ? nowMs : 1;
-    if (!audioRun_ && !deviceFailed_) StartDevice();
+    if (!audioRun_ && DeviceMayStart(nowMs)) StartDevice();
     std::lock_guard<std::mutex> lock(mu_);
     mixer_.Push(entity, pcm.data(), pcm.size());
 }
@@ -259,6 +258,16 @@ void Voice::Stop() {
     mixer_.Clear();
 }
 
+// waveOutOpen can fail for a moment (a device being switched, the audio service restarting): try again every 5 s.
+bool Voice::DeviceMayStart(uint32_t nowMs) {
+    if (!deviceFailed_) return true;
+    if (!retryArmed_) { retryArmed_ = true; retryAt_ = nowMs + 5000; return false; }
+    if (int32_t(nowMs - retryAt_) < 0) return false;
+    retryArmed_ = false;
+    deviceFailed_ = false;
+    return true;
+}
+
 bool Voice::StartDevice() {
     if (audioRun_) return true;
     if (audio_.joinable()) audio_.join();   // a loop that ended on its own (no device)
@@ -281,7 +290,7 @@ void Voice::AudioLoop() {
     HWAVEOUT out = nullptr;
     const MMRESULT r = done ? waveOutOpen(&out, WAVE_MAPPER, &fmt, DWORD_PTR(done), 0, CALLBACK_EVENT) : MMSYSERR_ERROR;
     if (r != MMSYSERR_NOERROR) {
-        HSM_LOG("voice: could not open the audio output (waveOutOpen %u); other players' voices are not played", unsigned(r));
+        HSM_LOG("voice: could not open the audio output (waveOutOpen %u); other players' voices are not played; trying again in 5 s", unsigned(r));
         if (done) CloseHandle(done);
         deviceFailed_ = true;
         audioRun_ = false;

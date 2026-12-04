@@ -5,6 +5,7 @@
 // whose attacker is its victim, and one message type decoded as another.
 #include "hsm_owner.h"
 #include "session/hsm_lease.h"
+#include <random>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -72,6 +73,46 @@ static void TestPoseRoundTrip() {
     std::printf("pose message: %zu bytes (payload %zu, max message %zu)\n", bytes.size(), m.pose.size(), kPoseMsgMaxBytes);
     CHECK(kPoseMsgMaxBytes == kPoseMsgHeaderBytes + sync::kPoseFrameMaxBytes);
     CHECK(bytes.size() <= kPoseMsgMaxBytes && kPoseMsgMaxBytes <= kUnfragmentedBytes && kUnfragmentedBytes == 1200);
+}
+
+// Rev 57: weapon identity rides only some frames of a stream; the receiver's book keeps it per fighter and epoch.
+static void TestPoseIdentityBook() {
+    sync::PoseIdentitySender snd;
+    PoseMsg m = SomePose();
+    PoseFrame f = SomeFrame();
+    PoseIdentityBook book;
+    auto make = [&](uint8_t entity, uint8_t epoch, uint32_t ts) {
+        f.tsMs = ts; m.entity = entity; m.epoch = epoch;
+        sync::EncodePoseInto(f, m.pose, &snd);
+        return Encode(m);
+    };
+    PoseMsg out; PoseFrame d;
+    for (uint32_t i = 0; i < 20; ++i) {
+        const std::vector<uint8_t> b = make(3, 1, 1000 + i);
+        CHECK(DecodePoseFrame(b.data(), b.size(), out, d, &book));
+        CHECK(d.weapons[0].classHash == 0xABCDEF01u && Vec3Dist(d.weapons[0].tip, f.weapons[0].tip) < 0.3);
+    }
+    const std::vector<uint8_t> quiet = make(3, 1, 2000);   // a frame without identity
+    CHECK(quiet.size() + 16 <= Encode(SomePose()).size() + 1);
+    CHECK(DecodePoseFrame(quiet.data(), quiet.size(), out, d, &book) && d.weapons[0].classHash == 0xABCDEF01u);
+    CHECK(DecodePoseFrame(quiet.data(), quiet.size(), out, d) && d.weapons[0].classHash == 0);               // no book: unidentified
+    CHECK(DecodePoseFrame(quiet.data(), quiet.size(), out, d, &book) && d.weapons[0].classHash == 0xABCDEF01u);
+    PoseIdentityBook other;
+    CHECK(DecodePoseFrame(quiet.data(), quiet.size(), out, d, &other) && d.weapons[0].classHash == 0);       // another machine's book knows nothing
+    // Another epoch is another stream: its cache starts empty. Another entity has its own.
+    std::vector<uint8_t> next = quiet; next[4] = 3; next[5] = 2;   // entity 3, epoch 2: the envelope's bytes after the header
+    CHECK(DecodePoseFrame(next.data(), next.size(), out, d, &book) && out.epoch == 2 && d.weapons[0].classHash == 0);
+    next[4] = 4; next[5] = 1;
+    CHECK(DecodePoseFrame(next.data(), next.size(), out, d, &book) && d.weapons[0].classHash == 0);
+    // The two-step decode touches the book only in its second step.
+    PoseIdentityBook split;
+    snd = sync::PoseIdentitySender{};   // a new stream starts with its identity
+    const std::vector<uint8_t> first = make(5, 0, 3000);
+    CHECK(DecodePoseEnvelope(first.data(), first.size(), out));
+    CHECK(split.For(5, 0)->slot[0].known == false);
+    CHECK(DecodePoseBody(first.data(), out, d, &split) && split.For(5, 0)->slot[0].known && split.For(5, 0)->slot[0].classHash == 0xABCDEF01u);
+    split.Forget(5);
+    CHECK(!split.For(5, 0)->slot[0].known && split.For(0, 0) == nullptr && split.For(uint8_t(kMaxWillies + 1), 0) == nullptr);
 }
 
 static void TestPoseRejects() {
@@ -286,16 +327,67 @@ static void TestClaims() {
     m = stab; m.rawDamage = 0; CHECK(bad(m));                                   // nothing to apply
     m = stab; m.rawDamage = combat::kMaxStuckRawDamage * 2; CHECK(bad(m));     // out of range
     m = stab; m.source = combat::StrikeSource::Body; CHECK(bad(m));             // no blade
-    m = c; m.rawDamage = 100; CHECK(bad(m));                                    // only a Stuck claim has a damage
+    m = c; m.rawDamage = 100; CHECK(!bad(m));                                   // only a Stuck claim has a damage: another's is not sent (rev 57)
+    { const auto nb = Encode(HitClaimMsg{ m }); HitClaimMsg o; CHECK(Decode(nb.data(), nb.size(), o) && o.claim.rawDamage == 0); }
+}
+
+// Batch (rev 57): a tick's Pose / Vitals / BodyState messages in one datagram.
+static void TestBatch() {
+    sync::PoseIdentitySender snd;
+    PoseMsg m = SomePose(); PoseFrame f = SomeFrame();
+    std::vector<std::vector<uint8_t>> items;
+    for (uint8_t e = 1; e <= 5; ++e) { f.tsMs = 1000 + e; m.entity = e; sync::EncodePoseInto(f, m.pose, &snd); items.push_back(Encode(m)); }
+    VitalsMsg v; v.entity = 2; items.push_back(Encode(v));
+    { Writer w; w.header(MsgType::BodyState); w.u8(1); items.push_back(w.buf); }   // typed by its header; its own decoder checks the body
+    std::vector<uint8_t> out;
+    const size_t k = EncodeBatch(items, out);
+    CHECK(k >= 1 && k <= items.size() && out.size() <= kMaxBatchBytes);
+    size_t fit = 0, bytes = kBatchHeader; for (const auto& it : items) { if (bytes + 2 + it.size() > kMaxBatchBytes || fit == kMaxBatchItems) break; bytes += 2 + it.size(); ++fit; }
+    CHECK(k == fit && out.size() == bytes);                     // the longest prefix that fits, no more and no less
+    BatchMsg b;
+    CHECK(Decode(out.data(), out.size(), b) && b.items.size() == k);
+    for (size_t i = 0; i < k; ++i) CHECK(b.items[i] == items[i]);
+    PoseMsg back; CHECK(Decode(b.items[0].data(), b.items[0].size(), back) && back.entity == 1);
+    // A small batch holds everything; the last (BodyState) item is allowed.
+    std::vector<std::vector<uint8_t>> two = {items[5], items[6]};
+    CHECK(EncodeBatch(two, out) == 2 && Decode(out.data(), out.size(), b) && b.items.size() == 2 && b.items[1] == items[6]);
+    // The encoder refuses what a batch may not hold: another type, a batch, an empty or foreign-revision item; one over the limit.
+    { Writer w; w.header(MsgType::Chat); std::vector<std::vector<uint8_t>> bad = {w.buf, items[0]}; CHECK(EncodeBatch(bad, out) == 0); }
+    { std::vector<std::vector<uint8_t>> nested = {out}; CHECK(EncodeBatch(nested, out) == 0); }
+    { std::vector<std::vector<uint8_t>> e = {std::vector<uint8_t>{}}; CHECK(EncodeBatch(e, out) == 0); }
+    { std::vector<uint8_t> huge = items[0]; huge.resize(kMaxBatchBytes); std::vector<std::vector<uint8_t>> h = {huge}; CHECK(EncodeBatch(h, out) == 0); }
+    CHECK(EncodeBatch({}, out) == 0);
+    // Hostile bytes.
+    std::vector<uint8_t> good; CHECK(EncodeBatch(two, good) == 2);
+    CHECK(!Decode(good.data(), good.size() - 1, b));                   // truncated
+    { std::vector<uint8_t> x = good; x.push_back(0); CHECK(!Decode(x.data(), x.size(), b)); }   // trailing byte
+    { std::vector<uint8_t> x = good; x[kBatchHeader - 1] = 0; CHECK(!Decode(x.data(), x.size(), b)); }   // none
+    { std::vector<uint8_t> x = good; x[kBatchHeader - 1] = 3; CHECK(!Decode(x.data(), x.size(), b)); }   // one more than there is
+    { std::vector<uint8_t> x = good; x[kBatchHeader - 1] = uint8_t(kMaxBatchItems + 1); CHECK(!Decode(x.data(), x.size(), b)); }
+    { std::vector<uint8_t> x = good; x[kBatchHeader] = 0; x[kBatchHeader + 1] = 0; CHECK(!Decode(x.data(), x.size(), b)); }   // an empty item
+    { std::vector<uint8_t> x = good; x[kBatchHeader] = 0xFF; x[kBatchHeader + 1] = 0xFF; CHECK(!Decode(x.data(), x.size(), b)); }   // a length past the datagram
+    { std::vector<uint8_t> x = good; x[kBatchHeader + 2 + 3] = uint8_t(MsgType::Chat); CHECK(!Decode(x.data(), x.size(), b)); }   // an item of a type a batch may not hold
+    { std::vector<uint8_t> x = good; x[kBatchHeader + 2 + 2] ^= 1; CHECK(!Decode(x.data(), x.size(), b)); }   // an item of another revision
+    { std::vector<uint8_t> x(kMaxBatchBytes + 1, 0); CHECK(!Decode(x.data(), x.size(), b)); }
+    // Random damage never crashes and never decodes to something the encoder would not make.
+    std::mt19937 rng(5);
+    for (int i = 0; i < 4000; ++i) {
+        std::vector<uint8_t> x = good;
+        for (int j = 0; j < 1 + int(rng() % 4); ++j) x[rng() % x.size()] ^= uint8_t(1u << (rng() % 8));
+        BatchMsg y;
+        if (Decode(x.data(), x.size(), y)) { std::vector<uint8_t> re; CHECK(EncodeBatch(y.items, re) == y.items.size() && re == x); }
+    }
 }
 
 int main() {
     TestPoseRoundTrip();
+    TestPoseIdentityBook();
     TestPoseRejects();
     TestPoseAdmissionAndFrameDecode();
     TestVitals();
     TestPoseCarriesVitals();
     TestClaims();
+    TestBatch();
     std::printf(g_fail ? "%d FAILED\n" : "all owner protocol tests passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

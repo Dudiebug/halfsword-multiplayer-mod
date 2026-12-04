@@ -26,6 +26,9 @@ void HookFunctionsMatching(std::function<bool(const std::string& functionName)> 
 bool HookNative(void* target, void* detour, void** original, const char* label);
 // The game thread: first a guess, the thread of the first ProcessEvent call (0 before it); NoteGameThread corrects it.
 unsigned long GameThreadId();
+// Whether NoteGameThread has run (an actor's ReceiveTick on the game thread): the engine and world are up. The first
+// ProcessEvent call can come from an asset-loading thread long before that (December logs: 13-31 s).
+bool GameThreadConfirmed();
 // Called from an actor's ReceiveTick, which only the game thread runs. The bundled UE4SS makes the first ProcessEvent call
 // from its own thread, and with that guess every game-thread check (the script VM hooks: claims, fx, gore) refused the game.
 void NoteGameThread();

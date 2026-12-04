@@ -3,6 +3,7 @@
 #include "gameplay/crypts_loot.h"
 #include "log.h"
 #include "ue/hook.h"
+#include "util/hsm_object_ident.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -66,7 +67,10 @@ struct State {
     // the rule's (kept from Arm to the next Arm)
     const crypts::Layout* armed = nullptr;
     bool coop = false;        // a client in the host's shared Crypts: same rule, the rooms come from the host
-    std::unordered_map<UClass*, uint8_t> kind;
+    // A class's kind, with the identity of the class it was decided for: kept across a level load (most classes stay),
+    // and a class freed with its level whose address comes back as another class is decided afresh (audit P0-2).
+    struct ClassKind { uint8_t kind; util::ObjectIdent ident; };
+    std::unordered_map<UClass*, ClassKind> kind;
     int blocked[kKinds] = {};
     // this level's build
     const crypts::Layout* layout = nullptr;
@@ -99,8 +103,9 @@ const char* PartName(crypts::Part p) { return p == crypts::Part::Module ? "modul
 
 uint8_t KindOf(UClass* c) {
     if (!c) return kOther;
+    const util::ObjectIdent ident = IdentityOf(reinterpret_cast<const UObject*>(c));
     auto it = g.kind.find(c);
-    if (it != g.kind.end()) return it->second;
+    if (it != g.kind.end() && it->second.ident == ident) return it->second.kind;
     uint8_t k = kOther;
     for (UClass* s = c; s && k == kOther; s = SuperOf(s)) {
         const std::string n = ObjectName(reinterpret_cast<UObject*>(s));
@@ -108,7 +113,7 @@ uint8_t KindOf(UClass* c) {
         else if (n == kBlockClass) k = kRoom;
         else if (n == kDirectorClass) k = kDirector;
     }
-    g.kind.emplace(c, k);
+    g.kind[c] = {k, ident};
     return k;
 }
 
@@ -475,7 +480,7 @@ static void StartCoop(UObject* context, Adapter& adapter, uint32_t nowMs) {
 const crypts::Layout* OnLevel(UObject* context, Adapter& adapter, uint32_t nowMs) {
     const crypts::Layout* armed = g.armed;
     const bool coop = g.coop;
-    std::unordered_map<UClass*, uint8_t> kind = std::move(g.kind);
+    auto kind = std::move(g.kind);
     int blocked[kKinds];
     for (int k = 0; k < kKinds; ++k) blocked[k] = g.blocked[k];
     g = State{};

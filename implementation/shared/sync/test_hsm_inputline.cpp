@@ -100,6 +100,33 @@ static void TestPredictionAndPayback() {
     CHECK(t.Buffered() == 0);
 }
 
+// A 144 FPS receiver steps every 6.9 ms for a 60 Hz sender: the predicted turn follows the owner's time, not the receiver's frames.
+static void TestPredictionAtHighFps() {
+    const double cad = 1000.0 / 60.0, dt = 1000.0 / 144.0;
+    InputTimeline t;
+    InputBatch b; b.entity = 1; b.frames.push_back({1000, Frame(1, 9.f, 1.f)});
+    t.Push(b, 990);
+    t.Step(1000, cad);
+    double total = 0, atTwoAndHalf = 0, peak = 0;
+    for (double now = 1000 + dt; now <= 1000 + cad * 6; now += dt) {
+        const TimelineStep st = t.Step(now, cad);
+        total += st.frame.axes[kTurn];
+        peak = std::max(peak, double(st.frame.axes[kTurn]));
+        if (now <= 1000 + cad * 2.5) atTwoAndHalf = total;
+    }
+    CHECK(std::fabs(total - 18.0) < 1e-3);                 // 9 + 6 + 3, as at 60 Hz
+    CHECK(peak < 9.0 * (0.5 + dt / cad) + 0.01);             // the first step catches up to the late threshold (1.5 frames); the rest is dt-sized
+    CHECK(std::fabs(atTwoAndHalf - 12.0) < 0.6);            // 1.5 frames in: 9 + half of 6 - not yet 18
+    // What the clamp cut from a real turn is carried to the next one.
+    InputTimeline c;
+    InputBatch r; r.entity = 1; r.frames.push_back({1000, Frame(1, kAxisLimit * 3, 0.f)}); r.frames.push_back({1000 + 1000.0 / 60 + 1, Frame(2, 0.f, 0.f)});
+    c.Push(r, 900);
+    TimelineStep s1 = c.Step(1000, cad);
+    CHECK(std::fabs(s1.frame.axes[kTurn] - kAxisLimit) < 1e-4);
+    TimelineStep s2 = c.Step(1000 + cad + 2, cad);
+    CHECK(std::fabs(s2.frame.axes[kTurn] - kAxisLimit) < 1e-4);   // the second limit's worth of the cut turn
+}
+
 // With nothing for a long time the fighter is idle: no predicted turn.
 static void TestIdle() {
     InputTimeline t;
@@ -150,6 +177,7 @@ int main() {
     TestSender();
     TestOnTime();
     TestPredictionAndPayback();
+    TestPredictionAtHighFps();
     TestIdle();
     TestLevelsNotSummed();
     TestOwnerClock();

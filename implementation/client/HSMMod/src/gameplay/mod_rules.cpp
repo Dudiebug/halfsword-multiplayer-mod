@@ -2,6 +2,7 @@
 #include "util/hsm_ini.h"
 #include "match/hsm_online_rules.h"
 #include <cstdio>
+#include <algorithm>
 #include <ctime>
 #include <windows.h>
 #include <psapi.h>
@@ -53,8 +54,18 @@ bool FileExists(const std::wstring& p) {
 }
 // The first 8 MB of a file ("" when it can't be read): a proxy's bytes, HS Enhancer's settings.
 std::string ReadFileHead(const std::wstring& path) {
+    constexpr long long kMaxHead = 8LL * 1024 * 1024;
     std::string text;
-    if (FILE* f = _wfopen(path.c_str(), L"rb")) { text.resize(8 * 1024 * 1024); text.resize(std::fread(text.data(), 1, text.size(), f)); std::fclose(f); }
+    if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+        // Sized to the file (capped), not to the cap: this is called for a few-KB settings file every few seconds.
+        long long size = 0;
+        if (_fseeki64(f, 0, SEEK_END) == 0) size = _ftelli64(f);
+        if (size > 0 && _fseeki64(f, 0, SEEK_SET) == 0) {
+            text.resize(size_t(std::min(size, kMaxHead)));
+            text.resize(std::fread(text.data(), 1, text.size(), f));
+        }
+        std::fclose(f);
+    }
     return text;
 }
 
@@ -466,12 +477,28 @@ bool LockedStill() { return g_hseLockedThisGame && !g_hseUnlocked; }
 // mid-write) and it counts as unlocked until the game closes. Off at the start: a feature turned on counts until it is
 // off again; one turned on while HSE's keys were held (only its menu, left open, could do that) counts until the game
 // closes. The report then names HS Enhancer, and the host judges it.
+// HS Enhancer's settings file, read again only when its write time or size changed (or `force`): the check runs every 5 s on the game thread.
+std::string HseText(bool force) {
+    static std::string text;
+    static FILETIME stamp{};
+    static DWORD sizeLow = 0;
+    static bool known = false;
+    const std::wstring path = HseIniPath();
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    const bool statted = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) != 0;
+    if (statted && known && !force && CompareFileTime(&a.ftLastWriteTime, &stamp) == 0 && a.nFileSizeLow == sizeLow) return text;
+    text = ReadFileHead(path);
+    known = statted;
+    if (statted) { stamp = a.ftLastWriteTime; sizeLow = a.nFileSizeLow; }
+    return text;
+}
 void CheckHseLock() {
     const ULONGLONG now = GetTickCount64();
     if (now < g_hseNextCheck) return;
     g_hseNextCheck = now + 5000;
     if (LockedStill()) {
-        const std::vector<std::string> problems = HseLockProblems(ReadFileHead(HseIniPath()));
+        // A read that found a problem is confirmed by a fresh read (one could catch HSE mid-write), never by the cached text.
+        const std::vector<std::string> problems = HseLockProblems(HseText(g_hseMisses > 0));
         if (problems.empty()) { g_hseMisses = 0; return; }
         if (++g_hseMisses < 2) return;
         g_hseUnlocked = true;
@@ -479,7 +506,7 @@ void CheckHseLock() {
         return;
     }
     if (!g_hseStartOff || g_hseHeldOn || !enhancer::Detected()) return;
-    const std::vector<std::string> problems = HseStartOffProblems(ReadFileHead(HseIniPath()));
+    const std::vector<std::string> problems = HseStartOffProblems(HseText(false));
     const bool on = !problems.empty();
     if (on && enhancer::hold::On()) {
         g_hseHeldOn = true;
@@ -542,7 +569,8 @@ void HoldTick(const Lobby& lobby) {
     g_hseHoldWanted = wanted;
     if (wanted) {
         g_hseNextCheck = 0;
-        CheckHseLock();   // the file read again before the report says locked
+        HseText(true);    // the file read again before the report says locked
+        CheckHseLock();
         // HSE's menu key as HSE has it (read at its start; a new one is saved at once): the hold lets it through.
         enhancer::hold::MenuKey(HseMenuKey(ReadFileHead(HseIniPath())));
     }

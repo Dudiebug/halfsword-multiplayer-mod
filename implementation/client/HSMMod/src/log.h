@@ -12,6 +12,9 @@ void NoteLastBlow(int attacker, int striker, int source, const char* component, 
 // Called every game tick (crash_log.cpp): once the game has run kFaultSurvivedMs past the last logged fault, logs
 // "crash: the game still runs ..." (the engine's crash reporter may still end it) and re-arms the minidump.
 void NoteGameCarriedOn();
+// The mod-rules restart (Session::RestartGame): a new copy has started and this one quits. From here the fault handler writes no
+// minidump and no "crash: fault" line (a teardown fault is not a crash), and the log gets its clean-exit line now (LogExit).
+void NoteRestarting();
 // DllMain, DLL_PROCESS_DETACH of a process exit: appends kCleanExitLine (shared/session/hsm_report.h) to HSMMod.log with
 // kernel32 only; the C runtime's streams may be closed by then. A crash never gets here (TerminateProcess skips it).
 void LogExit();

@@ -61,8 +61,9 @@ static PoseFrame BuildFkFrame(std::mt19937& rng, double k, int numWeapons, doubl
         ws.rot = AxisAngleQuat(V3{u(rng), u(rng), u(rng) + 0.01}, u(rng) * 180.0);
         ws.vel = V3{u(rng) * kVLinMax, u(rng) * kVLinMax, u(rng) * kVLinMax};
         ws.angVelDeg = V3{u(rng) * kVAngMax, u(rng) * kVAngMax, u(rng) * kVAngMax};
-        ws.base = V3{0.0, 0.0, 18.0};
-        ws.tip = V3{0.0, 0.0, 105.5};
+        // World space, as the rig reads them (K2_GetComponentLocation): the weapon's own +Z axis, root to tip.
+        ws.base = Vec3Add(ws.pos, QuatRotateVec(ws.rot, V3{0.0, 0.0, 18.0}));
+        ws.tip = Vec3Add(ws.pos, QuatRotateVec(ws.rot, V3{0.0, 0.0, 105.5}));
         f.weapons[wi] = ws;
     }
     return f;
@@ -171,12 +172,11 @@ static void TestPropertyRoundTrip() {
             CHECK(wre <= kMaxRotErrDeg);
             CHECK(VelOk(d.weapons[wi].vel.x, f.weapons[wi].vel.x, 2.0) && VelOk(d.weapons[wi].vel.y, f.weapons[wi].vel.y, 2.0) && VelOk(d.weapons[wi].vel.z, f.weapons[wi].vel.z, 2.0));
             CHECK(VelOk(d.weapons[wi].angVelDeg.x, f.weapons[wi].angVelDeg.x, 1.0) && VelOk(d.weapons[wi].angVelDeg.y, f.weapons[wi].angVelDeg.y, 1.0) && VelOk(d.weapons[wi].angVelDeg.z, f.weapons[wi].angVelDeg.z, 1.0));
-            // Blade endpoints in world space (weapon pose composed with weapon-space base/tip).
-            V3 tipTrueWorld = Vec3Add(f.weapons[wi].pos, QuatRotateVec(f.weapons[wi].rot, f.weapons[wi].tip));
-            V3 tipDecWorld = Vec3Add(d.weapons[wi].pos, QuatRotateVec(d.weapons[wi].rot, d.weapons[wi].tip));
-            double te = Vec3Dist(tipTrueWorld, tipDecWorld);
+            // Blade endpoints are world space in the frame (rev 57: weapon space on the wire).
+            double te = Vec3Dist(f.weapons[wi].tip, d.weapons[wi].tip);
             maxBlade = std::max(maxBlade, te);
             CHECK(te <= kMaxPosErrUu);
+            CHECK(Vec3Dist(f.weapons[wi].base, d.weapons[wi].base) <= kMaxPosErrUu);
             CHECK(d.weapons[wi].hasHead == f.weapons[wi].hasHead);
             if (!f.weapons[wi].hasHead) continue;
             const BoneSample& fh = f.weapons[wi].head;
@@ -390,7 +390,7 @@ static bool GripRoundTrips(const GripState& g) {
 }
 
 static void TestGripRoundTripExtremes() {
-    CHECK(kPoseCodecVersion == 3);
+    CHECK(kPoseCodecVersion == 4);
     // Both grip types at both ends of the 5-bit range, independently and together, plus the bit-4 / bit-0 neighbours.
     const unsigned vals[] = {0, 1, 15, 16, 30, 31};
     for (unsigned r : vals) for (unsigned l : vals) CHECK(GripRoundTrips(MakeGrip(r, l, false, false, false, false, false)));
@@ -511,6 +511,187 @@ static void TestGripMasterAndAnimBits() {
         CHECK(d6.weapons[w].present == plain.weapons[w].present && d7.weapons[w].present == plain.weapons[w].present);
     for (int i = 0; i < kPoseBones; ++i)
         CHECK(Vec3Dist(d6.bones[i].pos, plain.bones[i].pos) == 0.0 && Vec3Dist(d7.bones[i].pos, plain.bones[i].pos) == 0.0);
+}
+
+// P0-6 (rev 57): the blade base / tip are world coordinates in the frame. They used to be sent as world coordinates in a
+// +-2048 uu field, so a fighter more than 20 m from the origin had them clamped; now they go out in the weapon's space.
+static void TestBladeFarFromOrigin() {
+    std::mt19937 rng(0xB1ADE);
+    const V3 offsets[] = {{0, 0, 0}, {3000, 0, 0}, {-3000, 2500, 40}, {10000, -10000, 500}, {-50000, 30000, -200}, {0, 0, 9000}};
+    for (const V3& off : offsets) {
+        for (int iter = 0; iter < 200; ++iter) {
+            PoseFrame f = BuildFkFrame(rng, 1.0, 2);
+            for (BoneSample& b : f.bones) b.pos = Vec3Add(b.pos, off);
+            for (WeaponSample& w : f.weapons) { w.pos = Vec3Add(w.pos, off); w.base = Vec3Add(w.base, off); w.tip = Vec3Add(w.tip, off); }
+            std::vector<uint8_t> buf = EncodePose(f);
+            PoseFrame d{};
+            CHECK(DecodePose(buf.data(), buf.size(), d));
+            for (int wi = 0; wi < 2; ++wi) {
+                CHECK(Vec3Dist(f.weapons[wi].base, d.weapons[wi].base) <= kMaxPosErrUu);
+                CHECK(Vec3Dist(f.weapons[wi].tip, d.weapons[wi].tip) <= kMaxPosErrUu);
+                CHECK(Vec3Dist(f.weapons[wi].pos, d.weapons[wi].pos) <= kMaxPosErrUu);
+            }
+        }
+    }
+    // A long shaft (a 3 m spear) keeps its direction and length 100 m out, and a weapon whose blade reach exceeds the
+    // field clamps in its own space only (not by where it stands).
+    PoseFrame f = BuildFkFrame(rng, 1.0, 1);
+    const V3 off{10000, 0, 0};
+    for (BoneSample& b : f.bones) b.pos = Vec3Add(b.pos, off);
+    WeaponSample& w = f.weapons[0];
+    w.pos = Vec3Add(w.pos, off);
+    w.base = Vec3Add(w.pos, QuatRotateVec(w.rot, V3{0, 0, -40}));
+    w.tip = Vec3Add(w.pos, QuatRotateVec(w.rot, V3{0, 0, 300}));
+    std::vector<uint8_t> buf = EncodePose(f);
+    PoseFrame d{};
+    CHECK(DecodePose(buf.data(), buf.size(), d));
+    CHECK(std::fabs(Vec3Dist(d.weapons[0].base, d.weapons[0].tip) - 340.0) < 0.3);
+    CHECK(Vec3Dist(d.weapons[0].tip, w.tip) < 0.3);
+    // A blade past the field (5000 uu) clamps to the field edge in weapon space.
+    w.tip = Vec3Add(w.pos, QuatRotateVec(w.rot, V3{0, 0, 5000}));
+    buf = EncodePose(f);
+    CHECK(DecodePose(buf.data(), buf.size(), d));
+    CHECK(std::fabs(Vec3Dist(d.weapons[0].pos, d.weapons[0].tip) - 2048.0) < 1.0);
+}
+
+// ---- weapon identity on change + keyframe (protocol rev 57) ---------------------------------------------------------------
+// Offsets of one weapon's identity: class hash 4 + object id 8 + base/tip 12 bytes.
+static PoseFrame IdentFrame(std::mt19937& rng, uint32_t ts, int weapons) {
+    PoseFrame f = BuildFkFrame(rng, 1.0, weapons);
+    f.tsMs = ts;
+    for (int wi = 0; wi < weapons; ++wi) f.weapons[wi].objectId = 0x4000000100000000ull + uint64_t(wi) + 5;
+    return f;
+}
+static bool SameIdentity(const WeaponSample& a, const WeaponSample& b) {
+    return a.present == b.present && a.classHash == b.classHash && a.objectId == b.objectId &&
+           Vec3Dist(a.base, b.base) <= 0.3 && Vec3Dist(a.tip, b.tip) <= 0.3;
+}
+// The same weapons, moving: a new pose each frame, identity (class, id, weapon-space blade) unchanged.
+static PoseFrame Moved(const PoseFrame& proto, std::mt19937& rng, uint32_t ts) {
+    PoseFrame f = BuildFkFrame(rng, 1.0, 2);
+    f.tsMs = ts;
+    for (int wi = 0; wi < kPoseWeapons; ++wi) {
+        f.weapons[wi].classHash = proto.weapons[wi].classHash;
+        f.weapons[wi].objectId = proto.weapons[wi].objectId;
+        f.weapons[wi].present = proto.weapons[wi].present;
+        f.weapons[wi].base = Vec3Add(f.weapons[wi].pos, QuatRotateVec(f.weapons[wi].rot, V3{0, 0, 18}));
+        f.weapons[wi].tip = Vec3Add(f.weapons[wi].pos, QuatRotateVec(f.weapons[wi].rot, V3{0, 0, 105.5}));
+    }
+    return f;
+}
+
+static void TestIdentityOnChangeAndKeyframe() {
+    std::mt19937 rng(0x1D);
+    const PoseFrame proto = IdentFrame(rng, 0, 2);
+    PoseIdentitySender snd;
+    PoseIdentityCache cache;
+    std::vector<uint8_t> buf;
+    const size_t full = EncodePose(proto).size();
+    size_t identFrames = 0, shortest = full;
+    for (uint32_t i = 0; i < 400; ++i) {
+        const PoseFrame f = Moved(proto, rng, 1000 + i * 17);
+        EncodePoseInto(f, buf, &snd);
+        PoseFrame d{};
+        CHECK(DecodePose(buf.data(), buf.size(), d, &cache));
+        for (int wi = 0; wi < kPoseWeapons; ++wi) {
+            CHECK(SameIdentity(f.weapons[wi], d.weapons[wi]));   // every decoded frame carries the identity
+            CHECK(Vec3Dist(d.weapons[wi].tip, f.weapons[wi].tip) <= 0.3);
+        }
+        const bool ident = buf.size() > full - 8;   // carried both weapons' identity (full is the always-send size)
+        if (ident) ++identFrames; else shortest = std::min(shortest, buf.size());
+        if (i < 1 + kPoseIdentityRepeat) CHECK(ident);   // the first frame and its repeats
+        if (i >= 1 + kPoseIdentityRepeat && i < 1 + kPoseIdentityRepeat + kPoseIdentityKeyEvery - 1) CHECK(!ident);
+        if (i == 1 + kPoseIdentityRepeat + kPoseIdentityKeyEvery - 1) CHECK(ident);   // the keyframe
+    }
+    CHECK(identFrames >= 400 / kPoseIdentityKeyEvery && identFrames <= 400 / kPoseIdentityKeyEvery + kPoseIdentityRepeat + 2);
+    // Two weapons: class hash 4 + object id 8 + base/tip 12 each, less the identity bit's two bits.
+    CHECK(shortest + 2 * 24 - 1 <= full + 1 && shortest + 2 * 24 + 1 >= full - 1);
+    std::printf("identity: full frame %zu B, without identity %zu B (2 weapons)\n", full, shortest);
+}
+
+static void TestIdentityChangeHealsAndRepeats() {
+    std::mt19937 rng(0x1E);
+    PoseFrame proto = IdentFrame(rng, 0, 2);
+    PoseIdentitySender snd;
+    PoseIdentityCache rx;
+    std::vector<uint8_t> buf;
+    PoseFrame d{};
+    auto send = [&](const PoseFrame& f, PoseIdentityCache* cache) {
+        EncodePoseInto(f, buf, &snd);
+        CHECK(DecodePose(buf.data(), buf.size(), d, cache));
+    };
+    for (uint32_t i = 0; i < 40; ++i) send(Moved(proto, rng, 100 + i), &rx);   // settled: no identity in the frames
+    // A new weapon in the right hand: the change goes in this frame and the next kPoseIdentityRepeat ones.
+    proto.weapons[0].classHash = WeaponClassHash("BP_Spear_Tier2_C");
+    proto.weapons[0].objectId = 0x4000000200000000ull + 9;
+    PoseFrame lost = Moved(proto, rng, 200);
+    EncodePoseInto(lost, buf, &snd);   // this frame never arrives
+    for (unsigned k = 0; k < kPoseIdentityRepeat; ++k) {
+        const PoseFrame f = Moved(proto, rng, 201 + k);
+        send(f, &rx);
+        CHECK(SameIdentity(f.weapons[0], d.weapons[0]) && d.weapons[0].classHash == WeaponClassHash("BP_Spear_Tier2_C"));
+    }
+    // The left hand's weapon leaves and returns: the return carries its identity at once.
+    PoseFrame gone = Moved(proto, rng, 300); gone.weapons[1] = WeaponSample{};
+    for (unsigned k = 0; k < 40; ++k) send(Moved(proto, rng, 250 + k), &rx);
+    send(gone, &rx);
+    CHECK(!d.weapons[1].present);
+    PoseFrame back = Moved(proto, rng, 301);
+    send(back, &rx);
+    CHECK(d.weapons[1].present && SameIdentity(back.weapons[1], d.weapons[1]));
+    // Blade geometry that moves (an articulated weapon) more than the drift is sent again; less than it is not.
+    for (unsigned k = 0; k < 10; ++k) send(Moved(proto, rng, 400 + k), &rx);
+    PoseFrame bent = Moved(proto, rng, 500);
+    bent.weapons[0].tip = Vec3Add(bent.weapons[0].tip, QuatRotateVec(bent.weapons[0].rot, V3{0, 0.2, 0}));
+    EncodePoseInto(bent, buf, &snd);
+    CHECK(buf.size() < EncodePose(bent).size() - 8);
+    bent.weapons[0].tip = Vec3Add(bent.weapons[0].tip, QuatRotateVec(bent.weapons[0].rot, V3{0, 2.0, 0}));
+    EncodePoseInto(bent, buf, &snd);
+    CHECK(DecodePose(buf.data(), buf.size(), d, &rx) && Vec3Dist(d.weapons[0].tip, bent.weapons[0].tip) <= 0.3);
+}
+
+static void TestIdentityLateJoinAndNoCache() {
+    std::mt19937 rng(0x1F);
+    const PoseFrame proto = IdentFrame(rng, 0, 2);
+    PoseIdentitySender snd;
+    std::vector<uint8_t> buf;
+    std::vector<std::vector<uint8_t>> wire;
+    for (uint32_t i = 0; i < 80; ++i) { EncodePoseInto(Moved(proto, rng, i), buf, &snd); wire.push_back(buf); }
+    // A receiver that heard nothing before frame 10 (frames 0-3 carried the identity): unknown until the keyframe, then known.
+    PoseIdentityCache late;
+    PoseFrame d{};
+    for (uint32_t i = 10; i < 80; ++i) {
+        CHECK(DecodePose(wire[i].data(), wire[i].size(), d, &late));
+        CHECK(d.weapons[0].present && d.weapons[1].present);
+        const bool keyframe = i == 1 + kPoseIdentityRepeat + kPoseIdentityKeyEvery - 1 || i == 1 + kPoseIdentityRepeat + 2 * kPoseIdentityKeyEvery - 1;
+        if (i < 1 + kPoseIdentityRepeat + kPoseIdentityKeyEvery - 1) {   // before it: an unidentified weapon at its root
+            CHECK(d.weapons[0].classHash == 0 && d.weapons[0].objectId == 0 && Vec3Dist(d.weapons[0].tip, d.weapons[0].pos) == 0.0);
+        } else {
+            CHECK(d.weapons[0].classHash == proto.weapons[0].classHash && d.weapons[0].objectId == proto.weapons[0].objectId);
+        }
+        (void)keyframe;
+    }
+    // No cache at all: a frame without identity decodes, unidentified.
+    CHECK(DecodePose(wire[20].data(), wire[20].size(), d) && d.weapons[0].classHash == 0 && d.weapons[0].objectId == 0);
+    // A frame that fails to decode never touches the cache.
+    PoseIdentityCache c2;
+    CHECK(DecodePose(wire[0].data(), wire[0].size(), d, &c2) && c2.slot[0].known && c2.slot[0].classHash == proto.weapons[0].classHash);
+    std::vector<uint8_t> changed = IdentFrame(rng, 5, 2).weapons[0].classHash ? EncodePose(IdentFrame(rng, 5, 2)) : std::vector<uint8_t>{};
+    changed.resize(changed.size() - 3);
+    CHECK(!DecodePose(changed.data(), changed.size(), d, &c2) && c2.slot[0].classHash == proto.weapons[0].classHash);
+    // An object id on a frame that carries no identity is not a frame the encoder makes.
+    std::vector<uint8_t> noIdent = wire[20];
+    noIdent[kFlagsOff] = uint8_t(noIdent[kFlagsOff] | 0x10);
+    CHECK(!DecodePose(noIdent.data(), noIdent.size(), d, &c2));
+    // Hostile bytes with a cache never crash and never leave it in a state a good frame cannot repair.
+    std::mt19937 fz(77);
+    PoseIdentityCache c3;
+    for (int i = 0; i < 3000; ++i) {
+        std::vector<uint8_t> b = wire[size_t(fz() % wire.size())];
+        for (int k = 0; k < 3; ++k) b[fz() % b.size()] ^= uint8_t(1u << (fz() % 8));
+        (void)DecodePose(b.data(), b.size(), d, &c3);
+    }
+    CHECK(DecodePose(wire[0].data(), wire[0].size(), d, &c3) && c3.slot[1].known && c3.slot[1].objectId == proto.weapons[1].objectId);
 }
 
 static void TestVersionOneFrameRefused() {
@@ -843,6 +1024,10 @@ int main() {
     TestGripWireLayout();
     TestGripSaturatesNotWraps();
     TestGripMasterAndAnimBits();
+    TestBladeFarFromOrigin();
+    TestIdentityOnChangeAndKeyframe();
+    TestIdentityChangeHealsAndRepeats();
+    TestIdentityLateJoinAndNoCache();
     TestVersionOneFrameRefused();
     TestHeaderGrewByExactlyTwoBytes();
     TestFlailHeadFlagsAndSize();

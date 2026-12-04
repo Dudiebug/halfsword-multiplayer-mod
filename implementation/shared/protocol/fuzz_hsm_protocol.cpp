@@ -72,12 +72,14 @@ void TryAll(const uint8_t* d, size_t n) {
     PoseMsg pose; sync::PoseFrame frame;
     const bool admitted = DecodePoseEnvelope(d, n, pose);
     const bool decoded = DecodePoseFrame(d, n, pose, frame);
+    static PoseIdentityBook book;   // rev 57: the cache a receiver keeps between frames; hostile frames must never wedge it
+    if (decoded != DecodePoseFrame(d, n, pose, frame, &book)) { if (++g_roundTripFailures <= 5) std::printf("pose decode differs with an identity book (size %zu)\n", n); }
     if ((decoded && !admitted) || !pose.pose.empty()) {
         if (++g_roundTripFailures <= 5) std::printf("pose admission/frame contract failed (size %zu)\n", n);
     }
     Try<combat::SeverClaimMsg>(d, n); Try<combat::SeverNoticeMsg>(d, n); Try<combat::StuckBladeMsg>(d, n);
     Try<GrabStateMsg>(d, n); Try<BodyStateMsg>(d, n); Try<PropLeaseMsg>(d, n);
-    Try<combat::PaintFxMsg>(d, n); Try<combat::EquipStateMsg>(d, n); Try<PropCensusMsg>(d, n); Try<GiveUpMsg>(d, n); Try<ReportShareMsg>(d, n); Try<PeerMapMsg>(d, n); Try<MeshHeardMsg>(d, n); Try<PingTableMsg>(d, n); Try<VoiceMsg>(d, n); Try<VoiceModeMsg>(d, n); Try<RouteTableMsg>(d, n); Try<ForwardMsg>(d, n); Try<VoteStateMsg>(d, n); Try<DeathReport>(d, n);
+    Try<combat::PaintFxMsg>(d, n); Try<combat::EquipStateMsg>(d, n); Try<PropCensusMsg>(d, n); Try<GiveUpMsg>(d, n); Try<ReportShareMsg>(d, n); Try<PeerMapMsg>(d, n); Try<MeshHeardMsg>(d, n); Try<PingTableMsg>(d, n); Try<VoiceMsg>(d, n); Try<VoiceModeMsg>(d, n); Try<RouteTableMsg>(d, n); Try<ForwardMsg>(d, n); Try<BatchMsg>(d, n); Try<VoteStateMsg>(d, n); Try<DeathReport>(d, n);
     Try<ObjectAnnounceMsg>(d, n); Try<ObjectEventMsg>(d, n); Try<ModMapMsg>(d, n); Try<dice::LevelSeedMsg>(d, n); Try<MapResetMsg>(d, n); Try<GroundClearMsg>(d, n); Try<LobbySecretMsg>(d, n); Try<LoadoutChangeMsg>(d, n); Try<LoadoutChangeResult>(d, n); Try<ModeEventMsg>(d, n); Try<ProgVoteMsg>(d, n);
     Try<ModListMsg>(d, n); Try<SessionModsMsg>(d, n); Try<ModChallengeMsg>(d, n); Try<ModAnswerMsg>(d, n); Try<ProgResultMsg>(d, n); Try<GatherMsg>(d, n); Try<GatherNoteMsg>(d, n); Try<BackToLobbyMsg>(d, n); Try<crypt::CryptRoomMsg>(d, n); Try<crypt::CryptRunMsg>(d, n); Try<crypt::CryptDoorMsg>(d, n); Try<crypt::CryptRoomsBuiltMsg>(d, n); Try<crypt::CryptLootMsg>(d, n); Try<LevelWeaponMsg>(d, n);
     FuzzPak(d, n);
@@ -170,6 +172,7 @@ std::vector<std::vector<uint8_t>> Seeds() {
     rt.keys[1].peer = 4; rt.keys[1].via = kRouteViaDirect; rt.relays = {{2, 5}}; s.push_back(Encode(rt));
     ForwardMsg fw; fw.from = 1; fw.to = 2; fw.epoch = 3; fw.seq = 9; fw.tag = 0xFEEDFACEull; fw.payload = Encode(vo);
     fw.payload[3] = uint8_t(MsgType::Pose); s.push_back(Encode(fw));
+    { BatchMsg bm; VitalsMsg bv; bv.entity = 2; bm.items = {Encode(bv), Encode(bv)}; bm.items[1][3] = uint8_t(MsgType::BodyState); s.push_back(Encode(bm)); }   // rev 57: a batch
     DeathReport dr; dr.victim = 2; dr.killer = 1; dr.victimLife = 3; s.push_back(Encode(dr));
     Despawn dp; dp.entity = 2; s.push_back(Encode(dp));
     BlobChunk bc; bc.blobId = 9; bc.total = 300; bc.count = 1; bc.crc = 1; bc.data.assign(300, 7); s.push_back(Encode(bc));
@@ -189,6 +192,10 @@ std::vector<std::vector<uint8_t>> Seeds() {
     pf.weapons[0].present = true; pf.weapons[0].classHash = 7; pf.weapons[0].rot = sync::Q4{ 0, 0, std::sin(0.2), std::cos(0.2) };
     pf.weapons[0].hasHead = true; pf.weapons[0].head.pos = sync::V3{ 60, 5, 40 }; pf.weapons[0].head.vel = sync::V3{ 300, 0, -200 };   // a flail
     PoseMsg pm; pm.entity = 2; pm.rootX = 1; pm.rootZ = 90; pm.yawDeg = 30; pm.pose = sync::EncodePose(pf); s.push_back(Encode(pm));
+    pf.weapons[1].present = true; pf.weapons[1].hand = 1; pf.weapons[1].classHash = 9; pf.weapons[1].objectId = 0x4000000100000003ull;
+    pf.weapons[1].rot = sync::Q4{ 0, 0, 0, 1 }; pf.weapons[1].tip = sync::V3{ 0, 0, 90 };
+    sync::PoseIdentitySender ids; PoseMsg pm2 = pm;   // rev 57: a frame with the identity, then ones without
+    for (int i = 0; i < 6; ++i) { pf.tsMs += 16; sync::EncodePoseInto(pf, pm2.pose, &ids); s.push_back(Encode(pm2)); }
     VitalsMsg vm; vm.entity = 2; vm.flags = 2; vm.health = 50; vm.partHealth[3] = 9; vm.severed = 4; s.push_back(Encode(vm));
     combat::HitClaim hc; hc.claimId = 3; hc.victimLife = 2; hc.attacker = 1; hc.victim = 2; hc.hitBone = "head"; hc.strikeComponent = "Blade";
     hc.source = combat::StrikeSource::WeaponRight; hc.hasHitBox = true; hc.hitBoxExtent = sync::V3{ 5, 5, 5 };

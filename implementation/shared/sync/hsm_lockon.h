@@ -80,13 +80,14 @@ inline double InterpAngle(double cur, double target, double dt, double speed) {
 }
 
 // One frame of the turn (:16526-16529): pitch at Lock On Strength, yaw at that times a factor that grows with the flat
-// distance from the head to the target (10 uu: 0.1, 100 uu or more: 4), so it does not spin when close. The game's
-// versus factor (x3) is not mirrored.
-inline Rot Slew(Rot cur, V3 head, V3 at, double dtSec, double strength) {
+// distance from the head to the target (10 uu: 0.1, 100 uu or more: 4), so it does not spin when close. Yaw also carries
+// the game's own x2 (:23837 of Willie_BP at build 26820056: (Lock on Strength * 2) * MapRangeClamped(...)) and, only in
+// the Versus play card (Versus (Temp), set at :22067), x3; `versus` defaults off, as the mod never runs that card.
+inline Rot Slew(Rot cur, V3 head, V3 at, double dtSec, double strength, bool versus = false) {
     const Rot want = LookAt(head, at);
     const double flat = std::hypot(at.x - head.x, at.y - head.y);
     const double ramp = 0.1 + (4.0 - 0.1) * std::clamp((flat - 10.0) / 90.0, 0.0, 1.0);
-    return {InterpAngle(cur.yaw, want.yaw, dtSec, strength * ramp), InterpAngle(cur.pitch, want.pitch, dtSec, strength)};
+    return {InterpAngle(cur.yaw, want.yaw, dtSec, strength * 2.0 * ramp * (versus ? 3.0 : 1.0)), InterpAngle(cur.pitch, want.pitch, dtSec, strength)};
 }
 
 // The pulse clock: Due() says when to trace again; the target found is kept until the next pulse and dropped the moment

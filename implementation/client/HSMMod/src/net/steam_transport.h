@@ -25,6 +25,12 @@ public:
     void Send(uint32_t peer, uint8_t channel, const std::vector<uint8_t>& data, bool reliable) override;
     void Broadcast(uint8_t channel, const std::vector<uint8_t>& data, bool reliable) override;
     void Disconnect(uint32_t peer) override;
+    // net coalesce_sends (P1-1 phase A): unreliable stream messages (protocol/hsm_send_policy.h SendCoalesces) are queued with
+    // Steam without NoNagle, the newest per peer held back here; FlushSends sends it with NoNagle, which makes Steam send the
+    // peer's whole queue in one packet. The session calls it at the end of every tick (and of the late-send tick), so nothing
+    // waits past the tick that made it; Poll also flushes anything held longer than kMaxHoldMs as a backstop.
+    void SetCoalesce(bool on) { coalesce_ = on; if (!on) FlushSends(); }
+    void FlushSends() override;
     bool Poll(NetEvent& out) override;
     uint32_t RoundTripMs(uint32_t peer) override;
     uint32_t KnownRoundTripMs(uint32_t peer) override;
@@ -32,6 +38,11 @@ public:
 
 private:
     void Pump();
+    void RawSend(uint64_t id, uint8_t channel, const std::vector<uint8_t>& data, int flags);
+    void FlushOlderThan(double ageMs);
+    struct Held { uint8_t channel = 0; bool have = false; double since = 0; std::vector<uint8_t> data; };
+    std::unordered_map<uint64_t, Held> held_;   // by Steam id
+    bool coalesce_ = false;
     Validator validate_;
     std::unordered_map<uint64_t, uint32_t> byId_;
     std::unordered_map<uint32_t, uint64_t> bySlot_;

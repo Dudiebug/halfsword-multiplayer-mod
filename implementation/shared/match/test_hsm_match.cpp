@@ -924,6 +924,9 @@ static void TestWaveBreakSkip() {
     for (int i = 0; i < 30; ++i) if (m.Has(uint8_t(30 + i))) m.OnDeath(uint8_t(30 + i), 2, t + 30);
     CHECK(m.Tick(t + 31).waveCleared);
     CHECK(m.VoteSkip(1, t + 32) && !m.Tick(t + 33).waveStarted);
+    Match gone = m;                                                            // a leaver still in the roster (Leave, not RemoveFighter)
+    gone.Leave(2, t + 33);
+    CHECK(gone.SkipVotesNeeded() == 1 && gone.Tick(t + 34).waveStarted);
     m.RemoveFighter(2);
     CHECK(m.SkipVotesNeeded() == 1 && m.Tick(t + 34).waveStarted);
     // Zombies' short break; no votes outside the bot formats.

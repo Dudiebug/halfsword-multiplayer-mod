@@ -48,6 +48,7 @@ inline constexpr double kPlayCutDistUu = 300.0;           // CUT_DIST_UU, posepl
 inline constexpr double kPlayCutSpeedUups = 3000.0;       // CUT_SPEED_UUPS, poseplay.rs:104
 inline constexpr double kPlayGapCutMs = 600.0;            // GAP_CUT_MS, poseplay.rs:106
 inline constexpr double kPlayResyncMs = 250.0;            // RESYNC_MS, poseplay.rs:110
+inline constexpr double kPlayRateSlew = 0.02;             // the playback clock may run at most 2% fast or slow to follow its target
 inline constexpr double kPlayBlendTauMs = 100.0;          // BLEND_TAU_MS, poseplay.rs:125
 inline constexpr double kPlayBlendMaxUu = 120.0;          // BLEND_MAX_UU, poseplay.rs:126
 inline constexpr double kPlayLeadMaxMs = 120.0;           // LEAD_MAX_MS, poseplay.rs:128
@@ -63,6 +64,7 @@ struct SampleInfo {
     double delayMs = 0.0;         // current playback delay
     double j95Ms = 0.0;           // current jitter estimate (95th percentile of arrival lateness)
     uint32_t playTsMs = 0;        // sender-clock time the pose was evaluated at
+    double playTsExactMs = 0.0;   // the same, unrounded (the acceleration estimate divides by gaps of a few ms)
 };
 
 namespace ppdetail {
@@ -259,16 +261,24 @@ enum class Mode { Interp, Extrap, Hold, Stale };
 
 inline constexpr size_t kBoneSlots = static_cast<size_t>(kPoseBones);      // 23
 inline constexpr size_t kWeaponSlots = static_cast<size_t>(kPoseWeapons);  // 2
-inline constexpr size_t kTotalSlots = kBoneSlots + kWeaponSlots;           // 25 playback slots (blend_step operates on these)
+inline constexpr size_t kTotalSlots = kBoneSlots + 2 * kWeaponSlots;       // 27 playback slots: bones, weapons, then each weapon's flail head
 
-// Slot i of a PoseFrame in place (bones, then weapons), for the blend step, so Sample does not copy every slot out and back.
+// Slot i of a PoseFrame in place (bones, weapons, then the flail heads), for the blend step, so Sample does not copy every slot out and back.
 struct FrameSlots {
     PoseFrame& f;
-    V3& Pos(size_t i) const { return i < kBoneSlots ? f.bones[i].pos : f.weapons[i - kBoneSlots].pos; }
-    Q4& Rot(size_t i) const { return i < kBoneSlots ? f.bones[i].rot : f.weapons[i - kBoneSlots].rot; }
-    V3& Vel(size_t i) const { return i < kBoneSlots ? f.bones[i].vel : f.weapons[i - kBoneSlots].vel; }
-    V3& AngVel(size_t i) const { return i < kBoneSlots ? f.bones[i].angVelDeg : f.weapons[i - kBoneSlots].angVelDeg; }
-    bool Present(size_t i) const { return i < kBoneSlots || f.weapons[i - kBoneSlots].present; }
+    static BoneSample& HeadOf(PoseFrame& fr, size_t i) {
+        return fr.weapons[i - kBoneSlots - kWeaponSlots].head;
+    }
+    V3& Pos(size_t i) const { return i < kBoneSlots ? f.bones[i].pos : i < kBoneSlots + kWeaponSlots ? f.weapons[i - kBoneSlots].pos : HeadOf(f, i).pos; }
+    Q4& Rot(size_t i) const { return i < kBoneSlots ? f.bones[i].rot : i < kBoneSlots + kWeaponSlots ? f.weapons[i - kBoneSlots].rot : HeadOf(f, i).rot; }
+    V3& Vel(size_t i) const { return i < kBoneSlots ? f.bones[i].vel : i < kBoneSlots + kWeaponSlots ? f.weapons[i - kBoneSlots].vel : HeadOf(f, i).vel; }
+    V3& AngVel(size_t i) const { return i < kBoneSlots ? f.bones[i].angVelDeg : i < kBoneSlots + kWeaponSlots ? f.weapons[i - kBoneSlots].angVelDeg : HeadOf(f, i).angVelDeg; }
+    bool Present(size_t i) const {
+        if (i < kBoneSlots) return true;
+        if (i < kBoneSlots + kWeaponSlots) return f.weapons[i - kBoneSlots].present;
+        const WeaponSample& w = f.weapons[i - kBoneSlots - kWeaponSlots];
+        return w.present && w.hasHead;
+    }
 };
 
 // Blend correction state. poseplay.rs Blend, poseplay.rs:289-301.
@@ -397,7 +407,10 @@ inline V3 AngVelBetween(const Q4& qA, const Q4& qB, double seconds) {
 // Rebuilds the velocities of `cur`'s bodies that the codec does not send, from `prev` and/or `next` (either may be null).
 inline void RebuildVelocities(const PoseFrame* prev, PoseFrame& cur, const PoseFrame* next) {
     const double tc = static_cast<double>(cur.tsMs);
-    if (prev && (tc - static_cast<double>(prev->tsMs) <= 0 || tc - static_cast<double>(prev->tsMs) > kPlayRebuildMaxSpanMs)) prev = nullptr;
+    // The newest frame has only a backward difference; a short stall before it (up to the span extrapolation still trusts)
+    // keeps that real velocity instead of freezing the body. Inside the buffer a gap past kPlayRebuildMaxSpanMs is still skipped.
+    const double prevSpan = next ? kPlayRebuildMaxSpanMs : kPlayHermiteMaxGapMs;
+    if (prev && (tc - static_cast<double>(prev->tsMs) <= 0 || tc - static_cast<double>(prev->tsMs) > prevSpan)) prev = nullptr;
     if (next && (static_cast<double>(next->tsMs) - tc <= 0 || static_cast<double>(next->tsMs) - tc > kPlayRebuildMaxSpanMs)) next = nullptr;
     if (!prev && !next) return;
     const PoseFrame& a = prev ? *prev : cur;
@@ -418,6 +431,9 @@ public:
 
     // On for frames from the wire (pose codec v3): rebuild the velocities it does not carry. Off: frames keep theirs.
     void SetRebuildVelocities(bool on) { rebuildVel_ = on; }
+    // On (default): the playback clock follows its target by running at most 2% fast or slow. Off: it jumps to the target
+    // when that is ahead and holds when behind. Either way a miss past kPlayResyncMs resyncs at once.
+    void SetRateSlew(bool on) { rateSlew_ = on; }
 
     // Buffers `f` (sender clock f.tsMs) as received at local time rxMs. Returns false for an exact
     // duplicate (a buffered frame with the same tsMs) or a frame at/before the already-sampled
@@ -479,8 +495,19 @@ public:
         const double now = static_cast<double>(nowMs);
         const double offset = clock_.Offset();
         const double wantPt = now - offset - delay_;
-        const double pt = (!havePt_ || std::fabs(wantPt - pt_) > kPlayResyncMs) ? wantPt : std::max(pt_, wantPt);
+        double pt;
+        if (!havePt_ || std::fabs(wantPt - pt_) > kPlayResyncMs) {
+            pt = wantPt;   // hard resync (and the first sample): no blending, the new place shows at once
+        } else if (rateSlew_) {
+            // The clock runs with real time, nudged at most kPlayRateSlew toward its target, so a delay or offset change
+            // is followed by a slightly faster or slower playback instead of a jump or a stall. Never runs backwards.
+            const double dtNow = std::max(now - lastNow_, 0.0);
+            pt = pt_ + dtNow + std::clamp(wantPt - (pt_ + dtNow), -kPlayRateSlew * dtNow, kPlayRateSlew * dtNow);
+        } else {
+            pt = std::max(pt_, wantPt);
+        }
         pt_ = pt;
+        lastNow_ = now;
         havePt_ = true;
 
         const double lead = std::isfinite(leadMs) ? std::clamp(leadMs, 0.0, kPlayLeadMaxMs) : 0.0;
@@ -504,6 +531,7 @@ public:
             info->delayMs = delay_;
             info->j95Ms = clock_.J95();
             info->playTsMs = raw.tsMs;
+            info->playTsExactMs = at;
         }
         cutPending_ = false;
         return true;
@@ -514,6 +542,7 @@ public:
         clock_.Reset();
         havePt_ = false;
         pt_ = 0.0;
+        lastNow_ = 0.0;
         delay_ = kPlayDelayStartMs;
         cutCounter_ = 0;
         cutPending_ = true;  // nothing to blend from yet
@@ -685,7 +714,8 @@ private:
     bool cutPending_ = true;
     bool rebuildVel_ = false;
     bool havePt_ = false;
-    double pt_ = 0.0;
+    bool rateSlew_ = true;
+    double pt_ = 0.0, lastNow_ = 0.0;
     ppdetail::BlendState blend_;
 };
 
