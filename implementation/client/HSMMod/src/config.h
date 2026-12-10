@@ -103,6 +103,9 @@ struct Config {
     // destroyed with its groom a few frames later, out of sight (Adapter::DestroyFighter). 0: all in the same call, as in
     // 0.8.2-beta1. Per machine.
     bool hairSettle = true;
+    // hair_hide_first=1 (with hair_settle, exe+0x4DF161E): the removed fighter is hidden first and its hair simulation goes off 3
+    // frames later, not in the same call (the 0.8.3-0.9.0 render-thread hair crashes came 0-34 ms after that call). 0: as 0.9.0. Per machine.
+    bool hairHideFirst = true;
     // spawn_gap_ms (crash family J, exe+0x21E5CA4; shared/session/hsm_spawn_pace.h): a stand-in spawn here waits this
     // long after the last fighter spawn here, and so does a host's queued respawn. 0-500; 0: one a frame, as in
     // 0.8.2-beta1. Per machine.
@@ -262,6 +265,10 @@ struct Config {
     // In-game bug reports ("/bug" in the chat; net/report_client.h). Nothing is sent without the player's command.
     // true: other fighters' names float over their heads in a match (name_tags=0 turns them off).
     bool nameTags = true;
+    // The multiplayer Progression career slot (public #4660, progression_slot under [net], 1..3): which of the player's
+    // careers the next Progression session plays on (session/hsm_mp_career.h). 1 is HSMMP_Progression.sav, the one every
+    // earlier build used. Picked on the SETTINGS page; a career already held keeps its slot until it is written back.
+    int progressionSlot = 1;
     // Classes lobbies. classTags: a second name tag line with the fighter's class and stats (class_tags=0 hides it). classLook: each
     // fighter's muscles show their class's Strength (class_look=0 leaves the game's own look).
     bool classTags = true;
@@ -427,6 +434,9 @@ struct Config {
     // unambiguous (sync::PickGuarded: no two copies of the class about as near, and a copy beyond 150 uu only when it is the
     // only one within 600 uu); the refusals are logged. =0: the old picks (nearest within 150 uu, then nearest within 600 uu).
     bool weaponPickGuard = true;
+    // [mod] weapon_refused_spawn=1 (the default, with the guard): a refusal of "no copy near the owner's weapon, several far" that
+    // holds 4 s gives the stand-in's hand a weapon of its own (sync::SpawnAfterRefusal). =0: the hand waits as in 0.9.0.
+    bool weaponRefusedSpawn = true;
     // [mod] weapon_prop_id=1 (the default): the pose carries the held weapon's object id (protocol 52) and the other machine's stand-in
     // takes that very weapon when it has it free; otherwise (no id, no such actor here, held, another class) the class pick above decides.
     // =0: no id is sent and none is used.

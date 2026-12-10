@@ -5,6 +5,7 @@
 #include "match/hsm_match.h"
 #include "match/hsm_roles.h"
 #include "session/hsm_cmdline.h"
+#include "session/hsm_mp_career.h"
 #include "session/hsm_player_names.h"
 #include "session/hsm_region.h"
 #include "session/hsm_roster.h"
@@ -122,6 +123,8 @@ constexpr char kDefaultIni[] =
     "; 1: a fighter the mod removes has its hair simulation turned off a few frames before its hair and body go; 0: all\n"
     ";   in the same frame\n"
     ";hair_settle=1\n"
+    "; 1: with hair_settle, the removed fighter is hidden first and its hair simulation goes off 3 frames later; 0: right away\n"
+    ";hair_hide_first=1\n"
     "; ms between two fighters appearing on this machine at a match start or a respawn (0-500; 0: one a frame)\n"
     ";spawn_gap_ms=120\n"
     "; ms a stand-in waits for its player's loadout before it appears in the last one this machine has (0: waits for it)\n"
@@ -435,6 +438,7 @@ Config LoadConfig() {
     c.standInPartsOff = ReadString(ini, L"standin_parts_off", "0") == "1";
     c.standInBoxFix = ReadString(ini, L"standin_box_fix", "1") != "0";
     c.hairSettle = ReadString(ini, L"hair_settle", "1") != "0";
+    c.hairHideFirst = ReadString(ini, L"hair_hide_first", "1") != "0";
     c.spawnGapMs = std::clamp(std::atoi(ReadString(ini, L"spawn_gap_ms", "120").c_str()), 0, 500);
     c.standInBlobWaitMs = std::clamp(std::atoi(ReadString(ini, L"standin_blob_wait_ms", "2000").c_str()), 0, 60000);
     c.fenceFix = ReadString(ini, L"fence_fix", "1") != "0";
@@ -481,6 +485,7 @@ Config LoadConfig() {
     c.progressionVote = ReadString(ini, L"progression_vote", "1") != "0";
     c.progressionPayout = ReadString(ini, L"progression_payout", "1") != "0";
     c.progressionSave = ReadString(ini, L"progression_save", "1") != "0";
+    c.progressionSlot = session::ClampCareerSlot(std::atoi(ReadString(ini, L"progression_slot", "1").c_str()));
     c.progressionFightEnd = ReadString(ini, L"progression_fight_end", "1") != "0";
     c.progressionClaimG = ReadString(ini, L"progression_claim_g", "1") != "0";
     c.progressionRounds = ReadString(ini, L"progression_rounds", "1") != "0";
@@ -634,6 +639,9 @@ Config LoadConfig() {
     HSM_LOG("config: weapon_pick_guard=%d: a stand-in's hand takes a loose weapon for the owner's pose %s", c.weaponPickGuard ? 1 : 0,
             c.weaponPickGuard ? "only when it is unambiguous (refusals are logged as props: ... pick refused)"
                               : "by the old picks (nearest within 150 uu, then nearest within 600 uu)");
+    c.weaponRefusedSpawn = ReadModString(ini, L"weapon_refused_spawn", "1") != "0";
+    HSM_LOG("config: weapon_refused_spawn=%d: a pick refused for 4 s because no copy lies near the owner's weapon %s", c.weaponRefusedSpawn ? 1 : 0,
+            c.weaponRefusedSpawn ? "gives the stand-in's hand a weapon of its own" : "keeps the hand empty");
     c.cryptsHostSpawns = ReadModString(ini, L"crypts_host_spawns", "1") != "0";
     HSM_LOG("config: crypts_host_spawns=%d: in the shared Crypts %s", c.cryptsHostSpawns ? 1 : 0,
             c.cryptsHostSpawns ? "the host fills each room with enemies for whichever player walks in"
@@ -676,7 +684,7 @@ Config LoadConfig() {
     HSM_LOG("config: drive_lean=%d host_input_delay=%s host_lock_on=%d scabbard_fix=%d force_strength=%d stuck_armor_gate=%d standin_parts_off=%d standin_box_fix=%d", c.driveLean ? 1 : 0,
             c.hostInputDelay.mode == HostDelayMode::Auto ? "auto" : c.hostInputDelay.mode == HostDelayMode::Off ? "0" : std::to_string(c.hostInputDelay.fixedMs).c_str(),
             c.hostLockOn ? 1 : 0, c.scabbardFix ? 1 : 0, c.forceStrength ? 1 : 0, c.stuckArmorGate ? 1 : 0, c.standInPartsOff ? 1 : 0, c.standInBoxFix ? 1 : 0);
-    HSM_LOG("config: hair_settle=%d", c.hairSettle ? 1 : 0);
+    HSM_LOG("config: hair_settle=%d hair_hide_first=%d", c.hairSettle ? 1 : 0, c.hairHideFirst ? 1 : 0);
     HSM_LOG("config: spawn_gap_ms=%d", c.spawnGapMs);
     HSM_LOG("config: standin_blob_wait_ms=%d", c.standInBlobWaitMs);
     HSM_LOG("config: netcode competitive=%d late_send=%d combat_copies=%d min_fps=%d input_timeline=%d", c.competitive ? 1 : 0, c.lateSend ? 1 : 0,

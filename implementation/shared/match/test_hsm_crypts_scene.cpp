@@ -31,7 +31,7 @@ static std::vector<LobbyRow> FormatIds(const LobbyScene& s) {
     for (const SettingRow& r : s.settings) {
         switch (r.id) {
             case LobbyRow::Players: case LobbyRow::WinBy: case LobbyRow::Strip: case LobbyRow::Bite: case LobbyRow::KeepKit: case LobbyRow::TimeOfDay:
-            case LobbyRow::Props: case LobbyRow::ClassPower: break;
+            case LobbyRow::Props: case LobbyRow::NameTags: case LobbyRow::ClassPower: break;
             default: v.push_back(r.id);
         }
     }

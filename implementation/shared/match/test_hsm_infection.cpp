@@ -316,7 +316,7 @@ static void TestLobby() {
     for (const ModeCard& m : s.modes) if (m.format == Format::Infection) card = &m;
     CHECK(card && card->name == "INFECTION" && card->selected && card->enabled && card->group == ModeGroup::Versus && !card->description.empty());
     CHECK(RowIds(s) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Bite,
-                                              LobbyRow::Gear, LobbyRow::Bodies, LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::Props, LobbyRow::Sync}));
+                                              LobbyRow::Gear, LobbyRow::Bodies, LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::Props, LobbyRow::NameTags, LobbyRow::Sync}));
     for (const SettingRow& r : s.settings) {
         if (r.id == LobbyRow::Time) CHECK(r.label == "Time limit" && r.value == "5 min" && r.hint.empty());
         if (r.id == LobbyRow::Respawn) CHECK(r.label == "Respawn delay" && r.hint.empty());
@@ -333,7 +333,7 @@ static void TestLobby() {
     CHECK(!ModeAvailable(Format::Infection, 1).ok && ModeAvailable(Format::Infection, 2).ok);
     LobbyLocal rolled = InLobby(Format::Infection); rolled.config.gear = Gear::Mirror;
     CHECK(RowIds(BuildLobbyScene(rolled)) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Bite,
-                                                                    LobbyRow::Gear, LobbyRow::Weapons, LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::Props, LobbyRow::Sync}));   // Bodies gives way to Weapons
+                                                                    LobbyRow::Gear, LobbyRow::Weapons, LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::Props, LobbyRow::NameTags, LobbyRow::Sync}));   // Bodies gives way to Weapons
     LobbyLocal withPlayers = InLobby(Format::Infection);
     LobbyPlayer ann, bo; ann.name = "Ann"; ann.host = ann.me = true; bo.name = "Bo";
     withPlayers.players = {ann, bo};

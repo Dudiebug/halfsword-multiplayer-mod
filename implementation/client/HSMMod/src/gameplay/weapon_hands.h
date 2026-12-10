@@ -25,6 +25,7 @@ constexpr double kPickLogMs = 2000.0;         // a hand's refused or repeated pi
 constexpr double kSwapMinMs = 1000.0;         // rev 52: a hand swaps to the weapon the pose names at most this often
 inline bool g_weaponPropId = true;            // [mod] weapon_prop_id: the pose carries the held weapon's object id and a stand-in takes that actor
 inline bool g_weaponPickGuard = true;
+inline bool g_weaponRefusedSpawn = true;      // [mod] weapon_refused_spawn: sync::SpawnAfterRefusal
 inline bool g_sheatheKept = true;            // [net] standin_sheathe_kept: a weapon that left a stand-in's hand into one of its
                                               // slots was sheathed, not dropped (combat::LeftHandIntoSlot)         // [mod] weapon_pick_guard: sync::PickGuarded (true) or the old PickAttach + PickAttachFar
 constexpr uint8_t kWorldStatic = 0, kWorldDynamic = 1, kPawn = 2, kPhysicsBody = 5, kBlock = 2;   // ECollisionChannel / ECollisionResponse

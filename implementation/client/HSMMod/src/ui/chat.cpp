@@ -51,6 +51,8 @@ struct Data {
     bool hudShown = false; uint32_t hudAt = 0;   // the match HUD's last state, and when it came up (the idle hint)
     uint32_t typingAt = 0;                  // the caret's phase: when the line opened or was last typed into
     bool refused = false; uint32_t refusedAt = 0;   // the last Enter was refused by the rate limiter ("slow down")
+    bool tavern = false;                    // the Progression Tavern: no UI_HUD, the Tavern's screen is the host
+    uint32_t tavernWarnAt = 0;              // when the "nothing to sit on" line was last logged
     bool lobbyTyping = false;               // the multiplayer page's chat box has the keyboard
     uint32_t added = 0;                     // lines ever shown
     bool pending = false; std::string pendingText; uint32_t pendingAt = 0;   // ChatOpenWith: open with this typed, when possible
@@ -83,8 +85,9 @@ Panel MakeBand(Fixed& box, Rgba color, Margin padding) {
 bool Build() {
     w.built = true;
     w.kit = Kit(host.Obj(), Vis::HitTestInvisible);
-    Canvas root = w.kit.Root();
-    if (!root) { HSM_LOG("chat: UI_HUD root is not a CanvasPanel; chat overlay disabled"); return false; }
+    const bool onTavern = host.OnTavernScreen();
+    Canvas root = onTavern ? w.kit.FirstCanvas() : w.kit.Root();   // the Tavern's screens need not have a canvas as their root
+    if (!root) { HSM_LOG("chat: %s root is not a CanvasPanel; chat overlay disabled", onTavern ? "the Tavern screen" : "UI_HUD"); return false; }
     ProbeFont(w.kit, host.Obj());
     // Bottom-left, growing upwards: the log panel, the input row under it, the idle hint at the bottom.
     w.column = w.kit.MakeColumn();
@@ -124,7 +127,7 @@ bool Build() {
     w.idle.Shadow({style::kShadowPx, style::kShadowPx}, style::kShadowInk);   // outline and a shadow: it reads on a bright map
     w.column.Add(w.idle).Align(HAlign::Left, VAlign::Bottom).Padding({2, 0, 0, 0});
     if (!w.draft || !w.counter || !w.hint || !w.idle) { HSM_LOG("chat: could not make the chat widgets"); return false; }
-    HSM_LOG("chat: overlay added to UI_HUD");
+    HSM_LOG("chat: overlay added to %s", onTavern ? "the Tavern screen (no UI_HUD there)" : "UI_HUD");
     return true;
 }
 
@@ -290,8 +293,15 @@ void OpenPending(uint32_t now) {
 
 void Draw(const ChatScene& s) {
     // Within 100 ms while a line is being typed: a respawn mid-line took the box away for up to a second (#65).
-    if (host.Follow(s.visible, w.built, d.session.typing() ? 100 : 1000) == hsm::ui::HudHost::Step::Changed) w = Widgets{};
-    if (!host.Obj()) return;
+    if (host.Follow(s.visible, w.built, d.session.typing() ? 100 : 1000, d.tavern && s.visible) == hsm::ui::HudHost::Step::Changed) w = Widgets{};
+    if (!host.Obj()) {
+        // In the Tavern with nothing to sit on: the chat takes keys and sends, but shows nothing. Said every 30 s.
+        if (d.tavern && s.visible && uint32_t(NowMs() - d.tavernWarnAt) > 30000) {
+            d.tavernWarnAt = NowMs();
+            HSM_LOG("chat: in the Tavern, but neither UI_HUD nor the Tavern's screen is on screen; nothing to draw the chat on yet");
+        }
+        return;
+    }
     if (!w.built && !Build()) return;
     w.column.Pivot({0, 1}); w.column.Scale(style::HudScale());   // HUD SIZE (#4235), about the bottom left
     w.column.Show(s.visible);
@@ -336,8 +346,9 @@ void ChatSetup(ChatKey key, std::function<void(bool on)> capture, std::function<
     d.paused = std::move(paused);
 }
 
-void ChatTick(const HudScene& m) {
+void ChatTick(const HudScene& m, bool tavern) {
     uint32_t now = NowMs();
+    d.tavern = tavern;
     if (m.visible && !d.hudShown) d.hudAt = now;
     d.hudShown = m.visible;
     if (!Foreground() || !m.visible) {

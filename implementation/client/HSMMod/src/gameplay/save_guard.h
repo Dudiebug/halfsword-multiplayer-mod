@@ -7,7 +7,8 @@
 // written back, so the tavern after a session is the one before it. A backup whose process is gone (a crash) is put
 // back at the next start. Game thread only.
 //
-// A session's Progression plays on the multiplayer career instead (session/hsm_mp_career.h): HSMMP_Progression.sav,
+// A session's Progression plays on the multiplayer career instead (session/hsm_mp_career.h): HSMMP_Progression.sav (or the
+// _slotN file of the slot the player picked),
 // read in through the game's own Load Game and written out through its own Save Game, each time with the player's own
 // save put straight back into the GameProgress slot.
 #pragma once
@@ -45,7 +46,8 @@ public:
     // Mode off, not a menu). Entering Progression reads the career in (a new one the first time), leaving it writes the
     // career out. host: the career's Day Time stays; a client keeps the one the host's travel brings, so every machine
     // lights the level alike. Call it before the travel's settings are set on the game instance.
-    void CareerTravel(Adapter& adapter, bool progression, bool host);
+    // slot: the career slot (1..session::kCareerSlots) the next load reads; a career held keeps its own until it is written back.
+    void CareerTravel(Adapter& adapter, bool progression, bool host, int slot = 1);
     void CareerHubLoaded(Adapter& adapter);    // the Tavern of a session loaded: the career is written as it is now
     bool CareerLoaded() const { return career_.Loaded(); }
     // A Progression fight's end (session/hsm_career.h): the game's own capture, Override Player Character Equipment with Keep

@@ -25,6 +25,7 @@
 #include "match/hsm_lobby_scene.h"
 #include "match/hsm_menu_pick.h"
 #include "session/hsm_mod_switch.h"
+#include "session/hsm_mp_career.h"
 #include "session/hsm_password.h"
 #include "util/hsm_bmp.h"
 #include "paths.h"
@@ -228,10 +229,13 @@ struct State {
     NameRow lobbyName;                       // the host's lobby name row in the lobby (SET / CLEAR); only the host sees it
     NameRow nickname;                        // SETTINGS: the nickname the other players see instead of the Steam name
     Flat hideToggle;                         // SETTINGS: HIDE PLAYER NAMES: ON/OFF
+    Flat nameTagsToggle;                     // SETTINGS: NAME TAGS: ON/OFF (name_tags, public #4852)
     Flat joinSoundToggle;                    // SETTINGS: JOIN SOUND: ON/OFF (join_sound, #4435)
     Text hideNote;
+    Text nameTagsNote;
     Flat myRegion;                           // SETTINGS: MY REGION: AUTO (NA EAST); steps Auto, NA East ... (Session::SetRegionPick); without the lists
     Flat myRegionPlate, lookPlate;           // SETTINGS: MY REGION and MENU LOOK as dropdowns (the buttons are then not made)
+    Flat careerSlotToggle;                   // SETTINGS: PROGRESSION SAVE SLOT: 1/2/3 (progression_slot, public #4660)
     Flat hudSizePlate, hudSizeToggle;        // SETTINGS: HUD SIZE as a list, or a button stepping it (no list layer)
     Text myRegionNote;
     Box chatBox;                             // the lobby chat: CHAT, the last lines, the text box and SEND (only in a lobby)
@@ -1241,6 +1245,11 @@ void BuildSettingsView(Box& col) {
     AddFlat(col, g.hideToggle, 8);
     g.hideNote = NewText("On your screen only. For streams and clips.", style::type::kHint, style::kMenuDim);
     if (g.hideNote) { g.hideNote.Wrap(true); AddToVerticalBox(col, g.hideNote, 8); }
+    Section(col, "NAME TAGS", 28);
+    g.nameTagsToggle = MakeFlat("NAME TAGS: ON", style::type::kRow);
+    AddFlat(col, g.nameTagsToggle, 8);
+    g.nameTagsNote = NewText("The names over other fighters' heads, on your screen only. The host can turn them off for everyone.", style::type::kHint, style::kMenuDim);
+    if (g.nameTagsNote) { g.nameTagsNote.Wrap(true); AddToVerticalBox(col, g.nameTagsNote, 8); }
     // JOIN SOUND: the sound when a player joins your lobby (#4435); it was only in HSMMod.ini.
     Section(col, "JOIN SOUND", 28);
     g.joinSoundToggle = MakeFlat("JOIN SOUND: ON", style::type::kRow);
@@ -1251,6 +1260,11 @@ void BuildSettingsView(Box& col) {
     if (g.drops) g.hudSizePlate = AddPlate(col, 8);
     if (!g.hudSizePlate.card) { g.hudSizeToggle = MakeFlat("HUD SIZE: 100%", style::type::kRow); AddFlat(col, g.hudSizeToggle, 8); }
     if (Text note = NewText("The match HUD, the chat, the notices and the fighter card.", style::type::kHint, style::kMenuDim)) { note.Wrap(true); AddToVerticalBox(col, note, 8); }
+    // PROGRESSION SAVE SLOT (public #4660): which of three multiplayer careers the next hosted Progression plays on.
+    Section(col, "PROGRESSION SAVE SLOT", 28);
+    g.careerSlotToggle = MakeFlat("PROGRESSION SAVE SLOT: 1", style::type::kRow);
+    AddFlat(col, g.careerSlotToggle, 8);
+    if (Text note = NewText("Online Progression plays on a career of its own, never your single-player save. Pick which of three; it counts the next time Progression starts. Slot 1 is the one you have had so far.", style::type::kHint, style::kMenuDim)) { note.Wrap(true); AddToVerticalBox(col, note, 8); }
     // MENU LOOK: the game's own art (the default), dark, or the earlier look. The widgets are built once, so it takes effect at the next start.
     Section(col, "MENU LOOK", 28);
     g.look = style::CurrentMenuLook();
@@ -2362,6 +2376,11 @@ void HandleClicks(Session& session) {
     g.hideToggle.label.Color(hide ? style::kMenuOnPicked : style::kMenuText);
     g.hideToggle.card.selected = hide;
     if (act(Clicked(g.hideToggle.card), g.settingsShown)) session.SetHideNames(!hide);
+    const bool tags = session.NameTagsOn();
+    g.nameTagsToggle.label.Set(tags ? "NAME TAGS: ON" : "NAME TAGS: OFF");
+    g.nameTagsToggle.label.Color(tags ? style::kMenuOnPicked : style::kMenuText);
+    g.nameTagsToggle.card.selected = tags;
+    if (act(Clicked(g.nameTagsToggle.card), g.settingsShown)) session.SetNameTags(!tags);
     const bool joinSound = session.JoinSound();
     g.joinSoundToggle.label.Set(joinSound ? "JOIN SOUND: ON" : "JOIN SOUND: OFF");
     g.joinSoundToggle.label.Color(joinSound ? style::kMenuOnPicked : style::kMenuText);
@@ -2376,6 +2395,9 @@ void HandleClicks(Session& session) {
         if (g.drops.TakePick(owner, pick) && g.settingsShown) session.SetRegionPick(MyRegionPicked(pick));
         PaintPlate(g.myRegionPlate, RegionPickLabel(session.RegionPick(), session.RegionGuessed()), g.drops.IsOpen(owner), true);
     }
+    g.careerSlotToggle.label.Set("PROGRESSION SAVE SLOT: " + std::to_string(session.CareerSlot()));
+    g.careerSlotToggle.label.Color(style::kMenuText);
+    if (act(Clicked(g.careerSlotToggle.card), g.settingsShown)) session.SetCareerSlot(hsm::session::NextCareerSlot(session.CareerSlot()));
     if (g.lookToggle.card || g.lookPlate.card) {
         auto setLook = [&](style::MenuLook look) {
             g.look = look;
@@ -2735,7 +2757,8 @@ void HandleClicks(Session& session) {
     // Paint after the polls (a card's Hovered() is the one its Clicked() just saw).
     for (Flat& f : g.weaponChips) Paint(f.card);
     for (Flat* f : {&g.refresh, &g.invite, &g.readyUp, &g.balance, &g.shuffle, &g.leave, &g.close, &g.settingsOpen, &g.reportOpen,
-                    &g.reportSend, &g.reportCancel, &g.chatSend, &g.helpToggle, &g.lookToggle, &g.updateNow, &g.hideToggle, &g.joinSoundToggle, &g.myRegion, &g.myRegionPlate, &g.lookPlate, &g.hudSizeToggle}) Paint(f->card);
+                    &g.reportSend, &g.reportCancel, &g.chatSend, &g.helpToggle, &g.lookToggle, &g.updateNow, &g.hideToggle, &g.nameTagsToggle, &g.joinSoundToggle, &g.myRegion, &g.myRegionPlate, &g.lookPlate, &g.hudSizeToggle}) Paint(f->card);
+    Paint(g.careerSlotToggle.card);
     for (Flat& f : g.subTabs) Paint(f.card);
     for (Flat& f : g.modeTabs) Paint(f.card);                  // #4657: unpainted, the MODE sub-tabs kept the card's unstyled white face
     for (Flat& f : g.gearTierChips) Paint(f.card);

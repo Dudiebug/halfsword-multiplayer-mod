@@ -40,6 +40,11 @@ inline WinBy EffectiveWinBy(Format f, bool hostPhysics, uint8_t winBy) {
 // The "Current Lose Condition" to put on a fighter this machine simulates (Enum_CombatEvent_LoseConditions), or -1 to
 // leave the fighter's own: Death sets nothing, so a lobby without the rule runs exactly as before.
 inline int WinByLoseCondition(WinBy w) { return w == WinBy::FirstBlood ? 1 : w == WinBy::Knockdown ? 2 : -1; }
+// #4653: under the Death rule the fighter must not keep a first blood (1) or knockdown (2) condition it brought from the game
+// instance (a Free Mode setting carried by the travel): Willie_BP would call Event Lose Match when the fighter was knocked down
+// 1.5 s or bled, and the stock flow guard scored that as a give-up nobody held G for. Returns the byte to leave on the body: 0
+// for 1 and 2, anything else (Fenced ring's 3, 0) as it is.
+inline uint8_t DeathRuleLoseCondition(uint8_t current) { return current == 1 || current == 2 ? 0 : current; }
 inline WinBy StepWinBy(uint8_t winBy, int dir) {
     const uint8_t w = winBy < kWinByCount ? winBy : 0;
     return WinBy((w + (dir < 0 ? kWinByCount - 1 : 1)) % kWinByCount);

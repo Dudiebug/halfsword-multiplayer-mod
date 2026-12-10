@@ -83,7 +83,7 @@ int main() {
     {
         LobbyLocal l = Lobby(Format::Duel);
         l.progression = true;
-        CHECK(!Listed(BuildLobbyScene(l), LobbyRow::Props));
+        CHECK(Listed(BuildLobbyScene(l), LobbyRow::Props) && Row(BuildLobbyScene(l), LobbyRow::Props).value == "On");   // #4863: Progression has the row too
     }
 
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }

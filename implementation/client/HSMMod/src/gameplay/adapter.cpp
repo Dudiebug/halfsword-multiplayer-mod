@@ -347,6 +347,10 @@ void Adapter::CaptureInput(bool on) {
         .set<bool>("bFlushInput", true).invoke();
 }
 
+void Adapter::FocusGameViewport() {
+    if (!Call(WidgetLibrary(), "SetFocusToGameViewport").invoke()) HSM_LOG("input: SetFocusToGameViewport failed; a Tavern button may keep the keyboard focus");
+}
+
 // One LineTraceSingle on the visibility channel from `start` to `end`, looking through `ignore`: true on a hit, with
 // its impact point and the hit actor's name when asked for.
 bool Adapter::TraceLine(const FVector& start, const FVector& end, const std::vector<UObject*>& ignore, FVector* impact, std::string* hitName) {
@@ -1402,7 +1406,17 @@ void Adapter::DestroyFighter(UObject* willie, int32_t index) {
     }
     // hair_settle (crash family 2): the simulation goes off now and the groom goes kHairSettleTicks frames later, so no
     // hair-strands tick already under way reads it freed. 0: off and destroyed in this call, as before.
-    pk.hair = StopHair(willie, !hairSettle_) && hairSettle_;
+    if (hairSettle_ && hairHideFirst_) {
+        // Hidden now, the simulation off a few frames later (TickDeferredDestroys): a hair tick queued while it was shown has run by then.
+        UObject** groom = Field<UObject*>(willie, "Hair");
+        UObject* hair = groom ? *groom : nullptr;
+        pk.hair = hair && !IsGarbage(hair) && !BeingDestroyed(hair);
+        pk.hideTicks = hsm::HairHideTicks(true, pk.hair);
+        pk.simOff = !pk.hair;
+    } else {
+        pk.hair = StopHair(willie, !hairSettle_) && hairSettle_;
+        pk.simOff = true;
+    }
     const bool paint = PaintTasksQueued(willie);
     if (!hsm::ParkOnDestroy(hairSettle_, pk.hair, paint)) { FinishDestroy(pk, "now", t0); return; }
     // The plugin's queued task would run on the freed mesh (#72), the hair's tick on the freed groom: out of sight until
@@ -1427,7 +1441,12 @@ void Adapter::TickDeferredDestroys() {
         Parked& pk = *it;
         if (!StillValid(pk.willie, pk.index)) { it = parked_.erase(it); continue; }   // gone with the level
         ++pk.ticks;
-        const hsm::ParkStep step = hsm::ParkTick(hairSettle_, pk.hair, pk.ticks, now - pk.sinceMs, [&] {
+        if (pk.hair && hsm::HairSimOffDue(pk.hideTicks, pk.simOff, pk.ticks)) {
+            pk.simOff = true;
+            if (!StopHair(pk.willie, false)) pk.hair = false;   // no live groom any more: nothing to wait for
+            else HSM_LOG("adapter: hair_hide_first: %s was hidden %d frames before its hair simulation went off", ObjectName(pk.willie).c_str(), pk.ticks);
+        }
+        const hsm::ParkStep step = hsm::ParkTick(hairSettle_, pk.hair, pk.ticks, now - pk.sinceMs, pk.hideTicks, [&] {
             const bool queued = PaintTasksQueued(pk.willie);
             pk.paintWaited = pk.paintWaited || queued;
             return queued;

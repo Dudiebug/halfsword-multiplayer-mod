@@ -17,39 +17,56 @@ int main() {
     {
         CHECK(ParkOnDestroy(true, true, false));
         asked = 0;
-        for (int t = 1; t < kHairSettleTicks; ++t) CHECK(ParkTick(true, true, t, t * 16.0, idle) == P::Wait);
+        for (int t = 1; t < kHairSettleTicks; ++t) CHECK(ParkTick(true, true, t, t * 16.0, 0, idle) == P::Wait);
         CHECK(asked == 0);                                                           // the paint plugin is not asked yet
-        CHECK(ParkTick(true, true, kHairSettleTicks, kHairSettleTicks * 16.0, idle) == P::Done);
+        CHECK(ParkTick(true, true, kHairSettleTicks, kHairSettleTicks * 16.0, 0, idle) == P::Done);
         CHECK(asked == 1);
-        CHECK(ParkTick(true, true, kHairSettleTicks + 1, 100, idle) == P::Done);
+        CHECK(ParkTick(true, true, kHairSettleTicks + 1, 100, 0, idle) == P::Done);
     }
     // Settled hair, paint still queued: it waits for the plugin as before.
     {
-        CHECK(ParkTick(true, true, kHairSettleTicks, 70, busy) == P::Wait);
-        CHECK(ParkTick(true, true, 100, kParkMaxMs - 1, busy) == P::Wait);
-        CHECK(ParkTick(true, true, 101, kParkMaxMs, busy) == P::TimedOut);
+        CHECK(ParkTick(true, true, kHairSettleTicks, 70, 0, busy) == P::Wait);
+        CHECK(ParkTick(true, true, 100, kParkMaxMs - 1, 0, busy) == P::Wait);
+        CHECK(ParkTick(true, true, 101, kParkMaxMs, 0, busy) == P::TimedOut);
     }
     // hair_settle=0: as in 0.8.2-beta1. Destroyed at once unless the paint plugin has a task queued.
     {
         CHECK(!ParkOnDestroy(false, true, false));
         CHECK(ParkOnDestroy(false, true, true));
-        CHECK(ParkTick(false, true, 1, 16, idle) == P::Done);
-        CHECK(ParkTick(false, true, 1, 16, busy) == P::Wait);
+        CHECK(ParkTick(false, true, 1, 16, 0, idle) == P::Done);
+        CHECK(ParkTick(false, true, 1, 16, 0, busy) == P::Wait);
     }
     // No hair (a bald fighter, or the stand-in gore already destroyed it): no wait for it.
     {
         CHECK(!ParkOnDestroy(true, false, false));
         CHECK(ParkOnDestroy(true, false, true));
-        CHECK(ParkTick(true, false, 1, 16, idle) == P::Done);
-        CHECK(ParkTick(true, false, 1, 16, busy) == P::Wait);
+        CHECK(ParkTick(true, false, 1, 16, 0, idle) == P::Done);
+        CHECK(ParkTick(true, false, 1, 16, 0, busy) == P::Wait);
     }
     // The time cap holds even before the hair has settled (a frame that took seconds).
     {
         asked = 0;
-        CHECK(ParkTick(true, true, 1, kParkMaxMs, busy) == P::TimedOut);
-        CHECK(ParkTick(true, true, 1, kParkMaxMs + 500, idle) == P::TimedOut);
+        CHECK(ParkTick(true, true, 1, kParkMaxMs, 0, busy) == P::TimedOut);
+        CHECK(ParkTick(true, true, 1, kParkMaxMs + 500, 0, idle) == P::TimedOut);
         CHECK(asked == 0);
-        CHECK(ParkTick(true, true, 1, kParkMaxMs - 1, idle) == P::Wait);
+        CHECK(ParkTick(true, true, 1, kParkMaxMs - 1, 0, idle) == P::Wait);
+    }
+
+    // hair_hide_first: hidden kHairHideTicks frames, the simulation off on that frame, the destroy kHairSettleTicks later.
+    {
+        CHECK(HairHideTicks(true, true) == kHairHideTicks);
+        CHECK(HairHideTicks(false, true) == 0 && HairHideTicks(true, false) == 0);   // off, or no groom: as before
+        const int hide = kHairHideTicks;
+        for (int t = 1; t < hide; ++t) CHECK(!HairSimOffDue(hide, false, t));
+        CHECK(HairSimOffDue(hide, false, hide));
+        CHECK(!HairSimOffDue(hide, true, hide + 1));                                   // once only
+        CHECK(!HairSimOffDue(0, false, 5));                                            // hair_hide_first=0: DestroyFighter did it
+        asked = 0;
+        for (int t = 1; t < hide + kHairSettleTicks; ++t) CHECK(ParkTick(true, true, t, t * 16.0, hide, idle) == P::Wait);
+        CHECK(asked == 0);
+        CHECK(ParkTick(true, true, hide + kHairSettleTicks, 100, hide, idle) == P::Done);
+        CHECK(ParkTick(true, true, 1, kParkMaxMs, hide, busy) == P::TimedOut);       // the cap still holds
+        CHECK(ParkTick(true, false, 1, 16, 0, idle) == P::Done);                       // no groom: nothing to wait for
     }
 
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }

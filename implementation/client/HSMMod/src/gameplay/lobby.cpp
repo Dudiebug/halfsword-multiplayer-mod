@@ -130,6 +130,7 @@ void Lobby::Tick() {
                 steam::SetLobbyData(e.lobby, "hsm_build", BuildKeyHex());
                 if (SteamBuild()) steam::SetLobbyData(e.lobby, "hsm_sbuild", std::to_string(SteamBuild()));   // pre51: the content build too
                 steam::SetLobbyData(e.lobby, "hsm_ver", kModVersion);
+                steam::SetLobbyData(e.lobby, "hsm_bh", BuildHashOf(ModBuild()));   // the browser marks a host on another build "needs <version>" (LobbyBuildReason)
                 steam::SetLobbyData(e.lobby, "name", LobbyTitleNow());
                 if (RegionKnown(region_)) steam::SetLobbyData(e.lobby, "hsm_region", RegionKey(region_));
                 HSM_LOG("lobby: created as \"%s\" type=%s region=%s", LobbyTitleNow().c_str(), LobbyTypeKey(type_), RegionKey(region_));
@@ -256,6 +257,8 @@ LobbyListing Lobby::Describe(steam::SteamId lobby) const {
     else if (l.banned) l.reason = "the host is banned from HalfSwordMP";
     else if (proto != ProtocolStr()) l.reason = VersionLobbyReason(steam::LobbyData(lobby, "hsm_ver"), kModVersion);   // who is behind (#3073)
     else if (build != BuildKeyHex()) l.reason = "different game version";
+    else if (std::string bwhy = modrules::Enabled() ? LobbyBuildReason(steam::LobbyData(lobby, "hsm_ver"), steam::LobbyData(lobby, "hsm_bh"), kModVersion, ModBuild(), g_allowBuildMismatch) : std::string(); !bwhy.empty())
+        l.reason = bwhy;   // the host's join gate (CheckJoinBuild) would refuse this DLL: say which release to install before anyone tries
     else if (std::string why = LobbySteamBuildReason(SteamBuild(), ParseSteamBuild(steam::LobbyData(lobby, "hsm_sbuild"))); !why.empty())
         l.reason = why;   // same exe, other content (session/hsm_game_build.h); peer-written: parsed strictly
     else if (LobbyIsFull(l.players, l.maxPlayers) && std::find(members.begin(), members.end(), steam::MySteamId()) == members.end())
@@ -307,6 +310,7 @@ bool Lobby::ServerLobby() const { return InLobby() && steam::LobbyData(lobby_, "
 
 int Lobby::PlayerCount() const { return int(members_.size()) - (ServerLobby() && !members_.empty() ? 1 : 0); }
 
+bool Lobby::NameTagsOff() const { return InLobby() && !Progression() && steam::LobbyData(lobby_, "hsm_ntag") == "0"; }
 bool Lobby::Locked() const { return InLobby() && steam::LobbyData(lobby_, "hsm_lock") == "1"; }
 
 const std::string& Lobby::Password() const {
@@ -465,6 +469,7 @@ MatchConfig Lobby::config() const {
     c.timeOfDay = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_tod"), int(TimeOfDay::Midday)), 0, 255));   // none, and an older host's Map's own (0): Midday (Sanitize)
     c.winBy = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_winby"), 0), 0, 2));                     // none: Death
     c.propsOff = steam::LobbyData(lobby_, "hsm_props") == "0";                                              // none: On
+    c.nameTagsOff = steam::LobbyData(lobby_, "hsm_ntag") == "0";                                           // none: On (an older host has no row)
     c.classPower = SnapClassPower(IntOr(steam::LobbyData(lobby_, "hsm_cpow"), kClassPowerDefault));   // none: +15
     c.stripOff = steam::LobbyData(lobby_, "hsm_strip") == "0";                                              // none: On
     c.giants = steam::LobbyData(lobby_, "hsm_giant") == "1";                                                // none: Off
@@ -519,6 +524,7 @@ void Lobby::SetConfig(const MatchConfig& in) {
     steam::SetLobbyData(lobby_, "hsm_tod", std::to_string(c.timeOfDay));
     steam::SetLobbyData(lobby_, "hsm_winby", std::to_string(c.winBy));
     steam::SetLobbyData(lobby_, "hsm_props", c.propsOff ? "0" : "1");
+    steam::SetLobbyData(lobby_, "hsm_ntag", c.nameTagsOff ? "0" : "1");
     steam::SetLobbyData(lobby_, "hsm_dmg", std::to_string(c.damagePct));
     steam::SetLobbyData(lobby_, "hsm_dwt", std::to_string(c.deadWeightPct));
     steam::SetLobbyData(lobby_, "hsm_wwt", std::to_string(c.weaponWeightPct));

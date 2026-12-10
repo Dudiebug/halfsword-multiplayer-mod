@@ -130,6 +130,9 @@ public:
     // The chat's keyboard: on, UI-only input with the pressed keys flushed (the game's own UI_DeathDoor on open), so the
     // viewport ignores keys while the player types; off, RestoreGameInput.
     void CaptureInput(bool on);
+    // The Tavern's chat (#4858): keyboard focus off any button of the game's screen and onto the viewport, so Enter and Space
+    // typed into the chat do not click what the screen had focused (WidgetBlueprintLibrary.SetFocusToGameViewport).
+    void FocusGameViewport();
     // The mod has set a game-only or UI-only input mode this run (RestoreGameInput, CaptureInput): the next menu level
     // needs its cursor and clicks given back (MenuInputBack).
     // First hit straight down from just above `at`, looking through `ignore`; `hitName` gets the hit actor's name.
@@ -167,6 +170,9 @@ public:
     // hair_settle=1 (crash family 2): DestroyFighter turns the hair simulation off and destroys the groom and the fighter
     // kHairSettleTicks frames later (shared/session/hsm_fighter_park.h), out of sight until then. 0: in the same call.
     void SetHairSettle(bool on) { hairSettle_ = on; }
+    // hair_hide_first=1 (with hair_settle): the fighter is hidden first and its hair simulation goes off kHairHideTicks frames
+    // later (the render thread's Niagara hair read crashed 0-34 ms after the simulation went off). 0: off in the same call.
+    void SetHairHideFirst(bool on) { hairHideFirst_ = on; }
     bool StillValid(ue::UObject* o, int32_t index) const;  // index from ue::ObjectIndex at spawn time
     // Owner sync: StillValid and AllWillies also treat an object the game is destroying (BeingDestroyed) or has destroyed
     // (IsGarbage) as gone, instead of until garbage collection frees its slot. Off in host sync, which keeps its old behaviour.
@@ -484,11 +490,14 @@ private:
         std::vector<std::pair<ue::UObject*, int32_t>> carried;
         double sinceMs = 0;
         int ticks = 0;              // frames since it was parked
-        bool hair = false;          // its groom's simulation is off and the groom waits for the destroy (hair_settle)
+        bool hair = false;          // it has a groom that waits for the destroy (hair_settle); its simulation is off, or goes off at hideTicks
+        bool simOff = false;        // hair_hide_first: the simulation has been turned off
+        int hideTicks = 0;          // hair_hide_first: frames hidden before the simulation goes off (0: it went off in DestroyFighter)
         bool paintWaited = false;   // the paint plugin had a task queued on it
     };
     std::vector<Parked> parked_;
     bool hairSettle_ = true;
+    bool hairHideFirst_ = true;
     bool IsParked(ue::UObject* willie) const;    // DestroyFighter has it out of sight: AllWillies leaves it out
     void DestroySettledHair(ue::UObject* willie);
     ue::UClass* paintClass_ = nullptr;

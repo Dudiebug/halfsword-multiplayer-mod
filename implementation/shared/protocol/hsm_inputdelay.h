@@ -176,6 +176,10 @@ private:
 // (SF6's mid-match changes were its one netcode complaint). [net] input_delay = 0 (off, the default) | auto | 1..4
 // (frames of 1/60 s). Read on the host only; clients take the host's (the lobby's hsm_delay value).
 constexpr int kMatchDelayMaxFrames = 4;
+// Auto stops at 2 frames (33 ms). 0.8.x logs: about half of fight samples sat at 4 frames (67 ms) on everyone's own
+// input, for any lobby with one player 80+ ms from the host, and players called the mod "laggier". The rest of a slow
+// player's trip is covered by the stand-ins' playout, as for a player above the cap before. A fixed 3 or 4 still works.
+constexpr int kMatchDelayAutoMaxFrames = 2;
 constexpr double kMatchFrameMs = 1000.0 / 60.0;
 enum class MatchDelayMode : uint8_t { Off, Auto, Frames };
 struct MatchDelaySetting { MatchDelayMode mode = MatchDelayMode::Off; int frames = 0; bool valid = true; };
@@ -201,7 +205,7 @@ inline int AutoMatchDelayFrames(const std::vector<uint32_t>& rttsMs, double jitt
     for (uint32_t r : rttsMs) worst = std::max(worst, r);
     if (worst == 0) return 0;
     const double need = double(worst) * 0.5 + std::max(0.0, jitterMs) + 4.0;   // + a few ms for the frame the input waits for
-    return std::clamp(int(std::ceil(need / kMatchFrameMs)), 1, kMatchDelayMaxFrames);
+    return std::clamp(int(std::ceil(need / kMatchFrameMs)), 1, kMatchDelayAutoMaxFrames);
 }
 inline int MatchDelayFrames(const MatchDelaySetting& s, const std::vector<uint32_t>& rttsMs, double jitterMs) {
     switch (s.mode) {

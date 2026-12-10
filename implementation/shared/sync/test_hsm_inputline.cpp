@@ -165,8 +165,9 @@ static void TestMatchDelay() {
     CHECK(AutoMatchDelayFrames({}, 5) == 0);
     CHECK(AutoMatchDelayFrames({0, 0}, 5) == 0);
     CHECK(AutoMatchDelayFrames({20}, 2) == 1);      // 10 + 2 + 4 = 16 ms
-    CHECK(AutoMatchDelayFrames({60, 20}, 5) == 3);  // 30 + 5 + 4 = 39 ms
-    CHECK(AutoMatchDelayFrames({400}, 5) == kMatchDelayMaxFrames);
+    CHECK(AutoMatchDelayFrames({60, 20}, 5) == 2);  // 30 + 5 + 4 = 39 ms: 3 frames, capped at 2 for auto
+    CHECK(AutoMatchDelayFrames({400}, 5) == kMatchDelayAutoMaxFrames);
+    CHECK(AutoMatchDelayFrames({30}, 5) == 2);      // 15 + 5 + 4 = 24 ms: 2 frames
     MatchDelaySetting f; f.mode = MatchDelayMode::Frames; f.frames = 2;
     CHECK(MatchDelayFrames(f, {400}, 0) == 2);
     CHECK(MatchDelayFrames(MatchDelaySetting{}, {400}, 0) == 0);

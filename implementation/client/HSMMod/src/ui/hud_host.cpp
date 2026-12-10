@@ -14,19 +14,40 @@ constexpr uint64_t kScanEveryMs = 1000;   // a scan for the HUD walks the object
 uint32_t g_swaps = 0;
 }
 
-HudHost::Step HudHost::Follow(bool wanted, bool built, uint32_t liveEveryMs) {
+namespace {
+constexpr const char* kTavernScreens[2] = {"UI_Hub_Tavern_C", "UI_CharacterCreation_C"};
+
+// The Tavern screen on screen, if any; its class is kept in `cls` (a class that is not loaded is asked for again next time).
+UObject* TavernScreen(UClass* (&cls)[2]) {
+    for (int i = 0; i < 2; ++i) {
+        if (!cls[i]) cls[i] = FindClass(kTavernScreens[i]);
+        if (!cls[i]) continue;
+        if (UObject* on = OnScreen(FindInstances(kTavernScreens[i]))) return on;
+    }
+    return nullptr;
+}
+}
+
+bool HudHost::OnTavernScreen() const {
+    if (!obj_) return false;
+    UClass* c = ClassOf(obj_);
+    return c && c != cls_ && (c == tavernCls_[0] || c == tavernCls_[1]);
+}
+
+HudHost::Step HudHost::Follow(bool wanted, bool built, uint32_t liveEveryMs, bool tavern) {
     if (!cls_) {   // not loaded yet (a menu): four full name scans, so at most once per kScanEveryMs
         const uint64_t now = GetTickCount64();
         if (now < nextScan_) return Step::None;
-        if (!(cls_ = FindClass("UI_HUD_C"))) { nextScan_ = now + kScanEveryMs; return Step::None; }
+        if (!(cls_ = FindClass("UI_HUD_C")) && !tavern) { nextScan_ = now + kScanEveryMs; return Step::None; }
     }
     bool changed = false;
-    if (!obj_ || ObjectAt(index_) != obj_ || ClassOf(obj_) != cls_) {
+    if (!obj_ || ObjectAt(index_) != obj_ || (ClassOf(obj_) != cls_ && !OnTavernScreen())) {
         if (obj_) { obj_ = nullptr; index_ = -1; nextLive_ = 0; changed = true; }   // the one we sat on is gone, and our widgets with it
         const uint64_t now = GetTickCount64();
         if (!wanted || now < nextScan_) return changed ? Step::Changed : Step::None;
         nextScan_ = now + kScanEveryMs;
-        obj_ = OnScreen(FindInstances("UI_HUD_C"));
+        if (cls_) obj_ = OnScreen(FindInstances("UI_HUD_C"));
+        if (!obj_ && tavern) obj_ = TavernScreen(tavernCls_);
         if (!obj_) return changed ? Step::Changed : Step::None;
         index_ = ObjectIndex(obj_);
         return Step::Changed;
@@ -38,13 +59,16 @@ HudHost::Step HudHost::Follow(bool wanted, bool built, uint32_t liveEveryMs) {
         if (now >= nextLive_ || seenSwaps_ != g_swaps) {
             nextLive_ = now + liveEveryMs;
             seenSwaps_ = g_swaps;
-            if (!InViewport(obj_))
-                if (UObject* on = OnScreen(FindInstances("UI_HUD_C")); on && on != obj_) {
+            if (!InViewport(obj_)) {
+                UObject* on = cls_ ? OnScreen(FindInstances("UI_HUD_C")) : nullptr;
+                if (!on && tavern) on = TavernScreen(tavernCls_);
+                if (on && on != obj_) {
                     obj_ = on; index_ = ObjectIndex(on);
                     seenSwaps_ = ++g_swaps;
                     HSM_LOG("%s: UI_HUD replaced by the game; moving to the new one", name_);
                     return Step::Changed;
                 }
+            }
         }
     }
     return Step::Same;

@@ -19,8 +19,9 @@ namespace hsm::ui {
 void ChatSetup(ChatKey key, std::function<void(bool on)> capture, std::function<bool()> paused);
 
 // Draws the overlay and polls keys. Takes the same model HudTick takes; typing and the overlay only run while
-// model.visible is true (the match HUD condition). Call once per frame alongside HudTick.
-void ChatTick(const HudScene& model);
+// model.visible is true (the match HUD condition). Call once per frame alongside HudTick. `tavern`: this is the Progression
+// Tavern, which has no UI_HUD; the overlay then sits on the Tavern's own screen (HudHost).
+void ChatTick(const HudScene& model, bool tavern = false);
 
 // The next line the local player sent (sanitized, non-empty), or nothing. Returns at most one line per call.
 std::optional<std::string> TakeOutgoing();

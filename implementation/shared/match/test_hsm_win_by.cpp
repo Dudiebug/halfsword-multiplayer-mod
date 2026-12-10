@@ -129,6 +129,10 @@ int main() {
         CHECK(!Listed(BuildLobbyScene(l), LobbyRow::WinBy));
     }
 
+    // #4653: Death keeps no first blood or knockdown rule the fighter brought along; the fence (3) and none (0) stay.
+    CHECK(DeathRuleLoseCondition(0) == 0 && DeathRuleLoseCondition(1) == 0 && DeathRuleLoseCondition(2) == 0);
+    CHECK(DeathRuleLoseCondition(3) == 3 && DeathRuleLoseCondition(4) == 4 && DeathRuleLoseCondition(255) == 255);
+
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::printf("hsm_win_by: ok\n");
     return 0;

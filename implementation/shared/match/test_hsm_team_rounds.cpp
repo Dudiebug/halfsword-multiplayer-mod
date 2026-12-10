@@ -198,11 +198,11 @@ static void TestLobby() {
     using R = LobbyRow;
     const LobbyScene riot = BuildLobbyScene(InLobby(Format::Riot, 4));
     CHECK(RowIds(riot) == (std::vector<R>{R::Players, R::Limit, R::Time, R::WinBy, R::Respawn, R::Damage, R::DeadWeight, R::WeaponWeight, R::Bite, R::FriendlyFire, R::TeamKit, R::Crossbows,
-                                           R::Strip, R::TimeOfDay, R::Props, R::Sync}));   // no Gear, Weapons, Teams, My team; the camera, Team colours and Crossbows rows apply
+                                           R::Strip, R::TimeOfDay, R::Props, R::NameTags, R::Sync}));   // no Gear, Weapons, Teams, My team; the camera, Team colours and Crossbows rows apply
     CHECK(RowIds(BuildLobbyScene(InLobby(Format::Juggernaut, 4))) == RowIds(riot));
     const LobbyScene td = BuildLobbyScene(InLobby(Format::TeamDuel, 4));
     CHECK(RowIds(td) == (std::vector<R>{R::Players, R::Limit, R::Time, R::WinBy, R::Respawn, R::Damage, R::DeadWeight, R::WeaponWeight, R::Bite, R::Teams, R::FriendlyFire, R::MyTeam, R::TeamKit, R::Shuffle, R::Giants,
-                                           R::Gear, R::Bodies, R::Crossbows, R::Strip, R::TimeOfDay, R::Props, R::Sync}));
+                                           R::Gear, R::Bodies, R::Crossbows, R::Strip, R::TimeOfDay, R::Props, R::NameTags, R::Sync}));
     CHECK(SettingsFor(MatchConfig{Format::Riot}) == SettingsFor(MatchConfig{Format::Juggernaut}));
     // Teams row: Team Duel counts 2..4 and steps; Riot's rows hold none to step.
     MatchConfig c; c.format = Format::TeamDuel;

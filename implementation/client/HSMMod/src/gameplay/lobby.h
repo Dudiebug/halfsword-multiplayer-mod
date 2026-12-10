@@ -20,7 +20,7 @@ constexpr int kMaxLobbyMembers = 20;  // players: == kMaxPlayers (session/hsm_ro
 #ifdef HSM_TESTBENCH
 constexpr const char* kModVersion = "0.8.0-test";
 #else
-constexpr const char* kModVersion = "0.9.0";   // bump with every release tag
+constexpr const char* kModVersion = "0.9.1-beta1";   // bump with every release tag
 #endif
 // This mod's build: kModVersion, the git describe build.sh passed and the DLL file's hash (session/hsm_build.h). Players
 // compare it.
@@ -105,6 +105,7 @@ public:
     // (SetPassword, "" clears; nobody is kicked), a joiner has the one it joined with, and every member keeps the host's
     // latest (RememberPassword, from LobbySecret) so a new host after a migration keeps the lobby locked.
     bool Locked() const;
+    bool NameTagsOff() const;                       // the host turned the Name tags row Off (hsm_ntag): one key read, cheap enough for every frame
     const std::string& Password() const;            // this lobby's; empty: none known
     void SetPassword(const std::string& password);  // host
     void RememberPassword(const std::string& password);   // member: the host's latest

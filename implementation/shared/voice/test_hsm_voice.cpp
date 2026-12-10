@@ -88,6 +88,22 @@ static void TestPairReach() {   // 0.7.1: the narrower of the speaker's and the 
     CHECK(AudibleIn(PairReach(Reach::Everyone, Reach::Everyone), true, true, true) == Hear::Flat);
 }
 
+// The Progression Tavern (#4858): no fighters, so every pair that has voice on hears each other at full volume.
+static void TestTavern() {
+    CHECK(AudibleTavern(Reach::Proximity) == Hear::Flat && AudibleTavern(Reach::Everyone) == Hear::Flat);
+    CHECK(AudibleTavern(Reach::Off) == Hear::None);
+    CHECK(AudibleTavern(PairReach(Reach::Off, Reach::Everyone)) == Hear::None);        // one side off: silence
+    CHECK(AudibleTavern(PairReach(Reach::Proximity, Reach::Proximity)) == Hear::Flat); // proximity does not mute the Tavern
+    // Whatever the stale fight state says (living, knocked out, dead), the Tavern is flat.
+    for (int bits = 0; bits < 8; ++bits)
+        CHECK(AudibleWhere(true, Reach::Proximity, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0) == Hear::Flat);
+    CHECK(AudibleWhere(true, Reach::Off, true, true, true) == Hear::None);
+    // Outside the Tavern nothing changes.
+    CHECK(AudibleWhere(false, Reach::Proximity, true, true, true) == Hear::Spatial);
+    CHECK(AudibleWhere(false, Reach::Proximity, true, false, true) == Hear::None);
+    CHECK(AudibleWhere(false, Reach::Proximity, false, true, true) == Hear::None);
+}
+
 static bool Near(float a, float b) { return std::fabs(a - b) < 0.01f; }
 
 static void TestSpatial() {
@@ -174,7 +190,7 @@ static void TestMixerUnderrunFade() {
 
 int main() {
     TestMixerSpeakers(); TestMixerUnderrunFade();
-    TestWire(); TestLevelGate(); TestConscious(); TestAudible(); TestPairReach(); TestSpatial(); TestGuards(); TestMixer();
+    TestWire(); TestLevelGate(); TestConscious(); TestAudible(); TestPairReach(); TestTavern(); TestSpatial(); TestGuards(); TestMixer();
     std::printf(g_fail ? "%d FAILED\n" : "test_hsm_voice: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -62,6 +62,10 @@ public:
     virtual std::string SetNickname(const std::string& typed) = 0;
     virtual bool HideNames() const = 0;                              // HIDE PLAYER NAMES: every other player shows as "Player N" on this screen
     virtual void SetHideNames(bool on) = 0;
+    virtual int CareerSlot() const = 0;                              // the multiplayer career slot the next Progression plays on (progression_slot, 1..3)
+    virtual void SetCareerSlot(int slot) = 0;                        // also written back to HSMMod.ini
+    virtual bool NameTagsOn() const = 0;                              // name_tags in HSMMod.ini: the tags over other fighters' heads on this screen
+    virtual void SetNameTags(bool on) = 0;                           // also written back to HSMMod.ini
     virtual bool JoinSound() const = 0;                              // JOIN SOUND: a sound when a player joins this lobby (join_sound)
     virtual void SetJoinSound(bool on) = 0;
     virtual std::string LobbyName() const = 0;                       // the name of the lobby this player hosts ("": "<name>'s fight")

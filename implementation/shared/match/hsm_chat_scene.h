@@ -54,10 +54,14 @@ struct ChatEntry { std::string name; Rgba ink = style::kIron; std::string text; 
 // Where the chat runs: wherever the match HUD shows, and in any fight level of a session even with no match running (a
 // host alone in a mode that needs two players, players still joining, between matches). Chat and /bug are the session's,
 // not the match's: tying them to the match HUD left a fight with no match without either (0.8.0-pre46, Survival test).
-// The Progression hub is no fight level (no pawn, the game's cursor), so it has none; nor has a role=server machine
-// (localFighter false: nobody plays on it).
-struct ChatWhere { bool matchHud = false, session = false, fightLevel = false, localFighter = false; };
-inline bool ChatRuns(const ChatWhere& w) { return w.matchHud || (w.session && w.fightLevel && w.localFighter); }
+// The Progression hub is no fight level (no pawn, the game's cursor), but the players sit there between fights with no
+// other way to talk (#4858), so it has the chat too (`tavern`); a role=server machine has none (localFighter false:
+// nobody plays on it).
+struct ChatWhere { bool matchHud = false, session = false, fightLevel = false, localFighter = false, tavern = false; };
+inline bool ChatRuns(const ChatWhere& w) {
+    if (w.tavern && w.session && w.localFighter) return true;
+    return w.matchHud || (w.session && w.fightLevel && w.localFighter);
+}
 
 struct ChatLocal {
     bool hud = false;                // the chat runs (ChatRuns): only then is it drawn and are keys read

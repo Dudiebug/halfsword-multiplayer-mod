@@ -58,14 +58,14 @@ static void TestRows() {
     const LobbyScene t = BuildLobbyScene(InLobby(Format::Tournament));
     // no limit (one round a fight) and no time limit (a bracket has no clock); the rest as every round format
     CHECK((Ids(t) == std::vector<LobbyRow>{R::Players, R::WinBy, R::Respawn, R::Damage, R::DeadWeight, R::WeaponWeight, R::Bite, R::Gear, R::Bodies, R::Crossbows,
-                                          R::Strip, R::TimeOfDay, R::Props, R::Sync}));
+                                          R::Strip, R::TimeOfDay, R::Props, R::NameTags, R::Sync}));
     CHECK(RowOf(t, R::Limit) == nullptr);
     bool oneRound = false;
     for (const ModeCard& m : t.modes) if (m.format == Format::Tournament) oneRound = m.description == "A one-on-one bracket.";
     CHECK(oneRound);
     const LobbyScene p = BuildLobbyScene(InLobby(Format::PitBridgeDuel));
     CHECK((Ids(p) == std::vector<LobbyRow>{R::Players, R::Limit, R::Time, R::WinBy, R::Respawn, R::Damage, R::DeadWeight, R::WeaponWeight, R::Bite, R::Gear, R::Bodies, R::Crossbows,
-                                          R::Strip, R::TimeOfDay, R::Props, R::Sync}));
+                                          R::Strip, R::TimeOfDay, R::Props, R::NameTags, R::Sync}));
     const SettingRow* win = RowOf(p, R::Limit);
     CHECK(win && win->label == "Score limit" && win->value == "5 rounds");                            // no wins unit of its own any more
     // random gear adds the Weapons row, as everywhere

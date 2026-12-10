@@ -259,7 +259,10 @@ static void TestChatRuns() {
     CHECK(ChatRuns({true, false, false, false}));        // the match HUD alone is enough
     CHECK(ChatRuns({false, true, true, true}));          // no match running: still in a session fight
     CHECK(!ChatRuns({false, false, true, true}));        // solo play, no session
-    CHECK(!ChatRuns({false, true, false, true}));        // a menu level or the Progression hub
+    CHECK(!ChatRuns({false, true, false, true}));        // a menu level
+    CHECK(ChatRuns({false, true, false, true, true}));   // the Progression Tavern (#4858)
+    CHECK(!ChatRuns({false, false, false, true, true})); // ...but not outside a session
+    CHECK(!ChatRuns({false, true, false, false, true})); // ...nor on a role=server machine
     CHECK(!ChatRuns({false, true, true, false}));        // a role=server machine: nobody plays here
 }
 

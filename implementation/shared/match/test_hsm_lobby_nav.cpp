@@ -114,9 +114,9 @@ static void TestRulesTabs() {
     CHECK(TabsOf(InLobby(true, Format::Riot)) == (Secs{S::Match, S::Combat, S::Teams, S::Gear, S::World}));         // Strip is a GEAR row
     // Brawl: bare fists, so the Gear row goes but Strip stays; Tag has the same rows.
     CHECK(TabsOf(InLobby(true, Format::FreeForAll, Gear::Fists)) == (Secs{S::Match, S::Combat, S::Gear, S::World}));
-    // Progression: the player limit and the damage rows.
+    // Progression: the player limit, the damage rows and the Props row (#4863).
     LobbyLocal prog = InLobby(true); prog.progression = true;
-    CHECK(TabsOf(prog) == (Secs{S::Match, S::Combat}));
+    CHECK(TabsOf(prog) == (Secs{S::Match, S::Combat, S::World}));
     // Not in a lobby: nothing to set.
     LobbyLocal idle; idle.phase = LobbyPhase::Idle; idle.version = "0.2.0";
     CHECK(TabsOf(idle).empty());

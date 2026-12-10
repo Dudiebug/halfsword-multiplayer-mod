@@ -209,6 +209,13 @@ inline GuardedPick PickGuarded(const std::vector<LooseWeapon>& loose, uint32_t c
     return r;
 }
 
+// A refused pick of AmbiguousFar (no copy of the class within kAttachRadiusUu, two or more within kAttachFarRadiusUu) that
+// still holds once the pose has shown the class for kRefusedSpawnMs: the owner's weapon is not on this machine (reports
+// #4784, #4801: a forged weapon with no object id in the pose, other copies of the class lying 2-5 m away, the hand empty for
+// minutes), so the hand gets one of its own, as when no copy lies here at all. AmbiguousNear keeps waiting (the owner's
+// weapon is one of two copies lying together).
+constexpr double kRefusedSpawnMs = 4000.0;
+inline bool SpawnAfterRefusal(PickWhy why, double poseAgeMs) { return why == PickWhy::AmbiguousFar && poseAgeMs >= kRefusedSpawnMs; }
 
 // The object id the owner's pose carried for a hand's weapon (protocol rev 52, feat/weapon-prop-id), against what this
 // machine has under that id. Take: attach exactly that actor. Anything else: the guarded class pick (PickGuarded) decides,

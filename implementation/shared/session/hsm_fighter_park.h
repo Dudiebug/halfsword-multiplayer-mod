@@ -6,12 +6,17 @@
 //   same call, so a tick already under way read the freed groom. With hair_settle the simulation goes off at once and
 //   the fighter (hidden, no collision) is destroyed kHairSettleTicks frames later.
 // Either way the fighter is gone by kParkMaxMs.
+// hair_hide_first (0.9.1): in the 0.8.3-0.9.0 reports, 10 of the 12 exe+0x4DF161E / +0x4DF1614 crashes (a render-thread
+// Niagara hair read of freed data) come 0-34 ms after the mod's own hair-simulation-off call, before any destroy. With it
+// the fighter is hidden first and the simulation goes off kHairHideTicks frames later, so no hair tick queued for the
+// frame it was still shown can still be reading it; the groom and the fighter go kHairSettleTicks frames after that.
 #pragma once
 #include <cstdint>
 
 namespace hsm {
 
 constexpr int kHairSettleTicks = 4;     // frames between the hair simulation going off and the destroy
+constexpr int kHairHideTicks = 3;       // hair_hide_first: frames the fighter is hidden before its hair simulation goes off
 constexpr double kParkMaxMs = 3000;     // a parked fighter is destroyed by then whatever the paint plugin says
 
 // At DestroyFighter: park the fighter (true) or destroy it now (false). hasHair: it has a live groom component.
@@ -19,18 +24,26 @@ inline bool ParkOnDestroy(bool hairSettle, bool hasHair, bool paintQueued) {
     return paintQueued || (hairSettle && hasHair);
 }
 
+// Frames to hold the simulation off after the park began: kHairHideTicks with hair_hide_first and a groom, else 0 (at once).
+inline int HairHideTicks(bool hairHideFirst, bool hasHair) { return hairHideFirst && hasHair ? kHairHideTicks : 0; }
+
+// Once a frame per parked fighter with hair: true on the frame the simulation goes off (and only if it is not off yet).
+// hideTicks is HairHideTicks; ticks counts frames since the park (1 on the first call).
+inline bool HairSimOffDue(int hideTicks, bool alreadyOff, int ticks) { return hideTicks > 0 && !alreadyOff && ticks >= hideTicks; }
+
 enum class ParkStep : uint8_t {
     Wait,        // keep it parked this frame
     Done,        // destroy it now: the paint plugin is idle and the hair has settled
     TimedOut,    // destroy it now: kParkMaxMs has passed
 };
 
-// Once a frame per parked fighter. ticks: frames since it was parked (1 on the first call); waitedMs: time since then.
+// Once a frame per parked fighter. ticks: frames since it was parked (1 on the first call); waitedMs: time since then;
+// hideTicks: HairHideTicks (the simulation goes off that many frames in, and the settle count starts there).
 // paintQueued is only asked for once the hair has settled (it is a call into the game).
 template <class PaintQueued>
-ParkStep ParkTick(bool hairSettle, bool hasHair, int ticks, double waitedMs, PaintQueued&& paintQueued) {
+ParkStep ParkTick(bool hairSettle, bool hasHair, int ticks, double waitedMs, int hideTicks, PaintQueued&& paintQueued) {
     if (waitedMs >= kParkMaxMs) return ParkStep::TimedOut;
-    if (hairSettle && hasHair && ticks < kHairSettleTicks) return ParkStep::Wait;
+    if (hairSettle && hasHair && ticks < hideTicks + kHairSettleTicks) return ParkStep::Wait;
     return paintQueued() ? ParkStep::Wait : ParkStep::Done;
 }
 

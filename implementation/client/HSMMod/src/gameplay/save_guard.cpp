@@ -21,8 +21,11 @@ namespace {
 
 constexpr const wchar_t* kSave = L"GameProgress.sav";   // GI_Settings.cpp:1219 SaveGameToSlot(Save File, "GameProgress", 0)
 constexpr const char* kHookOwner = "saveguard";
-constexpr const wchar_t* kCareer = L"HSMMP_Progression.sav";          // the multiplayer career (session/hsm_mp_career.h)
-constexpr const wchar_t* kCareerPrev = L"HSMMP_Progression.prev.sav";  // the career as it was before its last write
+// The multiplayer career's files for a slot (session/hsm_mp_career.h CareerFileName): slot 1 is HSMMP_Progression.sav, with
+// HSMMP_Progression.prev.sav as the career before its last write; the others carry _slotN.
+std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }   // the names are ASCII
+std::wstring CareerName(int slot) { return Widen(session::CareerFileName(slot, session::CareerFile::Main)); }
+std::wstring CareerPrevName(int slot) { return Widen(session::CareerFileName(slot, session::CareerFile::Prev)); }
 // The player's own passports, which a career load leaves as they are: Free Mode's character (the lobby loadout,
 // hsm_gvas.h kPassportSaveProperty) and the stock player-2 slot (the default loadout). Load Game reads both from the
 // save it loads, and Delete Save resets the second; neither belongs to the career.
@@ -148,14 +151,16 @@ void TouchBackup(const std::wstring& path) {
     CloseHandle(h);
 }
 
-// A career file that is no save: renamed HSMMP_Progression_bad_<utc>_<n>.sav (never overwritten). False when it could not be.
-bool SetAsideCareer(const std::wstring& dir, std::wstring& to) {
+// A career file that is no save: renamed HSMMP_Progression_bad_<utc>_<n>.sav (slot 1; _slotN_bad_ for the others), never
+// overwritten. False when it could not be.
+bool SetAsideCareer(const std::wstring& dir, int slot, std::wstring& to) {
     SYSTEMTIME t;
     GetSystemTime(&t);
     for (int i = 0; i < 100; ++i) {
         wchar_t b[96];
-        std::swprintf(b, 96, L"HSMMP_Progression_bad_%04u%02u%02uT%02u%02u%02uZ_%d.sav", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, i);
-        if (MoveFileExW((dir + kCareer).c_str(), (dir + b).c_str(), 0)) { to = b; return true; }
+        std::swprintf(b, 96, L"%04u%02u%02uT%02u%02u%02uZ_%d.sav", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, i);
+        const std::wstring name = Widen(session::CareerAsidePrefix(slot)) + b;
+        if (MoveFileExW((dir + CareerName(slot)).c_str(), (dir + name).c_str(), 0)) { to = name; return true; }
         if (GetLastError() != ERROR_ALREADY_EXISTS && GetLastError() != ERROR_FILE_EXISTS) break;
     }
     return false;
@@ -359,7 +364,8 @@ bool SaveGuard::BackupOnDisk(const std::wstring& dir) const {
     return !backup_.empty() && !dir.empty() && GetFileAttributesW((dir + backup_).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-void SaveGuard::CareerTravel(Adapter& adapter, bool progression, bool host) {
+void SaveGuard::CareerTravel(Adapter& adapter, bool progression, bool host, int slot) {
+    career_.ChooseSlot(slot);   // takes only while no career is held: a held one is written back to the slot it was read from
     if (!policy_.Blocking()) Tick(adapter, true, matchLevel_, holdLevel_);   // a travel heard in the tick the session began: the backup first
     const bool guarded = policy_.Blocking() && BackupOnDisk(adapter.SaveGamesDir());
     const session::CareerStep step = career_.Travel(progression, guarded);
@@ -391,21 +397,23 @@ bool SaveGuard::LoadCareer(Adapter& adapter, bool host) {
     if (dir.empty() || !gi) { HSM_LOG("career: no save folder or game instance; Progression plays on the career in memory and keeps nothing"); return false; }
     std::vector<uint8_t> bytes;
     bool exists = false;
+    const int slot = career_.Slot();
+    const std::wstring kCareer = CareerName(slot);
     const bool readable = ReadAll(dir + kCareer, bytes, exists);
     std::string bad;
     const bool valid = exists && readable && CheckCareerSave(bytes.data(), bytes.size(), &bad);
     const session::CareerSource from = session::CareerSourceFor(exists, readable, valid);
     if (from == session::CareerSource::Refuse) {
-        HSM_LOG("career: %ls could not be read; it is left as it is, and Progression plays on the career in memory and keeps nothing", kCareer);
+        HSM_LOG("career: %ls could not be read; it is left as it is, and Progression plays on the career in memory and keeps nothing", kCareer.c_str());
         return false;
     }
     if (from == session::CareerSource::FreshSetAside) {
         std::wstring aside;
-        if (!SetAsideCareer(dir, aside)) {
-            HSM_LOG("career: %ls is no career save (%s) and could not be moved aside; Progression plays on the career in memory and keeps nothing", kCareer, bad.c_str());
+        if (!SetAsideCareer(dir, slot, aside)) {
+            HSM_LOG("career: %ls is no career save (%s) and could not be moved aside; Progression plays on the career in memory and keeps nothing", kCareer.c_str(), bad.c_str());
             return false;
         }
-        HSM_LOG("career: %ls is no career save (%s); kept aside as %ls, and a new career starts", kCareer, bad.c_str(), aside.c_str());
+        HSM_LOG("career: %ls is no career save (%s); kept aside as %ls, and a new career starts", kCareer.c_str(), bad.c_str(), aside.c_str());
     }
     // What a career load leaves as it was: the travel's settings (the modes, Free Mode's choices; on the host the Day Time
     // and Day Count are the career's) and the player's own passports, held in a blank save object over the load.
@@ -434,7 +442,7 @@ bool SaveGuard::LoadCareer(Adapter& adapter, bool host) {
     const bool back = RefillSlot(dir, backup_);
     if (!ok) HSM_LOG("career: the multiplayer career could not be %s; Progression plays on the career in memory and keeps nothing",
                      from == session::CareerSource::File ? "read in" : "made");
-    else if (from == session::CareerSource::File) HSM_LOG("career: multiplayer career read in from %ls (%zu bytes); %zu setting(s) and %zu own passport(s) kept", kCareer, bytes.size(), kept, held);
+    else if (from == session::CareerSource::File) HSM_LOG("career: multiplayer career read in from %ls (%zu bytes); %zu setting(s) and %zu own passport(s) kept", kCareer.c_str(), bytes.size(), kept, held);
     else HSM_LOG("career: a new multiplayer career (character creation in the Tavern); %zu setting(s) and %zu own passport(s) kept", kept, held);
     if (!back) HSM_LOG("career: putting your own save back in its slot FAILED; the backup still holds it and goes back when the session ends");
     if (ok) careerDir_ = dir;
@@ -443,21 +451,24 @@ bool SaveGuard::LoadCareer(Adapter& adapter, bool host) {
 
 bool SaveGuard::DeleteCareer() {
     if (careerDir_.empty()) { HSM_LOG("career: Delete Save: no save folder known; the multiplayer career is left as it is"); return false; }
+    const std::wstring kCareer = CareerName(career_.Slot()), kCareerPrev = CareerPrevName(career_.Slot());
     const std::wstring file = careerDir_ + kCareer, prev = careerDir_ + kCareerPrev;
     const bool had = GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES;
     // One step back, as every career write keeps (HSMMP_Progression.prev.sav): a misclick is not the end of a career.
     const bool gone = !had || MoveFileExW(file.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (!gone) {
-        HSM_LOG("career: Delete Save: %ls could not be removed (Windows error %lu); the multiplayer career stays", kCareer, GetLastError());
+        HSM_LOG("career: Delete Save: %ls could not be removed (Windows error %lu); the multiplayer career stays", kCareer.c_str(), GetLastError());
         return false;
     }
-    HSM_LOG("career: Delete Save: the multiplayer career is deleted%s; your own save is untouched. The next Progression starts a new "
-            "one (character creation)", had ? " (the last one kept as HSMMP_Progression.prev.sav)" : " (it had not been saved yet)");
+    const std::string kept = had ? " (the last one kept as " + session::CareerFileName(career_.Slot(), session::CareerFile::Prev) + ")" : " (it had not been saved yet)";
+    HSM_LOG("career: Delete Save: the multiplayer career (slot %d) is deleted%s; your own save is untouched. The next Progression on that slot "
+            "starts a new one (character creation)", career_.Slot(), kept.c_str());
     return true;
 }
 
 bool SaveGuard::SaveCareer(Adapter& adapter, const char* why) {
     const std::wstring dir = adapter.SaveGamesDir();
+    const std::wstring kCareer = CareerName(career_.Slot()), kCareerPrev = CareerPrevName(career_.Slot());
     UObject* gi = adapter.GameInstance();
     if (dir.empty() || !gi || !BackupOnDisk(dir)) {
         HSM_LOG("career: NOT saved (%s): %s", why, dir.empty() || !gi ? "no save folder or game instance" : "the backup of your own save is gone, so its slot is not borrowed");
@@ -492,8 +503,8 @@ bool SaveGuard::SaveCareer(Adapter& adapter, const char* why) {
         kept = WriteAll(dir + kCareer, bytes);
     }
     const bool back = RefillSlot(dir, backup_);
-    if (kept) HSM_LOG("career: saved (%s): %zu bytes to %ls", why, bytes.size(), kCareer);
-    else if (called && read && !good) HSM_LOG("career: NOT saved (%s): the game's file is refused (%s); %ls is kept as it was", why, bad.c_str(), kCareer);
+    if (kept) HSM_LOG("career: saved (%s): %zu bytes to %ls", why, bytes.size(), kCareer.c_str());
+    else if (called && read && !good) HSM_LOG("career: NOT saved (%s): the game's file is refused (%s); %ls is kept as it was", why, bad.c_str(), kCareer.c_str());
     else HSM_LOG("career: NOT saved (%s): %s", why, !called ? "Save Game could not be called" : !read ? "the game wrote no save" : !good ? bad.c_str() : "the file could not be written");
     if (!back) HSM_LOG("career: putting your own save back in its slot FAILED; the backup still holds it and goes back when the session ends");
     return kept;

@@ -208,6 +208,7 @@ struct MatchConfig {
     uint8_t timeOfDay = 2;            // hsm::TimeOfDay: the lighting of an arena with a day cycle (lobby key hsm_tod), Midday by default; host-side like the scenario, the Travel carries it
     uint8_t winBy = 0;                // hsm::WinBy (match/hsm_win_by.h): what loses a round besides death (lobby key hsm_winby); every machine reads it from the lobby, never a wire field
     bool propsOff = false;            // the Props row Off (#1252, lobby key hsm_props): every machine removes the map's loose props during the match (PropsOffClears); never a wire field
+    bool nameTagsOff = false;         // the Name tags row Off (public #4852, lobby key hsm_ntag): no name tags over other fighters' heads, a teammate's excepted (match/hsm_nametag.h NameTagRuleHides); never a wire field
     bool hostPhysics = false;         // 0.9.0: the host runs every fighter's physics and every screen shows its copy (SyncMode::Host); false: each player its own (SyncMode::Owner)
     uint16_t gatherS = 600;           // Crypts gear: the Gather time in seconds (kGatherMinS..kGatherMaxS, lobby key hsm_gather); host-side, the Gather message carries the clock
     uint8_t cryptsTier = 1;           // Crypts gear: the Dungeon tier row (#3350, lobby key hsm_ctier), the highest tier each run reaches (kCryptsTierCap Peasant; kCryptsTierTop: the game's own); every machine reads it from the lobby, never a wire field

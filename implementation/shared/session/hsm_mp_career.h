@@ -12,8 +12,10 @@
 //
 //   MpCareer         which career the game instance holds, and what a travel, a hub load or the session's end does to it
 //   CareerSourceFor  where a career comes from when it is loaded: its file, or a fresh one
+//   CareerFileName   the file a career slot lives in (public #4660: three slots; slot 1 is the original file)
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace hsm::session {
 
@@ -25,8 +27,38 @@ enum class CareerStep : uint8_t {
     Delete, // the career's file goes and nothing keeps it again (the Tavern's DELETE SAVE in a session)
 };
 
+// Career slots (public #4660): a player keeps up to kCareerSlots multiplayer careers and picks the one the next Progression
+// plays on (HSMMod.ini progression_slot under [net], the SETTINGS page). Slot 1 is the file every earlier build wrote, so
+// nothing is moved or renamed; slots 2 and up add "_slotN" to the name. Every slot keeps its own .prev one step back and its
+// own set-aside files. None of them is the player's own GameProgress.sav.
+constexpr int kCareerSlots = 3;
+inline int ClampCareerSlot(int slot) { return slot >= 1 && slot <= kCareerSlots ? slot : 1; }   // anything else reads slot 1
+inline int NextCareerSlot(int slot) { return ClampCareerSlot(slot) % kCareerSlots + 1; }       // 1 -> 2 -> 3 -> 1
+enum class CareerFile : uint8_t { Main, Prev };
+// The slot's file name, or the start of its set-aside names (CareerAsidePrefix + "<utc>_<n>.sav").
+inline std::string CareerFileName(int slot, CareerFile which) {
+    slot = ClampCareerSlot(slot);
+    std::string n = "HSMMP_Progression";
+    if (slot > 1) n += "_slot" + std::to_string(slot);
+    return n + (which == CareerFile::Prev ? ".prev.sav" : ".sav");
+}
+inline std::string CareerAsidePrefix(int slot) {
+    slot = ClampCareerSlot(slot);
+    return std::string("HSMMP_Progression") + (slot > 1 ? "_slot" + std::to_string(slot) : std::string()) + "_bad_";
+}
+
 class MpCareer {
 public:
+    // The slot the next load reads. A career already held keeps its slot until it is saved or deleted: a pick made in the
+    // meantime waits, so a write can never land in another slot than the one that was read in.
+    // A load that failed does not count against another slot: the new pick is tried at the next Progression.
+    void ChooseSlot(int slot) {
+        if (loaded_) return;
+        if (ClampCareerSlot(slot) != slot_) failed_ = false;
+        slot_ = ClampCareerSlot(slot);
+    }
+    int Slot() const { return slot_; }
+
     // This machine opens a level in a session. progression: a career level (the Tavern hub or one of its fights: Free Mode
     // off, not a menu). guarded: the save guard holds the player's own save, so the slot may be borrowed; without that the
     // session plays on the career in memory as it always did, and nothing is kept. A load that failed is not tried again
@@ -57,6 +89,7 @@ public:
 private:
     bool loaded_ = false;
     bool failed_ = false;
+    int slot_ = 1;
 };
 
 // Where a career being loaded comes from. exists: HSMMP_Progression.sav is there; readable: its bytes could be read;

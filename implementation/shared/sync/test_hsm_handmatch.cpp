@@ -436,6 +436,9 @@ void TestSwapToNamed() {
 int main() {
     TestPickFar();
     TestPickGuarded();
+    CHECK(SpawnAfterRefusal(PickWhy::AmbiguousFar, kRefusedSpawnMs));
+    CHECK(!SpawnAfterRefusal(PickWhy::AmbiguousFar, kRefusedSpawnMs - 1));
+    CHECK(!SpawnAfterRefusal(PickWhy::AmbiguousNear, 1e9) && !SpawnAfterRefusal(PickWhy::FarOnly, 1e9) && !SpawnAfterRefusal(PickWhy::None, 1e9));
     TestIdAttach();
     TestSwapToNamed();
     TestAttach();

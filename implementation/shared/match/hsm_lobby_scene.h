@@ -106,7 +106,7 @@ enum class LobbyRow : uint8_t {
     Damage, DeadWeight, WeaponWeight, Bite, ScaleFights,                                                                 // COMBAT
     Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants,                                                              // TEAMS
     Gear, Tier, Bodies, Weapons, Crossbows, Strip, KeepKit,                                                              // GEAR
-    TimeOfDay, WaveBreak, ClearGround, Props, Sync                                                                       // WORLD; Sync last: the menu builds rows up to it
+    TimeOfDay, WaveBreak, ClearGround, Props, NameTags, Sync                                                                    // WORLD; Sync last: the menu builds rows up to it
 };
 
 // How a row is changed: a stepper (a number, stepped with - and + and typed into), a choice (a name picked from a dropdown),
@@ -181,7 +181,7 @@ inline LobbySection SectionOf(LobbyRow r) {
         case LobbyRow::Giants: return LobbySection::Teams;
         case LobbyRow::Gear: case LobbyRow::Tier: case LobbyRow::Bodies: case LobbyRow::Weapons: case LobbyRow::Crossbows:
         case LobbyRow::Strip: case LobbyRow::KeepKit: return LobbySection::Gear;
-        case LobbyRow::TimeOfDay: case LobbyRow::WaveBreak: case LobbyRow::ClearGround: case LobbyRow::Props:
+        case LobbyRow::TimeOfDay: case LobbyRow::WaveBreak: case LobbyRow::ClearGround: case LobbyRow::Props: case LobbyRow::NameTags:
         case LobbyRow::Sync: return LobbySection::World;
     }
     return LobbySection::Match;
@@ -425,6 +425,7 @@ inline MatchConfig StepSetting(MatchConfig c, LobbyRow s, int dir, const DamageR
         case LobbyRow::Shuffle: c.shuffle = TeamShuffle(StepOf(ShuffleOptions(c.format), int(c.shuffle), dir)); break;
         case LobbyRow::WinBy: c.winBy = uint8_t(StepWinBy(c.winBy, dir)); break;
         case LobbyRow::Props: c.propsOff = !c.propsOff; break;
+        case LobbyRow::NameTags: c.nameTagsOff = !c.nameTagsOff; break;
         case LobbyRow::Strip: c.stripOff = !c.stripOff; break;
         case LobbyRow::Bite: c.biteOff = !c.biteOff; break;
         case LobbyRow::ScaleFights: c.scaleFightsOff = !c.scaleFightsOff; break;
@@ -844,6 +845,11 @@ inline SettingRow Row(const LobbyLocal& l, LobbyRow s) {
             r.label = "Props";
             r.value = c.propsOff ? "Off" : "On";
             break;
+        case LobbyRow::NameTags:
+            r.label = "Name tags";
+            r.value = c.nameTagsOff ? "Off" : "On";
+            if (c.nameTagsOff) r.hint = "No name tags over heads, so you can sneak up on people. Teammates still show.";
+            break;
         case LobbyRow::ClassPower: {
             const int p = SnapClassPower(c.classPower);
             r.label = "Class power";
@@ -974,12 +980,14 @@ inline std::vector<LobbyRow> SceneRows(const LobbyLocal& l, const std::string& m
     std::vector<LobbyRow> v;
     if (l.progression) v = {LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight};   // co-op fights take them too
     if (l.progression) v.push_back(LobbyRow::ScaleFights);                                      // more opponents for more players
+    if (l.progression) v.push_back(LobbyRow::Props);                                            // #4863: Off takes the fight level's loose props away (the alley's lag)
     else if (IsGraveRobbers(c)) v = SettingsFor(c);                                            // no fight: Run time and Dungeon tier alone
     else {
         v = SettingsFor(c);
         if (MapHasDayTime(mapPath)) v.push_back(LobbyRow::TimeOfDay);                           // only the arenas with a day cycle
         if (WinByApplies(c)) v.push_back(LobbyRow::WinBy);                                      // the round formats but Tag, per player sync
-        v.push_back(LobbyRow::Props);                                                           // every lobby fight but Progression
+        v.push_back(LobbyRow::Props);                                                           // the other lobby fights (Progression has its own push above)
+        v.push_back(LobbyRow::NameTags);                                                        // the host can turn everyone's tags off (public #4852)
         v.push_back(LobbyRow::Strip);
         v.push_back(LobbyRow::Bite);                                                            // the Biting row, beside Stripping
         if (c.format == Format::Tournament && c.gear == Gear::RandomTier) v.push_back(LobbyRow::KeepKit);   // a bracket with random loadouts
@@ -1026,6 +1034,7 @@ inline RowKind RowKindOf(LobbyRow s) {
         case LobbyRow::Gear: case LobbyRow::Bodies: case LobbyRow::Crossbows: case LobbyRow::KeepKit: case LobbyRow::TimeOfDay:
         case LobbyRow::TeamKit: case LobbyRow::Sync: case LobbyRow::MyTeam: return RowKind::Choice;
         case LobbyRow::FriendlyFire: case LobbyRow::Props: case LobbyRow::Strip: return RowKind::Toggle;
+        case LobbyRow::NameTags: return RowKind::Toggle;
         case LobbyRow::Bite: return RowKind::Toggle;
         case LobbyRow::ScaleFights: return RowKind::Toggle;
         case LobbyRow::Giants: return RowKind::Toggle;
@@ -1224,6 +1233,8 @@ inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
         for (size_t i = 0; i < l.found.size(); ++i) if (PassesFilter(l.found[i], l.filter)) shown.push_back(i);
         if (l.filter.mostPlayers)
             std::stable_sort(shown.begin(), shown.end(), [&](size_t a, size_t b) { return l.found[a].players > l.found[b].players; });
+        // Lobbies this machine cannot join (another HSMMod build, "needs 0.9.0-beta3") go last, the order kept within each group.
+        std::stable_partition(shown.begin(), shown.end(), [&](size_t a) { return l.found[a].compatible || l.found[a].switchable; });
         if (!l.found.empty())
             s.browserCount = shown.size() == l.found.size() ? std::to_string(l.found.size()) + (l.found.size() == 1 ? " lobby" : " lobbies")
                            : std::to_string(shown.size()) + " of " + std::to_string(l.found.size()) + " lobbies shown";

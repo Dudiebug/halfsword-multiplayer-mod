@@ -121,6 +121,15 @@ inline Hear AudibleIn(Reach reach, bool speakerAlive, bool speakerAwake, bool li
     return reach == Reach::Everyone && h == Hear::Spatial ? Hear::Flat : h;
 }
 
+// The Progression Tavern (#4858): nobody has a fighter there, so there is no near and far and no living or dead. Every
+// player in the session hears every other at full volume, as under Everyone; a pair's reach still holds (Off is silence).
+inline Hear AudibleTavern(Reach reach) { return reach == Reach::Off ? Hear::None : Hear::Flat; }
+
+// AudibleIn, or in the Tavern AudibleTavern.
+inline Hear AudibleWhere(bool tavern, Reach reach, bool speakerAlive, bool speakerAwake, bool listenerAlive) {
+    return tavern ? AudibleTavern(reach) : AudibleIn(reach, speakerAlive, speakerAwake, listenerAlive);
+}
+
 struct Range { float nearCm = 500.f, farCm = 3000.f; };
 constexpr float kRelayMarginCm = 500.f;   // the host relays a little past far: positions are sampled, people move
 

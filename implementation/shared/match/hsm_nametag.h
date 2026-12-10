@@ -36,6 +36,13 @@ inline Rgba NameTagInk(Format format, int team, bool it) {
 
 // Hide and Seek: a hider's name tag would give its place away, so nobody is shown it.
 inline bool NameTagHidden(Format format, uint8_t roleId) { return IsHideSeek(format) && roleId == kRoleHider; }
+// The lobby's Name tags row Off (public #4852): nobody's tag shows, a teammate's excepted in the team formats (you still see who is
+// on your side). myTeam / theirTeam: the two fighters' teams (kNoTeam when none).
+inline bool NameTagRuleHides(bool rowOff, Format format, int myTeam, int theirTeam) {
+    if (!rowOff) return false;
+    const bool teamFormat = TeamCount(format, kMinTeams) >= 2;
+    return !(teamFormat && myTeam != kNoTeam && myTeam == theirTeam);
+}
 inline constexpr float kNameTagFarCm = 4000.f, kNameTagNearCm = 600.f;
 
 // projectedOk: ProjectWorldLocationToScreen found the point in front of the camera. sx/sy are viewport pixels.

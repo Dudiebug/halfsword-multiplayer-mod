@@ -23,7 +23,11 @@ public:
     // it runs at most once a second, and not at all while nothing needs it). `built`: the overlay's widgets stand on Obj(); only
     // then is it asked whether the game moved on to another UI_HUD. `liveEveryMs`: how often that is asked.
     // On Changed the caller drops its widgets (they are on a dead tree or not made) and builds again on Obj() if there is one.
-    Step Follow(bool wanted, bool built, uint32_t liveEveryMs = 1000);
+    // `tavern`: the Progression Tavern has no UI_HUD, so when none is on screen the Tavern's own screen (UI_Hub_Tavern_C, or
+    // UI_CharacterCreation_C on a first visit) is used instead. A UI_HUD always wins.
+    Step Follow(bool wanted, bool built, uint32_t liveEveryMs = 1000, bool tavern = false);
+    // The held widget is a Tavern screen, not a UI_HUD (its root may not be a CanvasPanel).
+    bool OnTavernScreen() const;
 
     ue::UObject* Obj() const { return obj_; }
     int32_t Index() const { return index_; }
@@ -33,6 +37,7 @@ public:
 private:
     const char* name_;
     ue::UClass* cls_ = nullptr;
+    ue::UClass* tavernCls_[2] = {};   // UI_Hub_Tavern_C, UI_CharacterCreation_C: found when first asked for
     ue::UObject* obj_ = nullptr;
     int32_t index_ = -1;
     uint64_t nextScan_ = 0, nextLive_ = 0;

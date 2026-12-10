@@ -685,10 +685,29 @@ inline std::string BuildGateText(BuildGate g, std::string_view hostBuild, std::s
             const std::string hv = ModVersionOf(hostBuild), jv = ModVersionOf(joinerBuild);
             if (!hv.empty() && !jv.empty() && hv != jv)
                 return "The host has HSMMod " + hv + ", you have " + jv + ". Install HSMMod " + hv + " to join.";
-            return "Different HSMMod build: host #" + BuildHashOf(hostBuild) + ", you #" + BuildHashOf(joinerBuild) + ". Install the same release as the host.";
+            return "Different HSMMod build" + (hv.empty() ? std::string() : " of " + hv) + ": host #" + BuildHashOf(hostBuild) + ", you #" + BuildHashOf(joinerBuild) + ". Install the same release as the host.";
         }
     }
     return {};
+}
+// The lobby browser's note for a lobby whose host would refuse this machine's HSMMod build at the join (CheckJoinBuild):
+// "needs 0.9.0-beta3". Empty when the builds match, or the lobby does not say enough to tell. `hostVersion` is the lobby's
+// hsm_ver and `hostHash` its hsm_bh (the host's build hash; an older host has none, then the version tells). Peer-written:
+// both are read strictly. allow_build_mismatch=1 hides nothing from the host's gate, so it hides nothing here.
+inline std::string LobbyBuildReason(std::string_view hostVersion, std::string_view hostHash, std::string_view myVersion, std::string_view myBuild, bool allowMismatch) {
+    if (allowMismatch) return {};
+    const std::string mine = BuildHashOf(myBuild);
+    if (mine.empty()) return {};                                   // this machine cannot tell its own build: the host decides
+    std::string hv;
+    for (char c : hostVersion) { if (c <= ' ' || c > '~' || hv.size() == 20) { hv.clear(); break; } hv += c; }
+    const bool hashKnown = hostHash.size() == kBuildHashHex && modrules_detail::IsHex(hostHash);
+    if (hashKnown) {
+        if (hostHash == mine) return {};
+        if (hv.empty()) return "needs the host's build";
+        return hv == myVersion ? "needs the host's build of " + hv : "needs " + hv;
+    }
+    if (hv.empty() || hv == myVersion) return {};                  // an older host that did not say its build: the same version passes
+    return "needs " + hv;
 }
 
 // Official: this DLL's SHA-256 equals its release's dwmapi.dll.sha256. `releaseKnown`: the update check fetched it for

@@ -104,7 +104,60 @@ static void TestSources() {
     CHECK(CareerSourceFor(true, false, true) == CareerSource::Refuse);
 }
 
+// Public #4660: three career slots. Slot 1 keeps the original names; the pick holds while a career is in memory.
+static void TestSlotNames() {
+    CHECK(CareerFileName(1, CareerFile::Main) == "HSMMP_Progression.sav");           // what every earlier build wrote
+    CHECK(CareerFileName(1, CareerFile::Prev) == "HSMMP_Progression.prev.sav");
+    CHECK(CareerFileName(2, CareerFile::Main) == "HSMMP_Progression_slot2.sav");
+    CHECK(CareerFileName(3, CareerFile::Prev) == "HSMMP_Progression_slot3.prev.sav");
+    CHECK(CareerAsidePrefix(1) == "HSMMP_Progression_bad_" && CareerAsidePrefix(3) == "HSMMP_Progression_slot3_bad_");
+    for (int a = 1; a <= kCareerSlots; ++a)
+        for (int b = 1; b <= kCareerSlots; ++b) {
+            if (a == b) continue;                                                      // no two slots share a file
+            CHECK(CareerFileName(a, CareerFile::Main) != CareerFileName(b, CareerFile::Main));
+            CHECK(CareerFileName(a, CareerFile::Prev) != CareerFileName(b, CareerFile::Prev));
+            CHECK(CareerFileName(a, CareerFile::Main) != CareerFileName(b, CareerFile::Prev));
+            CHECK(CareerAsidePrefix(a) != CareerAsidePrefix(b));
+        }
+    // The player's own save is in no slot.
+    for (int a = 1; a <= kCareerSlots; ++a) CHECK(CareerFileName(a, CareerFile::Main) != "GameProgress.sav");
+}
+
+static void TestSlotPick() {
+    CHECK(ClampCareerSlot(0) == 1 && ClampCareerSlot(-4) == 1 && ClampCareerSlot(4) == 1 && ClampCareerSlot(99) == 1);   // a bad INI value: slot 1
+    CHECK(ClampCareerSlot(1) == 1 && ClampCareerSlot(2) == 2 && ClampCareerSlot(3) == 3);
+    CHECK(NextCareerSlot(1) == 2 && NextCareerSlot(2) == 3 && NextCareerSlot(3) == 1 && NextCareerSlot(9) == 2);
+    MpCareer m;
+    CHECK(m.Slot() == 1);                                // nothing chosen: the original career
+    m.ChooseSlot(3);
+    CHECK(m.Slot() == 3);
+    m.ChooseSlot(7);
+    CHECK(m.Slot() == 1);
+    m.ChooseSlot(2);
+    CHECK(m.Travel(true, true) == CareerStep::Load);
+    m.Done(CareerStep::Load, true);
+    m.ChooseSlot(3);                                     // picked in the Tavern: waits, the held career is slot 2's
+    CHECK(m.Slot() == 2);
+    CHECK(m.HubLoaded() == CareerStep::Keep);
+    m.Done(CareerStep::Keep, true);
+    CHECK(m.Slot() == 2);
+    m.ChooseSlot(1);
+    CHECK(m.Slot() == 2 && m.DeleteAsked() == CareerStep::Delete);   // Delete Save goes for the slot held
+    CHECK(m.Travel(false, true) == CareerStep::Save);
+    m.Done(CareerStep::Save, true);
+    m.ChooseSlot(3);                                     // not held now: the pick takes
+    CHECK(m.Slot() == 3 && m.Travel(true, true) == CareerStep::Load);
+    // A failed load holds nothing, so a new pick takes at once.
+    MpCareer f;
+    f.ChooseSlot(2);
+    f.Travel(true, true); f.Done(CareerStep::Load, false);
+    f.ChooseSlot(3);
+    CHECK(f.Slot() == 3 && f.Travel(true, true) == CareerStep::Load);   // slot 2 failed; slot 3 is tried at once
+}
+
 int main() {
+    TestSlotNames();
+    TestSlotPick();
     TestDeleteSave();
     TestLobbyFightsNeverTouchIt();
     TestEnteringProgressionLoadsOnce();

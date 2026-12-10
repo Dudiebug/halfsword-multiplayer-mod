@@ -340,6 +340,7 @@ inline constexpr GameCheckEntry kEntries[] = {
     {GameCheckKind::NativeFunction, "", "SetEnableGravity", "", "", "gameplay/object_sync.cpp"},
     {GameCheckKind::NativeFunction, "", "SetEnableSimulation", "", "", "gameplay/adapter.cpp"},
     {GameCheckKind::NativeFunction, "", "SetFillColorAndOpacity", "", "", "ui/umg.cpp"},
+    {GameCheckKind::NativeFunction, "", "SetFocusToGameViewport", "", "", "gameplay/adapter.cpp"},
     {GameCheckKind::NativeFunction, "", "SetFont", "", "", "ui/pause.cpp"},
     {GameCheckKind::NativeFunction, "", "SetGamePaused", "", "", "gameplay/adapter.cpp"},
     {GameCheckKind::NativeFunction, "", "SetGenerateOverlapEvents", "", "", "gameplay/claims.cpp"},

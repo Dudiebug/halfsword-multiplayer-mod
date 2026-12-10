@@ -386,6 +386,7 @@ class SessionImpl final : public Session {
 public:
     explicit SessionImpl(const Config& c) : cfg_(c) {
         adapter_.SetHairSettle(cfg_.hairSettle);
+        adapter_.SetHairHideFirst(cfg_.hairHideFirst);
         spawnPace_.SetGap(uint32_t(cfg_.spawnGapMs));
         lobby_.onEntered = [this] { OnLobbyEntered(); };
         lobby_.onLeft = [this] {
@@ -435,8 +436,12 @@ public:
             // ticks before it, and on a new level's first tick the adapter still held the old level's mode (public #855).
             if (joined && cfg_.joinSound) joinSoundDue_ = true;
         };
-        ui::ChatSetup(cfg_.chatKey, [this](bool on) {   // in a menu level the chat closing gives the menu its cursor back
-                adapter_.CaptureInput(on); if (!on && !InFightLevel()) adapter_.ShowPauseCursor(); }, [this] { return adapter_.GamePaused() || adapter_.PauseMenuOpen(); });
+        ui::ChatSetup(cfg_.chatKey, [this](bool on) {   // in a menu level (and the Tavern) the chat closing gives the menu its cursor back
+                adapter_.CaptureInput(on);
+                if (on && progressionHub_) adapter_.FocusGameViewport();   // no Tavern button keeps the keyboard focus: Enter and Space are typing, not clicks
+                if (!on && (!InFightLevel() || progressionHub_)) adapter_.ShowPauseCursor(); },
+            // The Tavern's screens may pause the game under them (UI_NextFIght does): only a pause menu closes the chat there.
+            [this] { return (adapter_.GamePaused() && !progressionHub_) || adapter_.PauseMenuOpen(); });
     }
 
     bool Start() { return true; }   // the transport is created when a Steam lobby is entered (role=server: ServerLobbyTick)
@@ -1607,11 +1612,14 @@ public:
         bool joined = net_ && (steamMode() ? lobby_.InLobby() : true);
         game::TickPaintDefer();
         adapter_.TickDeferredDestroys();
+        laps.Lap(TickPart::Inputs);   // the guards part was 1.7 ms a frame in 0.8.x and beta3 logs, idle too: split to find out why
         saveGuard_.Tick(adapter_, joined, MatchLevel(),   // a session never touches the player's own save; a Crypts run holds it too
                         hsm::session::GuardHoldsLevel(MatchLevel(), IsSoloLevel(currentLevel_)));
+        laps.Lap(TickPart::Save);
         game::TickDamagePin(joined, SessionDamage(), IsHost());       // one player damage for everyone, the host's
         if (!(joined && !IsHost() && game::cryptslayout::CoopLive() && game::cryptslayout::Loading()))   // #3846: not before the shared Crypts rooms are in
             game::TickPhysicsPin(!joined ? kUnpinnedPhysics : IsHost() ? HostWeights() : info_.physics);   // and its gore, bodies and weights
+        laps.Lap(TickPart::Pins);
         adapter_.SetDestroyAware(net_ != nullptr);
         adapter_.SetSubclassWeapons(true);   // offline too, so the mirror bench sees the weapons owner sync sees
         stockFlowGuard_ = joined && MatchLevel();
@@ -1627,6 +1635,7 @@ public:
             adapter_.SetGamePaused(false);
             if (++unpaused_ % 100 == 1) HSM_LOG("session: game was paused during an owner-sync match; unpaused (%u time(s))", unpaused_);
         }
+        laps.Lap(TickPart::Screens);
         PauseReportTick();
         ModPauseTick();
         ReportTick();   // before the solo return: reports work in the menus and offline too (R1)
@@ -1722,8 +1731,8 @@ public:
         if (TogetherRun()) TogetherHud(hud);
         ui::HudTick(hud, NameTags(hud), Format(info_.format));
         HudScene chatHud = hud;   // the chat runs in any session fight, a match or not (match/hsm_chat_scene.h ChatRuns)
-        chatHud.visible = ChatRuns({hud.visible, net_ != nullptr, MatchLevel(), localFighter_});
-        ui::ChatTick(chatHud);
+        chatHud.visible = ChatRuns({hud.visible, net_ != nullptr, MatchLevel(), localFighter_, progressionHub_});
+        ui::ChatTick(chatHud, progressionHub_);
         if (const SHORT cardKey = GetAsyncKeyState(cfg_.buildCardKey); (cardKey & 1) && hud.visible && !cryptsHud && GameKeysAllowed() && cfg_.buildCards) ui::BuildCardToggle();
         ui::BuildCardTick(hud.visible && !cryptsHud);
         laps.Lap(TickPart::Hud);
@@ -1735,8 +1744,9 @@ public:
         ClawMirrorTick();
         laps.Lap(TickPart::Rules);
     }
-    enum class TickPart : uint8_t { Lobby, Setup, Menu, Fighter, Recorder, Guards, Net, Voice, Hud, Rules, Count };
-    static constexpr const char* kTickPartNames[] = {"lobby", "setup", "menu", "fighter", "recorder", "guards", "net", "voice", "hud", "rules"};
+    enum class TickPart : uint8_t { Lobby, Setup, Menu, Fighter, Recorder, Inputs, Save, Pins, Screens, Guards, Net, Voice, Hud, Rules, Count };
+    static constexpr const char* kTickPartNames[] = {"lobby", "setup", "menu", "fighter", "recorder", "inputs", "save", "pins", "screens", "guards", "net", "voice", "hud", "rules"};
+    static_assert(std::size(kTickPartNames) == size_t(TickPart::Count), "one name per tick part");
     std::array<double, size_t(TickPart::Count)> tickPartMs_{};
     struct TickLaps {
         SessionImpl& s; std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
@@ -2988,6 +2998,18 @@ public:
         HSM_LOG("names: HIDE PLAYER NAMES %s", on ? "on" : "off");
         if (!SaveIniValues({{"hide_names", on ? "1" : "0"}})) HSM_LOG("names: could not write hide_names to HSMMod.ini");
     }
+    int CareerSlot() const override { return cfg_.progressionSlot; }
+    void SetCareerSlot(int slot) override {   // public #4660: takes effect at the next career load, never mid-session for a career held
+        cfg_.progressionSlot = hsm::session::ClampCareerSlot(slot);
+        HSM_LOG("career: slot %d picked for the next Progression%s", cfg_.progressionSlot, saveGuard_.CareerLoaded() ? " (the career held now keeps its own slot until it is written back)" : "");
+        if (!SaveIniValues({{"progression_slot", std::to_string(cfg_.progressionSlot)}})) HSM_LOG("career: could not write progression_slot to HSMMod.ini");
+    }
+    bool NameTagsOn() const override { return cfg_.nameTags; }
+    void SetNameTags(bool on) override {
+        cfg_.nameTags = on;
+        HSM_LOG("names: name tags %s", on ? "on" : "off");
+        if (!SaveIniValues({{"name_tags", on ? "1" : "0"}})) HSM_LOG("names: could not write name_tags to HSMMod.ini");
+    }
     bool JoinSound() const override { return cfg_.joinSound; }
     void SetJoinSound(bool on) override {   // #4435: the join sound's switch on the SETTINGS page, as well as in HSMMod.ini
         cfg_.joinSound = on;
@@ -3992,7 +4014,7 @@ private:
         RememberFoes();
         // The multiplayer career in or out before the host's settings land: a load keeps this machine's settings and the
         // travel's go on top; a save writes the career as Progression left it.
-        if (cfg_.progressionSave) saveGuard_.CareerTravel(adapter_, CareerTravelOf(tr.level, tr.settings), false);
+        if (cfg_.progressionSave) saveGuard_.CareerTravel(adapter_, CareerTravelOf(tr.level, tr.settings), false, cfg_.progressionSlot);
         size_t applied = game::ApplyGameSettings(tr.settings);
         fightSettings_ = tr.settings;
         travelSeq_ = tr.seq; pendingLevel_ = tr.level;
@@ -4039,7 +4061,7 @@ private:
         // The host's multiplayer career in or out, before its settings are captured for the travel: a load keeps the
         // fight's settings (StartProgression set them) and brings the career's Day Time, which the clients then light by.
         if (joined && IsHost() && !IsServer() && cfg_.progressionSave)
-            saveGuard_.CareerTravel(adapter_, CareerTravelOf(level, game::CaptureGameSettings()), true);
+            saveGuard_.CareerTravel(adapter_, CareerTravelOf(level, game::CaptureGameSettings()), true, cfg_.progressionSlot);
         if (!joined || IsHost()) {                     // remembered even before hosting, for late joiners
             Travel t; t.level = level; t.absolute = absolute; t.options = options; t.settings = game::CaptureGameSettings();
             lastTravel_ = t;
@@ -8722,7 +8744,7 @@ private:
         const uint32_t now = NowMs();
         if (!running || now < nextPropsOff_) return;
         nextPropsOff_ = now + 2000;
-        if (!steamMode() || !lobby_.InLobby() || lobby_.Progression() || !lobby_.config().propsOff) return;
+        if (!steamMode() || !lobby_.InLobby() || !lobby_.config().propsOff) return;   // Progression too (#4863); the Tavern is no MatchLevel
         props_.ClearMovedProps(game::SteadyNowMs(), true);
     }
 
@@ -8767,6 +8789,12 @@ private:
         if (!lc) return;
         if (want < 0) {   // back to Death (the host changed the row, or the format): the body gets its own value back
             if (w == winByWillie_) { *lc = winByWas_; winByWillie_ = nullptr; HSM_LOG("match: Win by off on #%u (lose condition %u)", MyEntity(), winByWas_); }
+            // #4653: a first blood or knockdown condition the body brought from the game instance is no rule of this match: its
+            // Event Lose Match was scored as a give-up (a knocked-down fighter "gave up" with G never held).
+            if (const uint8_t keep = DeathRuleLoseCondition(*lc); keep != *lc) {
+                if (++loseCleared_ <= 20) HSM_LOG("match: #%u had lose condition %u (the game's own %s rule) under Death; set to %u (%u)", MyEntity(), *lc, *lc == 1 ? "first blood" : "knockdown", keep, loseCleared_);
+                *lc = keep;
+            }
             return;
         }
         if (*lc == uint8_t(want)) return;
@@ -9764,11 +9792,15 @@ private:
         if (!cfg_.nameTags || !hud.visible || !MatchLevel()) return out;
         const uint8_t me = MyEntity();
         const uint32_t now = NowMs();
+        const bool ruleOff = steamMode() && lobby_.NameTagsOff();   // the host's Name tags row (public #4852)
+        int myTeam = kNoTeam;
+        if (ruleOff) for (const FighterEntry& f : info_.fighters) if (f.entity == me) myTeam = f.team;
         tagSight_.Begin(now);
         FVector eye; int eyeKnown = -1;   // the camera, asked for once a frame and only when a trace is due
         for (const FighterEntry& f : info_.fighters) {
             if (f.entity == me || !f.alive || f.name.empty() || out.size() >= kMaxWillies) continue;
             if (NameTagHidden(Format(info_.format), f.role)) continue;   // Hide and Seek: a hider's tag would give its place away
+            if (NameTagRuleHides(ruleOff, Format(info_.format), myTeam, f.team)) continue;   // the host turned every tag off
             UObject* actor = IsHost() ? EntityActor(f.entity) : ClientActor(f.entity);
             FVector head;
             if (!actor || !adapter_.BoneLocation(actor, "head", head)) continue;
@@ -9898,7 +9930,8 @@ private:
                 if (UObject* own = adapter_.PlayerWillie(0)) { VitalsMsg v; if (adapter_.ReadVitals(own, me, v)) { v.entity = me; VoiceVitals(v); } }
         }
         // The dead talk (to the dead); the living only while conscious enough (or whatever, with voice_cut=0).
-        const bool mayTalk = on && me && InFightLevel() && (!VoiceAlive(me) || VoiceAwake(me) || !cfg_.voiceCut);
+        // In the Progression Tavern nobody has a fighter to be cut off: anyone with voice on may talk (#4858).
+        const bool mayTalk = on && me && InFightLevel() && (progressionHub_ || !VoiceAlive(me) || VoiceAwake(me) || !cfg_.voiceCut);
         voice_.Capture(mayTalk, GameKeysAllowed(), VoiceMeterWanted(now), now, voiceOut_);
         for (size_t i = 0; i < voiceOut_.chunks.size(); ++i) {
             if (voiceOut_.chunks[i].size() > kMaxVoiceBytes) { ++voiceDrops_.big; continue; }   // a long hitch: dropped, never cut
@@ -9930,14 +9963,14 @@ private:
         const uint8_t from = m.entity;
         const voice::Reach reach = FlagsReach(m.flags);
         const bool alive = VoiceAlive(from), awake = VoiceAwake(from) || (m.flags & kVoiceNoCut);
-        if (alive && !awake) { ++voiceDrops_.cut; return; }
+        if (alive && !awake && !progressionHub_) { ++voiceDrops_.cut; return; }
         FVector at{};
-        const bool placed = reach == voice::Reach::Proximity && VoiceHead(from, at);
+        const bool placed = reach == voice::Reach::Proximity && !progressionHub_ && VoiceHead(from, at);
         for (const auto& [peerId, p] : peers_) {
             const uint8_t e = Roster::EntityForSlot(p.slot);
             if (e == from) continue;
             const bool listenerAlive = VoiceAlive(e);
-            const voice::Hear h = voice::AudibleIn(reach, alive, awake, listenerAlive);
+            const voice::Hear h = voice::AudibleWhere(progressionHub_, reach, alive, awake, listenerAlive);   // the Tavern: all flat
             if (h == voice::Hear::None) { ++voiceDrops_.deaf; continue; }
             float dist = -1.f;
             FVector to{};
@@ -9961,7 +9994,7 @@ private:
         VoiceState& st = voiceState_[m.entity];
         st.reach = FlagsReach(m.flags); st.noCut = (m.flags & kVoiceNoCut) != 0;
         const bool alive = VoiceAlive(m.entity);
-        const voice::Hear h = voice::AudibleIn(voice::PairReach(st.reach, MyReach()), alive, VoiceAwake(m.entity) || st.noCut, VoiceAlive(me));
+        const voice::Hear h = voice::AudibleWhere(progressionHub_, voice::PairReach(st.reach, MyReach()), alive, VoiceAwake(m.entity) || st.noCut, VoiceAlive(me));
         if (h == voice::Hear::None) { ++(alive ? voiceDrops_.cut : voiceDrops_.deaf); return; }
         voice_.Receive(m.entity, m.seq, (m.flags & kVoiceAdpcm) != 0, m.data.data(), m.data.size(), NowMs());
     }
@@ -9988,7 +10021,7 @@ private:
         for (uint8_t e = 1; e <= kMaxFighters; ++e) {
             if (e == me || !voice_.Talking(e, now, 1000)) continue;
             voice::Gains g{0.f, 0.f};
-            switch (voice::AudibleIn(voice::PairReach(voiceState_[e].reach, MyReach()), VoiceAlive(e), VoiceAwake(e) || voiceState_[e].noCut, meAlive)) {
+            switch (voice::AudibleWhere(progressionHub_, voice::PairReach(voiceState_[e].reach, MyReach()), VoiceAlive(e), VoiceAwake(e) || voiceState_[e].noCut, meAlive)) {
                 case voice::Hear::Flat: g = {1.f, 1.f}; break;
                 case voice::Hear::Spatial: {
                     FVector at{};
@@ -11579,6 +11612,7 @@ private:
     uint32_t ownDiedAt_ = 0;
     GiveUpHold giveUp_;
     std::unordered_map<uint8_t, uint32_t> gaveUp_;   // host: entity -> when it held G (free-for-all, teams, Duel)
+    uint32_t loseCleared_ = 0;                       // WinByTick: stale first blood / knockdown conditions cleared under Death (logged 20)
     uint32_t nextWinBy_ = 0;                         // WinByTick's next run
     UObject* winByWillie_ = nullptr;                 // the body WinByTick set the lose condition on (compared, never read through)
     uint8_t winByWas_ = 0;                           // that body's own lose condition before
@@ -12023,6 +12057,7 @@ bool StartMod(const Config& cfg) {
     }, [](UObject*, UFunction* fn, void* params) { return g_session->CuttingRingOut(fn, params); });
     game::cryptscoop::InstallRule();     // the host's shared Crypts: rooms kept, remote players spared (inert until armed)
     game::hands::g_weaponPropId = cfg.weaponPropId;
+    game::hands::g_weaponRefusedSpawn = cfg.weaponRefusedSpawn;
     game::hands::g_weaponPickGuard = cfg.weaponPickGuard;   // [mod] weapon_pick_guard
     game::cryptscoop::SetHostSpawns(cfg.cryptsHostSpawns);   // the host fills each room for whichever player walks in
     game::cryptscoop::SetSpawnsLikeGame(cfg.cryptsSpawnsLikeGame);

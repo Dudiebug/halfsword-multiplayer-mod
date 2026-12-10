@@ -458,6 +458,20 @@ static void TestBuildGate() {
     CHECK(t.size() <= kMaxRejectDetail);
     CHECK(BuildGateText(BuildGate::Different, ModBuildString(std::string(20, '1'), "x", "1a2b3c4d5e6f"), ModBuildString(std::string(20, '2'), "x", "ffffffffffff")).size() <= kMaxRejectDetail);
     CHECK(BuildGateText(BuildGate::Different, host, other).find("Different HSMMod build") == 0);   // the same release, another build: the hashes
+    CHECK(BuildGateText(BuildGate::Different, host, other).find("Different HSMMod build of 0.8.0: host #1a2b3c4d5e6f") == 0);   // it still names the release
+    // The lobby browser's note (#4639, #4228, #3484, #4624): a host on another HSMMod build is marked before the join.
+    const std::string mineB = ModBuildString("0.9.0-beta3", "a3808e5f", "aaaaaaaaaaaa");
+    CHECK(LobbyBuildReason("0.9.0-beta2", "bbbbbbbbbbbb", "0.9.0-beta3", mineB, false) == "needs 0.9.0-beta2");
+    CHECK(LobbyBuildReason("0.9.0-beta3", "bbbbbbbbbbbb", "0.9.0-beta3", mineB, false) == "needs the host's build of 0.9.0-beta3");
+    CHECK(LobbyBuildReason("0.9.0-beta3", "aaaaaaaaaaaa", "0.9.0-beta3", mineB, false).empty());   // the same build
+    CHECK(LobbyBuildReason("0.9.0-beta2", "", "0.9.0-beta3", mineB, false) == "needs 0.9.0-beta2");   // a host that sends no hash: its version tells
+    CHECK(LobbyBuildReason("0.9.0-beta3", "", "0.9.0-beta3", mineB, false).empty());                 // ... and the same version is not judged
+    CHECK(LobbyBuildReason("", "", "0.9.0-beta3", mineB, false).empty());                            // a lobby that says nothing is not marked
+    CHECK(LobbyBuildReason("0.9.0-beta2", "bbbbbbbbbbbb", "0.9.0-beta3", mineB, true).empty());      // allow_build_mismatch=1
+    CHECK(LobbyBuildReason("0.9.0-beta2", "bbbbbbbbbbbb", "0.9.0-beta3", "0.9.0-beta3", false).empty());   // this machine has no hash: the host decides
+    CHECK(LobbyBuildReason("0.9.0-beta2", "BBBB", "0.9.0-beta3", mineB, false) == "needs 0.9.0-beta2");   // a bad hash key counts as none
+    CHECK(LobbyBuildReason("badver", "bbbbbbbbbbbb", "0.9.0-beta3", mineB, false) == "needs the host's build");   // peer text is never shown
+    CHECK(LobbyBuildReason(std::string(21, '9'), "bbbbbbbbbbbb", "0.9.0-beta3", mineB, false) == "needs the host's build");
 }
 
 static void TestOfficial() {

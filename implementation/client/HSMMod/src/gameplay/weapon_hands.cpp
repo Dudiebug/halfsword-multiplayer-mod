@@ -582,6 +582,7 @@ bool ObjectSync::Attach(uint8_t e, UObject* standIn, int h, const StandIns::Pose
     // picked it up, and this machine's copy of it still lies there (0.8.0-pre7, #88 "holding an invisible rock").
     for (const Candidate& c : idle_) consider(c.actor, c.index, c.classHash);
     int pick = -1;
+    bool spawnRefused = false;   // weapon_refused_spawn: the guard's refusal has held for kRefusedSpawnMs
     bool refused = false;   // the guard refused an ambiguous pick: waits, and says so (the hand-spawn below is not for it)
     // Rev 52: the pose names the weapon by object id. The actor under that id here, when it is free and of the pose's class, is
     // the owner's weapon exactly; any other answer falls back to the class pick below, with the reason logged (rate limited).
@@ -619,6 +620,7 @@ bool ObjectSync::Attach(uint8_t e, UObject* standIn, int h, const StandIns::Pose
                     gp.distUu, gp.inRange, sync::kAttachRadiusUu, loose.size());
         else if (gp.why == sync::PickWhy::AmbiguousNear || gp.why == sync::PickWhy::AmbiguousFar) {
             refused = true;
+            spawnRefused = g_weaponRefusedSpawn && sync::SpawnAfterRefusal(gp.why, nowMs - pose.sinceMs);
             if (nowMs - sh.pickLogMs >= kPickLogMs) {
                 sh.pickLogMs = nowMs;
                 HSM_LOG("props: stand-in of e%u hand %d: pick refused, class %08x: %d copies within %.0f uu, nearest %.0f uu, %s; waits", e, h, pose.classHash,
@@ -636,6 +638,11 @@ bool ObjectSync::Attach(uint8_t e, UObject* standIn, int h, const StandIns::Pose
     // the pose has shown it long enough that it is no round-start loadout still on its way, the hand gets one of its own.
     if (pick < 0 && !idActor && !refused && loose.empty() && nowMs - pose.sinceMs >= kSpawnAfterMs && WeaponClassByHash(pose.classHash, nowMs))
         return SpawnIntoHand(e, standIn, h, pose.classHash);
+    if (spawnRefused && WeaponClassByHash(pose.classHash, nowMs)) {
+        HSM_LOG("props: stand-in of e%u hand %d: pick of class %08x refused for %.0f ms (no copy near the owner's weapon, %zu loose of the class); it gets one of its own",
+                e, h, pose.classHash, nowMs - pose.sinceMs, loose.size());
+        return SpawnIntoHand(e, standIn, h, pose.classHash);
+    }
     if (pick < 0 && !idActor) {
         if (!refused && n_.attachMiss < kLogFirst)
             HSM_LOG("props: stand-in of e%u hand %d: no loose weapon of the owner's class %s within %.0f uu here (%zu of that class loose)",

@@ -379,6 +379,9 @@ Protocol revision 37: 0.8.0-pre23 connects only to pre23. In-game test steps: do
   changed: the game's own Load Game and Save Game borrow its slot for a moment, and the player's save goes straight
   back. The log says `career: ...` at every step. `progression_save=0`: the session plays on the single-player career in
   memory and keeps nothing.
+  Three career slots (`progression_slot=1|2|3` under `[net]`, the SETTINGS page's PROGRESSION SAVE SLOT): slot 1 is
+  `HSMMP_Progression.sav` as before, slots 2 and 3 are `HSMMP_Progression_slot2.sav` and `_slot3.sav`, each with its own
+  `.prev.sav`. The pick counts the next time Progression starts; a career in memory is written back to the slot it came from.
 - **A co-op fight's end on every career** (`progression_fight_end=1` under `[net]`, the default; ProgressionResult 69,
   `session/hsm_career.h`): the host tells every player how the fight went, and each machine does what the stock end
   screens would have to its own career. The game's own capture runs (each limb heals 10, between 25 and 100; a clean win
