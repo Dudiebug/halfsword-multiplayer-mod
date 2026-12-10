@@ -77,7 +77,7 @@ static void TestQueueActions() {
 }
 
 static void TestQueueAxes() {
-    constexpr size_t F = size_t(Axis::MoveForward), R = size_t(Axis::RightArm);
+    constexpr size_t F = size_t(Axis::LeftArm), R = size_t(Axis::RightArm);   // not a Move axis (#4865: those are fed at 0)
     DelayedInput q;
     q.PushAxis(1000, F, 0.f);                                                // the game fires the axes every frame
     q.PushAxis(1016, F, 0.f);
@@ -104,8 +104,33 @@ static void TestQueueAxes() {
     q.Clear(); CHECK(q.Empty());
 }
 
+// #4865: on a keyboard the Move axes stay 0 (WASD are Key actions); with no Key action held they are fed at 0 every frame
+// (they clear Willie's Movement Input Vector, which Run follows), and while one is held they are not.
+static void TestMoveAxesKeyboard() {
+    constexpr size_t F = size_t(Axis::MoveForward), M = size_t(Axis::MoveRight), R = size_t(Axis::RightArm);
+    const uint8_t left = uint8_t(Action::KeyLeft), run = uint8_t(Action::Run);
+    DelayedInput q;
+    q.PushAxis(1000, F, 0.f); q.PushAxis(1000, M, 0.f); q.PushAxis(1000, R, 0.f);
+    auto o = q.Take(1100, 67);                                               // the quiet windows start
+    o = q.Take(5000, 67);                                                    // long after them
+    CHECK(o.feed[F] && o.feed[M] && o.axes[F] == 0.f);                       // Move axes: still fed
+    CHECK(!o.feed[R]);                                                       // others: quiet as before
+    q.PushAction(5000, left, true);
+    o = q.Take(5070, 67);
+    CHECK(o.actions.size() == 1 && !o.feed[F] && !o.feed[M]);                // A held: the Key timeline owns the vector
+    CHECK(q.HeldMask() == (1u << left));
+    q.PushAction(5100, run, true);                                           // Shift: not a Move key
+    o = q.Take(5170, 67);
+    CHECK(!o.feed[F]);
+    q.PushAction(5200, left, false);
+    o = q.Take(5270, 67);
+    CHECK(o.actions.size() == 1 && o.feed[F] && o.feed[M]);                  // A let go: cleared in the same frame
+    CHECK(q.HeldMask() == (1u << run));
+    q.Clear(); CHECK(q.HeldMask() == 0);
+}
+
 int main() {
-    TestParse(); TestLag(); TestGovernor(); TestGovernorFixedOff(); TestQueueActions(); TestQueueAxes();
+    TestParse(); TestLag(); TestGovernor(); TestGovernorFixedOff(); TestQueueActions(); TestQueueAxes(); TestMoveAxesKeyboard();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::puts("ok");
     return 0;

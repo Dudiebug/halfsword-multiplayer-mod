@@ -324,12 +324,36 @@ static void TestCoopStart() {
     CHECK(CoopStartTaken(player, {}, {{1, 1, 0}}).empty());               // a lone spawner is the player's own
 }
 
+// #4891: a Pit-like arena where no slot round a spawner can be stood on (fence, hole, small area): StandableSpot hands every
+// fighter its spawner, so six fighters stacked on the first ones. With the pool they take the spawn point farthest from the others.
+static void TestStandableSpotSpaced() {
+    std::vector<Point3> pool;
+    for (int i = 0; i < 8; ++i) pool.push_back({std::cos(i * 0.7853981633974483) * 450, std::sin(i * 0.7853981633974483) * 450, 0});
+    auto never = [](const Point3&, const Point3&) { return false; };
+    SpawnArea area;
+    std::vector<Point3> taken;
+    for (size_t e = 1; e <= 8; ++e) {
+        const Point3 c = pool[0];                                         // the pick every fighter wanted
+        const Point3 p = StandableSpotSpaced(c, taken, e, kMinFighterGapCm, area, never, pool);
+        for (const Point3& t : taken) CHECK(FlatDist2(p, t) >= 150.0 * 150.0);
+        taken.push_back(p);
+    }
+    CHECK(PairwiseApart(taken, 150.0));
+    const Point3 plain = StandableSpot(pool[0], {pool[0]}, 1, kMinFighterGapCm, area, never);
+    CHECK(Flat(plain, pool[0]) == 0);                                     // the old answer: on top of the taken spawner
+    const Point3 away = StandableSpotSpaced(pool[0], {pool[0]}, 1, kMinFighterGapCm, area, never, pool);
+    CHECK(Flat(away, pool[0]) > 150.0);
+    auto ok = [](const Point3&, const Point3&) { return true; };
+    CHECK(Flat(StandableSpotSpaced(pool[0], {}, 0, kMinFighterGapCm, area, ok, pool), pool[0]) == 0);   // clear: unchanged
+    CHECK(Flat(StandableSpotSpaced(pool[0], {pool[0]}, 1, kMinFighterGapCm, area, ok, pool), SpreadSlot(pool[0], 1, kMinFighterGapCm)) == 0);
+}
+
 int main() {
     TestCoopStart();
     TestLine(); TestDistinctAndSpread(); TestFewerCandidatesAndDeterminism();
     TestSpreadSlotsKeepTheGap(); TestSpreadPositions(); TestFreeSpot(); TestSaneStandOffset(); TestStandableRing();
     TestNavigableRing(); TestFloorFits(); TestAreaOf(); TestStandableSpotPit(); TestStandableSpotFallback();
-    TestStandableSpread();
+    TestStandableSpread(); TestStandableSpotSpaced();
     std::printf(g_fail ? "%d FAILED\n" : "all spawn tests passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

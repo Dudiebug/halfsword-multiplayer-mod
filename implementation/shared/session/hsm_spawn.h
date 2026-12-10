@@ -218,6 +218,30 @@ std::vector<Point3> StandableSpread(const std::vector<Point3>& candidates, size_
     return out;
 }
 
+// #4891 (the Pit, 6+ players): StandableSpot gives up with c itself when no slot round c is clear and standable, and the Pit's
+// fence, hole and small area turn most slots down, so every fighter past the first few landed on the same spawner. This is
+// StandableSpot that, when its answer is within `gap` of a taken point, takes the point of `pool` (the level's known standable
+// spawn points) farthest from every taken point instead (the answer itself when it is the farthest). Unchanged when the answer is clear.
+template <class Stands>
+Point3 StandableSpotSpaced(const Point3& c, const std::vector<Point3>& taken, size_t first, double gap, const SpawnArea& area,
+                           Stands stands, const std::vector<Point3>& pool, size_t* skipped = nullptr) {
+    const Point3 p = StandableSpot(c, taken, first, gap, area, stands, skipped);
+    auto nearest2 = [&](const Point3& q) {
+        double d = INFINITY;
+        for (const Point3& t : taken) d = std::fmin(d, FlatDist2(q, t));
+        return d;
+    };
+    const double g2 = gap * gap - 1e-6;
+    if (nearest2(p) >= g2) return p;
+    Point3 best = p;
+    double bestD = nearest2(p);
+    for (const Point3& q : pool) {
+        const double d = nearest2(q);
+        if (d > bestD) { bestD = d; best = q; }
+    }
+    return best;
+}
+
 // A Progression co-op fight's start (the report: NPCs spawned right on the players in Doubles). The host keeps the place the
 // stock spawner gave the player: its Player Spawner holds nobody else (BP_LevelManager.cpp:403-413). The others spread round it
 // (StandableSpot) clear of these points: every fighter in the level, and every spawner but the player's own (the nearest one),

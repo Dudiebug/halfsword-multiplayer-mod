@@ -2737,6 +2737,7 @@ void HandleClicks(Session& session) {
     for (Flat* f : {&g.refresh, &g.invite, &g.readyUp, &g.balance, &g.shuffle, &g.leave, &g.close, &g.settingsOpen, &g.reportOpen,
                     &g.reportSend, &g.reportCancel, &g.chatSend, &g.helpToggle, &g.lookToggle, &g.updateNow, &g.hideToggle, &g.joinSoundToggle, &g.myRegion, &g.myRegionPlate, &g.lookPlate, &g.hudSizeToggle}) Paint(f->card);
     for (Flat& f : g.subTabs) Paint(f.card);
+    for (Flat& f : g.modeTabs) Paint(f.card);                  // #4657: unpainted, the MODE sub-tabs kept the card's unstyled white face
     for (Flat& f : g.gearTierChips) Paint(f.card);
     for (Flat& f : g.startTierChips) Paint(f.card);
     for (Flat& f : g.chips) Paint(f.card);

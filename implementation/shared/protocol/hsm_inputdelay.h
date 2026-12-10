@@ -100,6 +100,11 @@ private:
 // The host pawn's own events, held back. Actions keep their order and come out once delayMs old; an axis comes out as the
 // value it had delayMs ago, every frame while it is not 0 (movement adds its value each call) and for kQuietMs after it
 // became 0 (the arm axes still interpolate), then not at all. Take(now, 0) hands over everything that is held.
+// #4865: the two Move axes are the exception. On a keyboard they are always 0 (WASD are the Key Forward/Back/Left/Right
+// actions; the Move axes are the gamepad stick), and Willie's Move axis events are the only thing that clears its
+// Movement Input Vector, which the Key timelines set and Run (Shift) pushes the body along. The stock game calls them every
+// frame, so with no Key action held the Move axes are fed every frame at 0; while a Key action is held they are not (the
+// Key timeline sets the vector each tick).
 class DelayedInput {
 public:
     static constexpr uint32_t kQuietMs = 500;
@@ -122,9 +127,12 @@ public:
     Out Take(uint32_t nowMs, int delayMs) {
         Out out;
         while (!actions_.empty() && int32_t(nowMs - actions_.front().at) >= delayMs) {
-            out.actions.push_back({actions_.front().action, actions_.front().pressed});
+            const Act& a = actions_.front();
+            out.actions.push_back({a.action, a.pressed});
+            if (a.action < 32) held_ = a.pressed ? held_ | (1u << a.action) : held_ & ~(1u << a.action);
             actions_.pop_front();
         }
+        const bool keyHeld = (held_ & kMoveKeyMask) != 0;
         for (size_t i = 0; i < kAxisCount; ++i) {
             auto& q = axes_[i];
             if (q.empty()) continue;
@@ -133,17 +141,24 @@ public:
             out.axes[i] = v;
             if (v != 0.f) { out.feed[i] = true; zeroAt_[i] = 0; zeroSet_[i] = false; continue; }
             if (!zeroSet_[i]) { zeroSet_[i] = true; zeroAt_[i] = nowMs; }
+            if (IsMoveAxis(i)) { out.feed[i] = !keyHeld; continue; }   // #4865
             out.feed[i] = nowMs - zeroAt_[i] < kQuietMs;
         }
         return out;
     }
+    // The actions handed out pressed and not yet released (bit = Action index): what a Clear() would leave held.
+    uint32_t HeldMask() const { return held_; }
     bool Empty() const {
         if (!actions_.empty()) return false;
         for (const auto& q : axes_) if (!q.empty()) return false;
         return true;
     }
-    void Clear() { actions_.clear(); for (auto& q : axes_) q.clear(); zeroSet_.fill(false); }
+    void Clear() { actions_.clear(); for (auto& q : axes_) q.clear(); zeroSet_.fill(false); held_ = 0; }
 private:
+    static constexpr uint32_t kMoveKeyMask = (1u << uint32_t(Action::KeyForward)) | (1u << uint32_t(Action::KeyBack)) |
+                                             (1u << uint32_t(Action::KeyLeft)) | (1u << uint32_t(Action::KeyRight));
+    static constexpr bool IsMoveAxis(size_t i) { return i == size_t(Axis::MoveForward) || i == size_t(Axis::MoveRight); }
+    uint32_t held_ = 0;
     struct Act { uint32_t at; uint8_t action; bool pressed; };
     struct Sample { uint32_t at; float value; };
     std::deque<Act> actions_;

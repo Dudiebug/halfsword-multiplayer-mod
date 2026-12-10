@@ -5457,7 +5457,14 @@ private:
         }
         if (ms != matchDelayMs_ || ms > 0) HSM_LOG("session: match input delay %u ms for this %s", unsigned(ms), inFight_ ? "fight" : "menu");
         matchDelayMs_ = ms;
-        if (!ms) delayedIn_.Clear();
+        if (!ms) FlushDelayed();
+    }
+    // #4865: the delay ends (the fight is over): what is still held back is played now on the same body, so a key let go
+    // in the last frames is not left pressed (a Key Left whose release was dropped keeps walking the fighter sideways).
+    void FlushDelayed() {
+        UObject* me = InFightLevel() ? adapter_.PlayerWillie(0) : nullptr;
+        if (me && me == delayPawn_ && !delayedIn_.Empty()) ReplayDelayed(me, delayedIn_.Take(NowMs(), 0));
+        delayedIn_.Clear();
     }
 
     // ---- rev 42: the input timelines (sync/hsm_inputline.h) ------------------------------------------------------------
@@ -6404,13 +6411,21 @@ private:
     }
 
     // The spot for `self` around c, from spread slot `first` on: clear of the other bodies, inside `area` and standable.
-    Point3 StandableNear(const Point3& c, uint8_t self, size_t first, const SpawnArea& area, const std::vector<UObject*>& ignore) {
+    // #4891: when no slot is clear and standable it takes the spawn point of `pool` farthest from the bodies, not c again (on the Pit
+    // six fighters stacked on a spawner); the distance to the nearest body is logged.
+    Point3 StandableNear(const Point3& c, uint8_t self, size_t first, const SpawnArea& area, const std::vector<UObject*>& ignore,
+                         const std::vector<Point3>& pool) {
         size_t skipped = 0;
-        const Point3 p = StandableSpot(c, BodiesExcept(self), first, kMinFighterGapCm, area,
-                                       [&](const Point3& a, const Point3& b) { return Stands(a, b, ignore); }, &skipped);
+        const std::vector<Point3> bodies = BodiesExcept(self);
+        const Point3 p = StandableSpotSpaced(c, bodies, first, kMinFighterGapCm, area,
+                                             [&](const Point3& a, const Point3& b) { return Stands(a, b, ignore); }, pool, &skipped);
+        double nearest = INFINITY;
+        for (const Point3& b : bodies) nearest = std::min(nearest, std::sqrt(FlatDist2(p, b)));
         if (skipped)
             HSM_LOG("host: spawn of #%u near (%.0f, %.0f): %zu slot(s) passed over (outside the arena, no floor under a fighter or a wall "
                     "in the way); at (%.0f, %.0f)", self, c.x, c.y, skipped, p.x, p.y);
+        HSM_LOG("host: spawn of #%u at (%.0f, %.0f), %s cm from the nearest body (%zu bodies)", self, p.x, p.y,
+                bodies.empty() ? "no" : std::to_string(int(nearest)).c_str(), bodies.size());
         return p;
     }
 
@@ -6499,10 +6514,11 @@ private:
             for (const Point3& p : SpawnerPoints(ignore)) cands.push_back(p);
             if (cands.size() == 1) for (const Point3& p : RingCandidates(kNoSpawnerRingCm, ignore)) cands.push_back(p);
             spawnArea_ = AreaOf(cands);
+            spawnPool_ = cands;
             spawnSpots_ = StandableSpread(cands, kMaxFighters, spawnArea_, [&](const Point3& a, const Point3& b) { return Stands(a, b, ignore); });
             picksValid_ = true;
         }
-        const Point3 c = StandableNear(spawnSpots_[slot], Roster::EntityForSlot(slot), 0, spawnArea_, ignore);
+        const Point3 c = StandableNear(spawnSpots_[slot], Roster::EntityForSlot(slot), 0, spawnArea_, ignore, spawnPool_);
         FVector at{c.x, c.y, c.z};
         double dx = spawnCenter_.x - at.x, dy = spawnCenter_.y - at.y;
         yawDeg = (dx == 0 && dy == 0) ? 0 : std::atan2(dy, dx) * 57.29577951308232;   // face the host
@@ -8891,7 +8907,7 @@ private:
         const Point3& p = sidePoints_[pitSide >= 0 ? PickRespawn(sidePoints_, sides_, int8_t(pitSide), enemies)
                                       : depthSides_ && team == kBotTeam ? crypts::SpreadPick(sidePoints_, sides_, kBotTeam, botSpread_++, enemies)   // spread through the rooms
                                                    : PickRespawnNearTeam(sidePoints_, sides_, team, enemies, mates)];
-        const Point3 spot = pitEnds_ ? p : StandableNear(p, entity, entity, sidesArea_, ignore);   // a bridge end is stood on as it is: a spread slot lands in the Pit
+        const Point3 spot = pitEnds_ ? p : StandableNear(p, entity, entity, sidesArea_, ignore, sidePoints_);   // a bridge end is stood on as it is: a spread slot lands in the Pit
         FVector at = Grounded({spot.x, spot.y, spot.z}, ignore);
         double cx = 0, cy = 0;
         for (const Point3& q : sidePoints_) { cx += q.x; cy += q.y; }
@@ -11444,6 +11460,7 @@ private:
     FVector spawnCenter_;
     SpawnArea spawnArea_;                     // AreaOf the spawn candidates (picksValid_)
     std::string spawnersLogged_;              // the level SpawnerPoints last logged its count for
+    std::vector<Point3> spawnPool_;            // the candidates they were picked from (StandableNear's fallback)
     std::vector<Point3> spawnSpots_;           // SpreadPositions per slot (picksValid_)
     uint32_t sessionId_ = NowMs();
     // match (host)
