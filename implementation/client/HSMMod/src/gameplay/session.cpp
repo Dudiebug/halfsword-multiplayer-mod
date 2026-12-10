@@ -5443,10 +5443,11 @@ private:
     // Host physics, the host's own input (hsm_inputdelay.h): while a delay is set the hook above holds back the host
     // pawn's buttons and movement (not the look axes, the camera lock or the talk key) and this plays them again that
     // much later, through the same adapter calls DriveFighter uses. The delay follows the clients' median input lag.
-    bool HostDelays() const { return IsHost() && HostPhysics() && hostDelay_.delayMs() > 0; }
+    // 0.9.1-beta2: input delay removed. Neither mode holds back anyone's input; the INI keys are ignored.
+    bool HostDelays() const { return false; }
     // Rev 42 (owner sync): the match input delay holds back my own buttons and movement the same way, while I play my own
     // fighter in a fight (not while another machine holds it: those go there as they are).
-    bool OwnerDelays() const { return !HostPhysics() && matchDelayMs_ > 0 && inFight_ && !MyFighterHanded(); }
+    bool OwnerDelays() const { return false; }
     bool LocalDelays() const { return HostDelays() || OwnerDelays(); }
     // Owner sync: plays the held input matchDelayMs_ late (everything at once when the delay ends: nothing is lost).
     void OwnerInputDelayTick(UObject* me) {
@@ -5462,15 +5463,15 @@ private:
     void PickMatchDelay() {
         std::vector<uint32_t> rtts;
         if (net_) for (const auto& [peer, p] : peers_) rtts.push_back(net_->RoundTripMs(peer));
-        const int frames = HostPhysics() ? 0 : MatchDelayFrames(cfg_.inputDelay, rtts, kMatchDelayJitterMs);
+        const int frames = 0;   // 0.9.1-beta2: input delay removed
+        (void)rtts;
         nextMatchDelayMs_ = MatchDelayFramesToMs(frames);
         if (steamMode()) steam::SetLobbyData(lobby_.id(), "hsm_delay", std::to_string(nextMatchDelayMs_));
-        HSM_LOG("host: match input delay %u ms (%d frame(s), input_delay=%s)", unsigned(nextMatchDelayMs_), frames,
-                cfg_.inputDelay.mode == MatchDelayMode::Auto ? "auto" : std::to_string(cfg_.inputDelay.frames).c_str());
+        HSM_LOG("host: match input delay %u ms (%d frame(s); input delay removed in 0.9.1-beta2)", unsigned(nextMatchDelayMs_), frames);
     }
     void AdoptMatchDelay() {
         uint16_t ms = 0;
-        if (inFight_ && !HostPhysics()) {
+        if (false) {   // 0.9.1-beta2: input delay removed; an older host's hsm_delay is ignored
             if (IsHost()) ms = nextMatchDelayMs_;
             else if (steamMode()) {
                 const long v = std::strtol(steam::LobbyData(lobby_.id(), "hsm_delay").c_str(), nullptr, 10);
@@ -11577,7 +11578,6 @@ private:
     DelayedInput delayedIn_;
     bool replayingDelayed_ = false, hostDelayLogged_ = false;
     // Rev 42, competitive netcode (docs/PLAN_COMPETITIVE_NETCODE.md): the match input delay, the input timelines, deflects.
-    static constexpr double kMatchDelayJitterMs = 5.0;   // auto: jitter allowance on top of the slowest one-way trip
     uint16_t matchDelayMs_ = 0, nextMatchDelayMs_ = 0;   // in force this fight / the host's pick for the next
     bool delayFight_ = false;                            // inFight_ as of the last AdoptMatchDelay
     sync::InputBatchSender inputBatch_;

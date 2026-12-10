@@ -167,7 +167,7 @@ Protocol revision 37: 0.8.0-pre23 connects only to pre23. In-game test steps: do
   when the network drops a packet.
 - **Lighter host (after 0.8.0-pre18; host physics, host only):** `drive_lean=0` under `[net]` goes back to playing the
   other players' input the old way (default 1: a held guard is not fed again every frame, an unchanged aim is not set
-  again). `host_input_delay` under `[net]` (HSMMod.ini only, not in the lobby) delays the host's own buttons and
+  again). (0.9.1-beta2: `host_input_delay` and `input_delay` were removed; both are ignored and nobody's input is delayed.) `host_input_delay` under `[net]` (HSMMod.ini only, not in the lobby) delays the host's own buttons and
   movement by what the other players' input loses on the way (half the round trip plus half a send interval, the
   median over the players, re-measured every 5 s, at most 10 ms more or less each time) so the fight is even:
   `auto` (default), `0` (off, as before) or a number of milliseconds (0 to 200). Turning and aiming are never delayed,

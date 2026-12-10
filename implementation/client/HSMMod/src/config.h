@@ -347,7 +347,7 @@ struct Config {
     bool ue4ssWaitAnyCall = false;
     // ---- competitive netcode (protocol rev 42; docs/PLAN_COMPETITIVE_NETCODE.md). On by default: competitive=0 goes back to the old behaviour. ----
     // competitive=1: the competitive preset. Every netcode key below takes its competitive default (playout 0.85 / 4 ms,
-    // input_delay auto, deflect 1, late_send 1, combat_copies 1, min_fps 60) unless the key itself is in the file.
+    // deflect 1, late_send 1, combat_copies 1, min_fps 60) unless the key itself is in the file.
     bool competitive = true;
     // late_send=1: an owned fighter's pose is read and sent right after the physics step (from the first widget tick of the
     // frame) instead of at the next frame's start, about a frame sooner; a frame with no widget tick sends at the next.
@@ -388,7 +388,7 @@ struct Config {
     // playout_rate_slew (default on): the stand-ins' playback clock follows its target at +-2% of real time instead of jumping or
     // stalling (a miss past 250 ms still resyncs at once). 0: as before. Per machine.
     bool playoutRateSlew = true;
-    // input_delay = 0 (off) | auto | 1..4 frames: owner sync, every player's own buttons and movement wait this long
+    // input_delay: removed in 0.9.1-beta2 (always off; the key is ignored). Was 0 | auto | 1..4 frames: owner sync, every player's own buttons and movement waited this long
     // (never the look axes), so their inputs reach the other machines before they execute (sync/hsm_inputline.h).
     // Fixed for the match and the same for everyone: the host's value rules (lobby key hsm_delay). Read on the host.
     MatchDelaySetting inputDelay;

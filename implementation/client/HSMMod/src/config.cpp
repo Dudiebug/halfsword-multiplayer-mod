@@ -157,8 +157,6 @@ constexpr char kDefaultIni[] =
     ";standin_lead_ms=0\n"
     "; 1: the other fighters' playback clock follows its target at +-2% of real time (no jump or stall); 0: as before\n"
     ";playout_rate_slew=1\n"
-    "; host: a fixed input delay for every player's buttons and movement, so inputs arrive in time: 0, auto or 1-4 frames\n"
-    ";input_delay=auto\n"
     "; check each blow against where your fighter really was: off, log (count only) or on (drop a blow that missed)\n"
     "claim_check=log\n"
     "; a blow faster than this many cm/s is sent at this speed (the game's damage grows with it; 0 = off)\n"
@@ -430,9 +428,10 @@ Config LoadConfig() {
     c.driveLean = ReadString(ini, L"drive_lean", "1") != "0";
     c.forceStrength = ReadString(ini, L"force_strength", "1") != "0";
     {
-        const std::string hd = ReadString(ini, L"host_input_delay", "auto");
-        c.hostInputDelay = ParseHostInputDelay(hd);
-        if (!c.hostInputDelay.valid) HSM_LOG("config: host_input_delay=%s is not auto, 0 or a number of milliseconds; using auto", hd.c_str());
+        // 0.9.1-beta2: input delay removed. host_input_delay and input_delay are read only to say they are ignored.
+        const std::string hd = ReadString(ini, L"host_input_delay", "0");
+        if (hd != "0" && hd != "off") HSM_LOG("config: host_input_delay=%s ignored: input delay was removed in 0.9.1-beta2", hd.c_str());
+        c.hostInputDelay = ParseHostInputDelay("off");
     }
     c.scabbardFix = ReadString(ini, L"scabbard_fix", "1") != "0";
     c.standInPartsOff = ReadString(ini, L"standin_parts_off", "0") == "1";
@@ -467,9 +466,9 @@ Config LoadConfig() {
     c.standinLeadMs = std::clamp(std::atof(ReadString(ini, L"standin_lead_ms", "0").c_str()), 0.0, 120.0);
     c.playoutRateSlew = ReadString(ini, L"playout_rate_slew", "1") != "0";
     {
-        const std::string d = ReadString(ini, L"input_delay", cp ? "auto" : "0");
-        c.inputDelay = ParseMatchInputDelay(d);
-        if (!c.inputDelay.valid) { HSM_LOG("config: input_delay=%s is not 0, auto or 1-4; off", d.c_str()); c.inputDelay = MatchDelaySetting{}; }
+        const std::string d = ReadString(ini, L"input_delay", "0");
+        if (d != "0") HSM_LOG("config: input_delay=%s ignored: input delay was removed in 0.9.1-beta2", d.c_str());
+        c.inputDelay = MatchDelaySetting{};
         const std::string cc = ReadString(ini, L"claim_check", "log");
         if (!combat::ParseClaimCheckMode(cc, c.claimCheck)) HSM_LOG("config: claim_check=%s is not off, log or on; log", cc.c_str());
         const std::string bs = ReadString(ini, L"blow_speed_cap", "3500");
