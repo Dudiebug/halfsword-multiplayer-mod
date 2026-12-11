@@ -160,7 +160,7 @@ public:
     // 0.8.0-pre7: a fighter destroyed while the vertex-paint plugin still had a task queued on its mesh (a splash of blood
     // just applied) left that task's worker reading a freed mesh (#72, a crash at a kill on the host). DestroyFighter
     // parks such a fighter out of sight (hidden, no collision) and this destroys it once the plugin is idle, or after
-    // kParkMaxMs. Called once a frame.
+    // kParkMaxMs, or kPaintParkMaxMs while paint tasks are queued on it (crash family E1). Called once a frame.
     void TickDeferredDestroys();
     // The game turns a Willie's hair simulation off before it destroys the groom (Willie_BP.cpp:16487-16488); destroying a
     // live, simulating one left Niagara's hair-strands data interface reading freed buffers on a worker thread (public

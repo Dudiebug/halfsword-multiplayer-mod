@@ -27,7 +27,10 @@ int main() {
     {
         CHECK(ParkTick(true, true, kHairSettleTicks, 70, 0, busy) == P::Wait);
         CHECK(ParkTick(true, true, 100, kParkMaxMs - 1, 0, busy) == P::Wait);
-        CHECK(ParkTick(true, true, 101, kParkMaxMs, 0, busy) == P::TimedOut);
+        CHECK(ParkTick(true, true, 101, kParkMaxMs, 0, busy) == P::Wait);              // crash family E1: past kParkMaxMs too
+        CHECK(ParkTick(true, true, 900, kPaintParkMaxMs - 1, 0, busy) == P::Wait);
+        CHECK(ParkTick(true, true, 901, kPaintParkMaxMs, 0, busy) == P::TimedOut);     // the hard cap
+        CHECK(ParkTick(true, true, 300, kParkMaxMs + 2000, 0, idle) == P::TimedOut);   // idle at last: destroyed that frame
     }
     // hair_settle=0: as in 0.8.2-beta1. Destroyed at once unless the paint plugin has a task queued.
     {
@@ -43,13 +46,16 @@ int main() {
         CHECK(ParkTick(true, false, 1, 16, 0, idle) == P::Done);
         CHECK(ParkTick(true, false, 1, 16, 0, busy) == P::Wait);
     }
-    // The time cap holds even before the hair has settled (a frame that took seconds).
+    // The hair's time cap holds even before it has settled (a frame that took seconds); the paint plugin is asked from then.
     {
         asked = 0;
-        CHECK(ParkTick(true, true, 1, kParkMaxMs, 0, busy) == P::TimedOut);
-        CHECK(ParkTick(true, true, 1, kParkMaxMs + 500, 0, idle) == P::TimedOut);
-        CHECK(asked == 0);
         CHECK(ParkTick(true, true, 1, kParkMaxMs - 1, 0, idle) == P::Wait);
+        CHECK(asked == 0);
+        CHECK(ParkTick(true, true, 1, kParkMaxMs, 0, busy) == P::Wait);
+        CHECK(ParkTick(true, true, 1, kParkMaxMs + 500, 0, idle) == P::TimedOut);
+        CHECK(asked == 2);
+        CHECK(ParkTick(true, true, 1, kPaintParkMaxMs, 0, busy) == P::TimedOut);
+        CHECK(asked == 2);                                                             // the hard cap does not ask
     }
 
     // hair_hide_first: hidden kHairHideTicks frames, the simulation off on that frame, the destroy kHairSettleTicks later.
@@ -65,7 +71,7 @@ int main() {
         for (int t = 1; t < hide + kHairSettleTicks; ++t) CHECK(ParkTick(true, true, t, t * 16.0, hide, idle) == P::Wait);
         CHECK(asked == 0);
         CHECK(ParkTick(true, true, hide + kHairSettleTicks, 100, hide, idle) == P::Done);
-        CHECK(ParkTick(true, true, 1, kParkMaxMs, hide, busy) == P::TimedOut);       // the cap still holds
+        CHECK(ParkTick(true, true, 1, kPaintParkMaxMs, hide, busy) == P::TimedOut);  // the cap still holds
         CHECK(ParkTick(true, false, 1, 16, 0, idle) == P::Done);                       // no groom: nothing to wait for
     }
 

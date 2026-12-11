@@ -27,6 +27,8 @@ namespace {
 std::atomic<int> g_logged{0};
 char g_lastBlow[160] = {};                // the last blow from another player: what was happening if this is the crash
 std::atomic<uint64_t> g_lastBlowAtMs{0};
+char g_lastPaint[200] = {};               // the latest paint queue census (crash family E1)
+std::atomic<uint64_t> g_lastPaintAtMs{0};
 std::atomic<uintptr_t> g_last{0};   // the same fault again (a crash reporter retrying it): logged once
 std::atomic<bool> g_restarting{false};  // the mod-rules restart is under way (NoteRestarting): the exit is on purpose
 std::atomic<int> g_restartFaults{0};
@@ -271,6 +273,7 @@ LONG CALLBACK OnFault(EXCEPTION_POINTERS* ep) {
     LogTry("crash: fault 0x%08lX at %s+0x%llX%s 0x%llX (thread %lu); the game may close now",
            r.ExceptionCode, name, (unsigned long long)off, op, target, GetCurrentThreadId());
     if (const uint64_t blow = g_lastBlowAtMs.load(); blow && GetTickCount64() - blow < 5000) LogTry("crash: the last blow from another player, %llu ms ago: %s", (unsigned long long)(GetTickCount64() - blow), g_lastBlow);
+    if (const uint64_t paint = g_lastPaintAtMs.load(); paint && GetTickCount64() - paint < 60000) LogTry("crash: paint queue %llu ms ago:%s", (unsigned long long)(GetTickCount64() - paint), g_lastPaint);
     g_faultAtMs.store(GetTickCount64());
     g_faultThread.store(GetCurrentThreadId());
     g_faultSeq.fetch_add(1);
@@ -322,6 +325,12 @@ void NoteGameCarriedOn() {
 void NoteLastBlow(int attacker, int striker, int source, const char* component, const char* bone) {
     std::snprintf(g_lastBlow, sizeof g_lastBlow, "e%d (striker %d, source %d, %s on %s)", attacker, striker, source, component, bone);
     g_lastBlowAtMs.store(GetTickCount64());
+}
+
+void NoteLastPaintCensus(const char* line) {
+    g_lastPaintAtMs.store(0);   // a fault while the line is half written names none
+    std::snprintf(g_lastPaint, sizeof g_lastPaint, "%s", line);
+    g_lastPaintAtMs.store(GetTickCount64());
 }
 
 void InstallCrashLog() {
