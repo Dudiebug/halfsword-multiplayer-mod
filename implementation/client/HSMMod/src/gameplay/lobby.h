@@ -20,7 +20,7 @@ constexpr int kMaxLobbyMembers = 20;  // players: == kMaxPlayers (session/hsm_ro
 #ifdef HSM_TESTBENCH
 constexpr const char* kModVersion = "0.8.0-test";
 #else
-constexpr const char* kModVersion = "0.9.1-beta2";   // bump with every release tag
+constexpr const char* kModVersion = "0.9.1";   // bump with every release tag
 #endif
 // This mod's build: kModVersion, the git describe build.sh passed and the DLL file's hash (session/hsm_build.h). Players
 // compare it.
@@ -52,7 +52,7 @@ struct LobbyListing {
     int maxPlayers = 8;   // the host's player limit (hsm_max); 8 (kDefaultPlayerLimit) when the lobby has none
     bool locked = false;  // asks for a password (hsm_lock); the password is never listed
     LobbyPack pack;       // the modpack the host announced (hsm_pack/hsm_packv/hsm_packh); empty: none. Checked live, not here
-    bool banned = false;  // the owner is on the global ban list (session/hsm_global_bans.h): left out of the list
+    bool banned = false;  // the owner is on the global ban list (net/global_bans.h): left out of the list
     bool compatible = false;
     std::string reason;   // why it is not joinable, if !compatible
     std::string mods;     // the lobby's mod rule tag ("mods: Maps only"), empty for the default (session/hsm_mod_rules.h LobbyRuleTag)

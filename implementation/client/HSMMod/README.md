@@ -556,6 +556,15 @@ full releases; a full release only full releases (`session/hsm_version.h`). `upd
 `HSMMod.ini` turns it off. `build.sh` passes the nearest `v*` git tag so a prerelease build knows its number
 (`kModVersion` is "0.7.0" for every 0.7.0 prerelease): tag the commit before building a release.
 
+## Global ban list
+
+At startup the mod also makes one HTTPS request to `<report_url>/v1/bans` (reports.dudiebug.net by default) with only
+the `User-Agent: HSMMod/<version>` header. The answer is a list of SHA-256 hashes of banned Steam IDs
+(`session/hsm_global_bans.h`), kept in `HSMMod.globalbans` beside the game exe for a start without an answer. The mod
+checks that list as well as the one built into the DLL: a listed account can't host or join, hosts refuse it, and its
+lobbies are hidden. The log says `bans: N on the server list`, or why it fell back to the cached one. The owner adds
+an account on the relay (`hsm-ban add <SteamID64>`), with no release.
+
 **Help improve the mod.** `help_improve=1` under `[net]` (default `0`, off) is the switch behind the **HELP IMPROVE THE
 MOD: ON/OFF** button under SETTINGS on the multiplayer page and under MOD SETTINGS in the pause menu; the button
 writes the key back to `HSMMod.ini`, and nothing else in the file changes. The first MULTIPLAYER click asks once (YES

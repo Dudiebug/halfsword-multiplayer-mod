@@ -65,7 +65,7 @@
 #include "hsm_input.h"
 #include "hsm_inputdelay.h"
 #include "session/hsm_map_reset.h"
-#include "session/hsm_global_bans.h"
+#include "net/global_bans.h"
 #include "match/hsm_chaos_stats.h"
 #include "session/hsm_version_refusal.h"
 #include "sync/hsm_deflect_seen.h"
@@ -3615,7 +3615,7 @@ private:
     mutable std::string lastBlockLog_;
     void LogBlockOnce(const std::string& line) const { if (line != lastBlockLog_) { lastBlockLog_ = line; HSM_LOG("%s", line.c_str()); } }
     std::string OnlineBlockReason(ClassesMode mode, bool blockHse, double powerLimit = kRuleMaxPoints) const {
-        if (GloballyBanned(steam::MySteamId())) { LogBlockOnce("rules: this account is banned from HalfSwordMP"); return "This Steam account is banned from HalfSwordMP online play. You can still play alone."; }
+        if (bans::Banned(steam::MySteamId())) { LogBlockOnce("rules: this account is banned from HalfSwordMP"); return "This Steam account is banned from HalfSwordMP online play. You can still play alone."; }
         const bool classes = ClassesOn(mode);
         const RuleMods listed = ReadRuleMods(ue4ss::ReportMods());
         const bool hse = (enhancer::Detected() || listed.hse) && !game::modrules::HseLocked(), wolverine = listed.wolverine;
@@ -7054,7 +7054,7 @@ private:
         std::optional<uint8_t> slot;
         bool rejoined = false;
         uint64_t key = ev.steamId ? ev.steamId : (uint64_t(1) << 63) | ev.peer;
-        if (GloballyBanned(ev.steamId)) {   // banned from every lobby, whatever build they run
+        if (bans::Banned(ev.steamId)) {   // banned from every lobby, whatever build they run
             r.reason = RejectReason::Banned;
             HSM_LOG("rules: refused %s: banned from HalfSwordMP", util::StripControlChars(h.name).c_str());
         }
@@ -11992,6 +11992,7 @@ bool StartMod(const Config& cfg) {
     game::modpack::SetConfigured(cfg.modPack);
     discord::Start(cfg.discordPresence, cfg.discordAppId);   // a worker thread; PresenceTick hands it the activity
     update::Start(cfg.updateCheck, cfg.reportUrl);   // a worker thread; the menu page and UpdateNoticeTick show the result
+    bans::Start(cfg.reportUrl);   // the server ban list: a worker thread; the cached list is used until it answers
     g_session = new SessionImpl(cfg);
     g_session->ConfigureBenches();
     if (!g_session->Start()) return false;

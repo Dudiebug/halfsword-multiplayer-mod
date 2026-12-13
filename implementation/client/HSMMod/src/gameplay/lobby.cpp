@@ -9,7 +9,7 @@
 #include "match/hsm_mode_merge.h"
 #include "session/hsm_build.h"
 #include "session/hsm_game_build.h"
-#include "session/hsm_global_bans.h"
+#include "net/global_bans.h"
 #include "session/hsm_password.h"
 #include "session/hsm_version_refusal.h"
 #include "session/hsm_player_limit.h"
@@ -252,7 +252,7 @@ LobbyListing Lobby::Describe(steam::SteamId lobby) const {
     l.players = int(members.size()) - (server && !members.empty() ? 1 : 0);
     l.maxPlayers = ParsePlayerLimit(steam::LobbyData(lobby, "hsm_max"));   // peer-written; an old lobby has none: 8
     std::string proto = steam::LobbyData(lobby, "hsm_proto"), build = steam::LobbyData(lobby, "hsm_build");
-    l.banned = GloballyBanned(steam::LobbyOwner(lobby));   // Steam names the owner once the lobby is joined, and often in the list
+    l.banned = bans::Banned(steam::LobbyOwner(lobby));   // Steam names the owner once the lobby is joined, and often in the list
     if (proto.empty()) l.reason = "not a HalfSwordMP lobby";
     else if (l.banned) l.reason = "the host is banned from HalfSwordMP";
     else if (proto != ProtocolStr()) l.reason = VersionLobbyReason(steam::LobbyData(lobby, "hsm_ver"), kModVersion);   // who is behind (#3073)
