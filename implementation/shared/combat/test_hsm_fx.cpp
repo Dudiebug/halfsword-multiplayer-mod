@@ -261,7 +261,37 @@ void TestCrossbowKind() {
 //          Raw Scaled: < 2000 light, < 4000 wet hard, else blunt hard (builds before: 0.0005, 1000 and 3000);
 //   bone   volume clamp(Damage Raw Scaled * 0.0008 * (Lower Threshold ? 3 : 1), 0, 1), only from 1000 damage up.
 // (Its slash cue is played at |Impulse| * 0 * Cutting Power: never above the 0.1 gate, so it is not mirrored.)
+// Half Sword 0.6.1.5 (build 24185754, Willie_BP.cpp:4379-4385): 0.0005, tiers at 1000 and 3000.
+void TestHitSoundPlan0615() {
+    HitSoundPlan p = PlanHitSound(1000, 500, false, false);
+    CHECK(p.blunt == BluntCue::Light && Near(p.bluntVolume, 0.5) && Near(p.boneVolume, 0));
+    p = PlanHitSound(1000, 500, true, false);
+    CHECK(Near(p.bluntVolume, 1.0));                                // clamped at 1
+    p = PlanHitSound(199, 500, false, false);
+    CHECK(p.blunt == BluntCue::None);                               // 0.0995: not above the 0.1 gate
+    p = PlanHitSound(201, 500, false, false);
+    CHECK(p.blunt == BluntCue::Light && Near(p.bluntVolume, 0.1005));
+    p = PlanHitSound(1000, 999.9, false, false);
+    CHECK(p.blunt == BluntCue::Light && Near(p.boneVolume, 0));
+    p = PlanHitSound(1000, 1000, false, false);
+    CHECK(p.blunt == BluntCue::WetHard && Near(p.boneVolume, 0.8));
+    p = PlanHitSound(1000, 2999.9, false, false);
+    CHECK(p.blunt == BluntCue::WetHard);
+    p = PlanHitSound(1000, 3000, false, false);
+    CHECK(p.blunt == BluntCue::BluntHard && Near(p.boneVolume, 1.0));
+    p = PlanHitSound(5000, 5000, false, true);
+    CHECK(p.blunt == BluntCue::None && Near(p.boneVolume, 0));      // Inside: no sound
+    CHECK(200 * 0.0005 == 0.1);
+    p = PlanHitSound(200, 500, false, false);
+    CHECK(p.blunt == BluntCue::None);                               // exactly 0.1: the gate is strictly above
+    p = PlanHitSound(100, 1000, true, false);
+    CHECK(p.blunt == BluntCue::WetHard && Near(p.bluntVolume, 0.15) && Near(p.boneVolume, 1.0));   // Lower Threshold x3 on both
+    p = PlanHitSound(1000, 1000, true, false);
+    CHECK(Near(p.boneVolume, 1.0));                                 // 1000 * 0.0008 * 3, clamped
+}
+
 void TestHitSoundPlan() {
+    if (hsm::kGameLine == hsm::GameLine::V0615) { TestHitSoundPlan0615(); return; }
     HitSoundPlan p = PlanHitSound(1000, 500, false, false);
     CHECK(p.blunt == BluntCue::Light && Near(p.bluntVolume, 0.3) && Near(p.boneVolume, 0));
     p = PlanHitSound(1000, 500, true, false);
@@ -302,6 +332,15 @@ void TestHitSoundPlan() {
 // Spawn Blood's top gate (Willie_BP.cpp:28789) and Box Vertex Paint's (2206), build 26568321: what the owner's observers
 // must not report because the game itself painted nothing, or because the stand-in's own replay makes it.
 void TestGameGates() {
+    if constexpr (hsm::kGameLine == hsm::GameLine::V0615) {
+        // Half Sword 0.6.1.5 has neither gate: every Spawn Blood runs, and Box Vertex Paint checks only Invulnerable.
+        CHECK(SpawnBloodRuns(0, false) && SpawnBloodRuns(4, false) && SpawnBloodRuns(40, false) && SpawnBloodRuns(4, true));
+        CHECK(SendSpawnBlood(4, false) && SendSpawnBlood(9, false));
+        CHECK(!SendSpawnBlood(0, true) && !SendSpawnBlood(4, true));    // Skip Check calls stay the sever replay's
+        CHECK(BoxVertexPaintRuns(false, true, true, true, true) && !BoxVertexPaintRuns(true, false, false, false, false));
+        CHECK(!BoxVertexPaintBusy(true, true, true, true));
+        return;
+    }
     CHECK(SpawnBloodRuns(0, false) && SpawnBloodRuns(3, false));
     CHECK(!SpawnBloodRuns(4, false) && !SpawnBloodRuns(9, false));      // 4 emitters: the burst is dropped
     CHECK(SpawnBloodRuns(4, true) && SpawnBloodRuns(40, true));         // Skip Check overrides the cap
@@ -328,13 +367,20 @@ void TestNameAllowlists() {
     CHECK(ValidVoiceCueName(std::string(61, 'a') + "Cue") && !ValidVoiceCueName(std::string(62, 'a') + "Cue"));   // 64 bytes at most
     CHECK(!ValidVoiceCueName(std::string("Pain_Cue\0x", 10)));                                                    // an embedded NUL
     // Build 26568321's drinking sounds are SoundWaves named Gulp and Spit (Willie_BP.cpp:31009, 31065): exactly those two.
-    for (const char* ok : {"Gulp", "Spit"}) CHECK(ValidVoiceCueName(ok) && IsVoiceWaveName(ok));
+    if constexpr (hsm::kGameLine == hsm::GameLine::V0615) {
+        // Half Sword 0.6.1.5 has no Gulp or Spit: they are refused like any other name without a "Cue" ending.
+        for (const char* gone : {"Gulp", "Spit"}) CHECK(!ValidVoiceCueName(gone) && !IsVoiceWaveName(gone));
+        { PaintFxMsg m = Voice(); m.bone = "Gulp"; CHECK(!Dec(Wire(m))); m.bone = "Spit"; CHECK(!Dec(Wire(m))); }
+    } else {
+        for (const char* ok : {"Gulp", "Spit"}) CHECK(ValidVoiceCueName(ok) && IsVoiceWaveName(ok));
+        { PaintFxMsg m = Voice(); m.bone = "Gulp"; CHECK(Dec(Wire(m))); m.bone = "Spit"; CHECK(Dec(Wire(m))); }
+    }
     for (const char* bad : {"gulp", "spit", "GULP", "Gulp_1", "Spit_x", "Gulping", "Spitting", "Gulp ", " Spit", "Gulp\n", "Puke", "Bite_Man_1", "Gulp/Spit"}) {
         CHECK(!IsVoiceWaveName(bad));
         CHECK(!ValidVoiceCueName(bad));
     }
     CHECK(!IsVoiceWaveName("Pain_Cue") && ValidVoiceCueName("Spit_Cue") && !IsVoiceWaveName("Spit_Cue"));   // a cue of that kind stays a cue
-    { PaintFxMsg m = Voice(); m.bone = "Gulp"; CHECK(Dec(Wire(m))); m.bone = "Spit"; CHECK(Dec(Wire(m))); m.bone = "Burp"; CHECK(!Dec(Wire(m))); }
+    { PaintFxMsg m = Voice(); m.bone = "Burp"; CHECK(!Dec(Wire(m))); }
     for (const char* ok : {"BP_Armor_Head_Armet_001_C", "BP_Armor_Body_Doublet_C", "BP_Armor_Modular_Core_Arms_Harness_001_C", "BP_ArmorActor_C"})
         CHECK(ValidArmorClassName(ok));
     for (const char* bad : {"", "BP_Armor", "BP_Armor_C", "BP_Armor_Head", "Armor_Head_C", "BP_Weapon_C", "ModularWeaponBP_C", "bp_armor_head_c", "BP_Armor_Head-C",

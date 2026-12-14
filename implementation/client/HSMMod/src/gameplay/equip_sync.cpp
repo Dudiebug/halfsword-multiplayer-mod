@@ -57,11 +57,11 @@ UObject** ConstraintField(UObject* w, int slot) {
 bool SetUpHand(UObject* willie, int hand, UObject* weapon) {
     if (hand == 0) {
         Call c(willie, "Set Up Right Hand Weapon");
-        c.set<UObject*>("Weapon R", weapon).set<bool>("Don't Save", true);
+        c.set<UObject*>("Weapon R", weapon);
         return c.valid() && c.invoke();
     }
     Call c(willie, "Set Up Left Hand Weapon");
-    c.set<UObject*>("Weapon L", weapon).set<bool>("Don't Save", true);
+    c.set<UObject*>("Weapon L", weapon);
     return c.valid() && c.invoke();
 }
 

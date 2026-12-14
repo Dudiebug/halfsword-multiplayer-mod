@@ -42,16 +42,17 @@ namespace {
 
 struct FObjArray { UObject** data = nullptr; int32_t num = 0, max = 0; };
 
-// The fighters holding or carrying a modular weapon. Since build 26641406 the weapon keeps them in "Parent Actors": a hand
-// that takes the weapon or a sheath adds its fighter, a drop removes it (Willie_BP.cpp Set_Up_Left_Hand_Weapon:8559, 8475,
-// Sheathe_on_Spawn:9835), so two fighters can hold one weapon. Build 26615445 had one "Parent Actor". Null when the
-// actor has no such field (not a modular weapon) or the array is not sane.
+// The fighter holding or carrying a modular weapon. Build 24185754 (0.6.1.5) keeps one object in "Parent Actor": a pick-up
+// overwrites it, a drop clears it. It is shown as a one-entry list so the callers below stay the same. Null when the
+// actor has no such field (not a modular weapon). The view is valid until the next call on this thread.
 const FObjArray* WeaponParents(UObject* weapon) {
-    const FObjArray* a = Field<FObjArray>(weapon, "Parent Actors");
-    if (!a || a->num < 0 || a->num > 64 || (a->num > 0 && !a->data)) return nullptr;
-    return a;
+    static thread_local FObjArray view;
+    UObject** const parent = Field<UObject*>(weapon, "Parent Actor");
+    if (!parent) return nullptr;
+    view.data = parent; view.num = 1; view.max = 1;
+    return &view;
 }
-// The holder added last (the one the single "Parent Actor" named before: every pick-up overwrote it), or null.
+// The holder added last (the only entry on this build), or null.
 UObject* LastWeaponParent(const FObjArray* a) {
     for (int32_t i = a ? a->num - 1 : -1; i >= 0; --i) if (a->data[i]) return a->data[i];
     return nullptr;
@@ -62,7 +63,6 @@ bool HasWeaponParent(const FObjArray* a, UObject* who) {
 }
 
 constexpr const char* kWillieClass = "Willie_BP_C";
-constexpr const char* kSkeletronClass = "Willie_BP_Skeletron_C";   // a class's Skeleton body (#3780) and the Crypts' skeletons
 constexpr const char* kZombieClass = "Willie_BP_Zombie_C";   // the Zombies format's bots: a child of Willie_BP_C with the rotten look, no new fields
 constexpr const char* kGameInstanceClass = "GI_Settings_C";
 constexpr const char* kSaveGameClass = "SG_GameProgress_C";
@@ -93,9 +93,8 @@ constexpr const char* kBoneCandidates[] = {
     "thigh_l", "calf_l", "foot_l", "thigh_r", "calf_r", "foot_r",
 };
 constexpr const char* kPartHealth[7] = { "Head Health", "Body Upper Health", "Body Lower Health", "Arm_R Health", "Arm_L Health", "Leg_R Health", "Leg_L Health" };
-// VitalsMsg.state bit i is field i (protocol/hsm_owner.h kVitalsState*). Build 26568321 names: Combat Stance and the two
-// hands' own flags are what Any_Guarding and R/L_Guarding were, Is Crouched?? what Is Crouched was.
-constexpr const char* kStateBoolFields[] = { "Downed", "Combat Stance", "R Hand Active", "L Hand Active", "Is Crouched??",
+// VitalsMsg.state bit i is field i (protocol/hsm_owner.h kVitalsState*). Build 24185754 (0.6.1.5) names.
+constexpr const char* kStateBoolFields[] = { "Downed", "Any_Guarding", "R_Guarding", "L_Guarding", "Is Crouched",
                                              "R_Thrusting", "Threatening Stance", "Give Up" };
 static_assert(std::size(kStateBoolFields) == 8, "one name per state bit");
 
@@ -455,9 +454,7 @@ bool Adapter::ReachablePointNear(const FVector& from, const FVector& aim, double
 // fighter with its attached actors (armor pieces, held and sheathed weapons) and every weapon lying around.
 std::vector<UObject*> Adapter::BodiesAndGear() {
     std::vector<UObject*> out = WeaponActors();
-    // A class's Skeleton body (#3780) too. AllWillies leaves the skeleton class out: the Crypts' skeletons are the dungeon's own.
     std::vector<UObject*> bodies = AllWillies();
-    for (UObject* w : FindInstances(kSkeletronClass)) if (!IsGarbage(w) && !BeingDestroyed(w) && !IsParked(w)) bodies.push_back(w);
     for (UObject* w : bodies) {
         out.push_back(w);
         Call att(w, "GetAttachedActors");
@@ -877,7 +874,7 @@ void Adapter::HoldNoDislocation(UObject* willie) {
         { "Arm L Dislocation State", "Arm L Dislocated", "Arm L Broken" }, { "Back Dislocation State", "Spine Dislocated", "Back Broken" },
         { "Leg R Dislocation State", "Leg R Dislocated", "Leg R Broken" }, { "Leg L Dislocation State", "Leg L Dislocated", "Leg L Broken" } };
     if (!willie) return;
-    SetBool(willie, "Dislocation Blocked", true);
+    SetBool(willie, "Block Spine Breaking", true);
     for (const Joint& j : kJoints) {
         bool a = false, b = false;
         GetBool(willie, j.a, a); GetBool(willie, j.b, b);
@@ -1247,9 +1244,8 @@ std::vector<UObject*> Adapter::StuckTargets(UObject* willie) {
 void Adapter::TickLookSensitivity(UObject* willie, float dt) {
     double* sens = willie ? Field<double>(willie, "Look Sensiticity") : nullptr;
     if (!sens) return;
-    bool stance = false, right = false, left = false;
-    GetBool(willie, "Combat Stance", stance); GetBool(willie, "R Hand Active", right); GetBool(willie, "L Hand Active", left);
-    const bool guarding = stance || right || left;
+    bool guarding = false;
+    GetBool(willie, "Any_Guarding", guarding);
     const double target = guarding ? 0.25 : 1.0;
     if (!std::isfinite(*sens) || guarding) { *sens = target; return; }
     const double step = std::clamp(double(dt) * 5.0, 0.0, 1.0);
@@ -1681,19 +1677,21 @@ bool Adapter::ReadVitals(UObject* willie, uint8_t entity, VitalsMsg& out) {
     if (GetBool(willie, "DED", b) && b) out.flags |= 1;
     if (GetBool(willie, "Fallen", b) && b) out.flags |= 2;
     if (Field<double>(willie, "Consciousness") && out.consciousness <= 0.f) out.flags |= 4;
-    if (GetBool(willie, "Asleep", b) && b) out.flags |= kVitalsFlagAsleep;
+    // No Asleep field on 0.6.1.5: the asleep flag stays clear.
     out.neckHealth = d("Neck Health"); out.backHealth = d("Back Health");
     out.severed = ReadSeveredMask(willie);
     // Bit per loose joint, in sync/hsm_gore.h's order: either flag puts that joint on the 'Broken' profile here (Break Arm/Leg,
     // Snap Neck; Dislocate Bone too until build 26737211), and the stand-ins do the same to theirs. A back sets only Back Broken.
+    // Half Sword 0.6.1.5 (sync::kGoreJoints 6): only the six *_Dislocated fields, as before build 26568321.
     constexpr const char* kLooseJointFields[][2] = {
         { "Arm R Dislocated", nullptr }, { "Arm L Dislocated", nullptr },      { "Leg R Dislocated", "Leg R Broken" },
         { "Leg L Dislocated", "Leg L Broken" }, { "Neck Dislocated", "Neck Snapped" }, { "Spine Dislocated", "Back Broken" },
         { "Arm R Broken", nullptr },     { "Arm L Broken", nullptr } };
-    static_assert(std::size(kLooseJointFields) == sync::kGoreJoints, "one row per gore joint bit");
+    static_assert(std::size(kLooseJointFields) >= sync::kGoreJoints, "one row per gore joint bit");
+    constexpr size_t kLooseJointNames = sync::kGoreJoints == 8 ? 2 : 1;   // 0.6.1.5: the first column only
     for (uint32_t j = 0; j < sync::kGoreJoints; ++j)
-        for (const char* name : kLooseJointFields[j])
-            if (name && GetBool(willie, name, b) && b) out.dislocated |= 1u << j;
+        for (size_t k = 0; k < kLooseJointNames; ++k)
+            if (const char* name = kLooseJointFields[j][k]; name && GetBool(willie, name, b) && b) out.dislocated |= 1u << j;
     // What other fighters' code reads on this fighter (sync audit items 1, 9, 23, 30; Willie_BP.cpp:400-1310).
     for (size_t i = 0; i < std::size(kStateBoolFields); ++i)
         if (GetBool(willie, kStateBoolFields[i], b) && b) out.state |= uint8_t(1u << i);
@@ -1717,7 +1715,6 @@ void Adapter::ApplyStandInVitals(UObject* willie, const VitalsMsg& v) {
     put("Weapon Skill (Temp)", v.weaponSkill); put("Total Noise", v.noise); put("In Light Meter", v.light);
     put("Exhaustion", v.exhaustion);
     put("Neck Health", v.neckHealth); put("Back Health", v.backHealth); put("Noise Produced Second Ago", v.noiseAgo);
-    SetBool(willie, "Asleep", (v.flags & kVitalsFlagAsleep) != 0);
     if (FVector* md = Field<FVector>(willie, "Movement Dislocation")) *md = FVector{ v.moveDislocation, 0, 0 };   // read as VSize
     SetBool(willie, "Fallen", (v.flags & 2u) != 0);
     // What a bot's sight divides by for a fighter on the ground (AI_BP Visual Alert Level: x0.25 at 1). The owner's tick
@@ -1756,37 +1753,11 @@ bool Adapter::Push(UObject* willie, const std::string& bone, const FVector& impu
     return Call(mesh, "AddImpulse").set<FVector>("Impulse", impulse).setName("BoneName", MakeName(bone)).set<bool>("bVelChange", false).invoke();
 }
 
-// What a grab runs on the fighter it holds (Willie_BP.cpp:17093): the blood fountains within 10 uu of the hand, on that
-// bone or its parent or child, stop looping. The point is the sender's grab point carried over to this body's own bone.
-bool Adapter::PressWound(UObject* willie, const char* bone, const FVector& offset) {
-    FVector at{};
-    if (!BoneLocation(willie, bone, at)) return false;
-    at.x += offset.x; at.y += offset.y; at.z += offset.z;
-    return Call(willie, "Heal and Restore")
-        .set<FVector>("Location", at)
-        .setName("Bone Name", MakeName(bone))
-        .setReal("Radius", 10.0)
-        .setReal("Heal Amount", 0.0)
-        .set<UObject*>("Saved By Willie", nullptr)
-        .set<bool>("Regenerate", false)
-        .invoke();
-}
+// 0.6.1.5 (build 24185754) has no "Heal and Restore": a wound press does nothing here.
+bool Adapter::PressWound(UObject*, const char*, const FVector&) { return false; }
 
-// The speaker's own function on its stand-in here, where the bots are (Willie_BP.cpp:4807). It traces from the head along
-// Current Control Rotation, which a stand-in's blocked tick never updates: for the call it looks at the fighter the
-// speaker's own trace found, then it is put back.
-bool Adapter::TalkAt(UObject* speakerStandIn, UObject* heard, double aggression, double fear) {
-    FVector head{}, at{};
-    FRotator* const look = speakerStandIn ? Field<FRotator>(speakerStandIn, "Current Control Rotation") : nullptr;
-    if (!look || !BoneLocation(speakerStandIn, "head", head) || !BoneLocation(heard, "spine_03", at)) return false;
-    const double dx = at.x - head.x, dy = at.y - head.y, dz = at.z - head.z;
-    const double kDeg = 180.0 / 3.14159265358979323846;
-    const FRotator was = *look;
-    *look = FRotator{ std::atan2(dz, std::sqrt(dx * dx + dy * dy)) * kDeg, std::atan2(dy, dx) * kDeg, 0.0 };
-    const bool ok = Call(speakerStandIn, "Func Talk to Others").setReal("Aggressionn", aggression).setReal("Fearr", fear).invoke();
-    *look = was;
-    return ok;
-}
+// 0.6.1.5 has no "Func Talk to Others": the host's bots do not hear a client's voice line through the game.
+bool Adapter::TalkAt(UObject*, UObject*, double, double) { return false; }
 
 bool Adapter::PushWeapon(UObject* willie, int slot, const FVector& impulse) {
     if (!willie || slot < 0 || slot > 1) return false;
@@ -1921,70 +1892,10 @@ void Adapter::ClearFreeMode() {
     }
 }
 
-namespace {
-constexpr const char* kCryptsKitField = "Abyss Character Player 1 FM";   // GI_Settings and SG_GameProgress_C: the free run's player
-// A passport-typed property of a fresh save object: its class default, the blank passport START OVER writes.
-bool BlankPassportOf(UObject* sg, const char* name, FProperty*& prop) {
-    prop = sg ? FindProperty(ClassOf(sg), name) : nullptr;
-    return prop != nullptr;
-}
-}  // namespace
-
-bool Adapter::StartFreshCrypts() {
-    UObject* gi = GameInstance();
-    if (!gi) return false;
-    bool ok = true;
-    UObject* sg = NewSaveObject();
-    for (const char* name : {"Abyss Character Player 1 FM", "Abyss Character Player 2 FM"}) {
-        FProperty* dst = FindProperty(ClassOf(gi), name);
-        FProperty* src = nullptr;
-        if (dst && BlankPassportOf(sg, name, src) && PropertySize(src) == PropertySize(dst) && PropertyType(src) == PropertyType(dst))
-            CopyPropertyValue(dst, reinterpret_cast<uint8_t*>(gi) + PropertyOffset(dst), reinterpret_cast<uint8_t*>(sg) + PropertyOffset(src));
-        else { HSM_LOG("adapter: crypts: %s could not be reset", name); ok = false; }
-    }
-    // The entrance block: the start menu takes an unset block as the entrance too (UI_Startup_Menu.cpp:120), so an unloaded
-    // class leaves it unset.
-    if (UClass** block = Field<UClass*>(gi, "Abyss Latest Loaded Block FM"))
-        *block = FindClass("BP_Procedural_Block_Entrance_2_C");
-    else ok = false;
-    if (int32_t* rooms = Field<int32_t>(gi, "Abyss Rooms Cleared Amount FM")) *rooms = 0; else ok = false;
-    if (uint8_t* tier = Field<uint8_t>(gi, "Current Abyss Tier FM")) *tier = 0; else ok = false;
-    if (FProperty* dead = FindProperty(ClassOf(gi), "Dead Opponents FM")) ClearPropertyValue(dead, reinterpret_cast<uint8_t*>(gi) + PropertyOffset(dead));
-    else ok = false;
-    for (const char* name : {"P1 Transform FM", "P2 Transform FM"}) {   // the identity: the director spawns the player at the entrance
-        FProperty* t = FindProperty(ClassOf(gi), name);
-        if (!t || PropertySize(t) != 0x60) { ok = false; continue; }
-        double* d = reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(gi) + PropertyOffset(t));
-        std::memset(d, 0, 0x60);
-        d[3] = 1.0;                                   // rotation (0,0,0,1) at 0x00, translation 0 at 0x20
-        d[8] = d[9] = d[10] = 1.0;                    // scale 1 at 0x40
-    }
-    if (uint8_t* m = Field<uint8_t>(gi, "Current Game Mode enum")) *m = 5; else ok = false;
-    if (uint8_t* p = Field<uint8_t>(gi, "Current Play Mode")) *p = 2; else ok = false;
-    SetBool(gi, "Free Mode Activated", true);
-    HSM_LOG("adapter: crypts: a fresh run set up (Game Mode 5, Play Mode 2, the entrance, the blank passport)%s", ok ? "" : " - SOME FIELDS MISSING");
-    return ok;
-}
-
-bool Adapter::SetCryptsCharacter(const std::vector<uint8_t>& blob) {
-    UObject* gi = GameInstance();
-    UObject* sg = gi && !blob.empty() ? LoadPassportSave(blob) : nullptr;
-    FProperty* src = sg ? FindProperty(ClassOf(sg), kSavePassport) : nullptr;
-    FProperty* dst = gi ? FindProperty(ClassOf(gi), kCryptsKitField) : nullptr;
-    if (!src || !dst || PropertySize(src) != PropertySize(dst) || PropertyType(src) != PropertyType(dst)) {
-        HSM_LOG("adapter: crypts: the run's character not set (%s)", !gi ? "no game instance" : !sg ? "the passport did not load" : !src || !dst ? "a passport field is missing" : "the passport fields differ");
-        return false;
-    }
-    CopyPropertyValue(dst, reinterpret_cast<uint8_t*>(gi) + PropertyOffset(dst), reinterpret_cast<uint8_t*>(sg) + PropertyOffset(src));
-    HSM_LOG("adapter: crypts: the run's character set (%zu bytes) in %s", blob.size(), kCryptsKitField);
-    return true;
-}
-
-bool Adapter::BlankCryptsKit(std::vector<uint8_t>& out) {
-    UObject* sg = NewSaveObject();
-    FProperty* src = nullptr;
-    return BlankPassportOf(sg, kCryptsKitField, src) && SavePassportFrom(sg, src, out);
-}
+// 0.6.1.5 (build 24185754) has no Crypts (no Abyss FM fields on GI_Settings, no procedural dungeon): the Crypts setup does nothing.
+bool Adapter::StartFreshCrypts() { return false; }
+bool Adapter::SetCryptsCharacter(const std::vector<uint8_t>&) { return false; }
+bool Adapter::BlankCryptsKit(std::vector<uint8_t>&) { return false; }
 
 void Adapter::PrepareFreeModeFight(int foes) {
     UObject* gi = GameInstance();
@@ -2046,65 +1957,16 @@ constexpr const char* kCombatEventClasses[] = {"BP_CombatEvent_Alley_C", "BP_Com
                                                "BP_CombatEvent_TourneyBaron_C"};
 }  // namespace
 
-Adapter::CryptsTierHold Adapter::HoldCryptsTier(uint8_t cap, bool rooms) {
-    CryptsTierHold r;
-    UObject* gi = GameInstance();
-    if (!gi) return r;
-    auto hold = [&](uint8_t* t) {
-        if (!t || *t <= cap) return;
-        r.lowered = std::max(r.lowered, int(*t));
-        *t = hsm::CappedCryptsTier(*t, cap);
-    };
-    hold(Field<uint8_t>(gi, "Current Abyss Tier FM"));
-    UObject* const* slot = Field<UObject*>(gi, "Current Procedural Dungeon Director");
-    UObject* director = slot ? *slot : nullptr;   // set by the director's BeginPlay; a run's earlier director is garbage until then
-    if (!director || IsGarbage(director)) return r;
-    r.director = true;
-    hold(Field<uint8_t>(director, "Current Abyss Tier"));
-    if (!rooms) return r;
-    FProperty* p = FindProperty(ClassOf(director), "Active Levels");
-    if (!p || PropertyType(p) != "ArrayProperty" || PropertySize(p) != int32_t(sizeof(ScriptArray))) return r;
-    const ScriptArray* a = reinterpret_cast<const ScriptArray*>(reinterpret_cast<const uint8_t*>(director) + PropertyOffset(p));
-    if (a->num < 0 || a->num > 512 || (a->num && !a->data)) return r;
-    UObject* const* blocks = reinterpret_cast<UObject* const*>(a->data);
-    for (int32_t i = 0; i < a->num; ++i) {
-        UObject* b = blocks[i];
-        if (!b || IsGarbage(b)) continue;
-        ++r.rooms;
-        hold(Field<uint8_t>(b, "Room Tier"));
-    }
-    return r;
-}
+// No Crypts on 0.6.1.5: no tiers to hold, no keys, no gates.
+Adapter::CryptsTierHold Adapter::HoldCryptsTier(uint8_t, bool) { return {}; }
 
-std::string Adapter::HeldCryptsKey(UObject* willie, std::string* handR, std::string* handL) {
+std::string Adapter::HeldCryptsKey(UObject*, std::string* handR, std::string* handL) {
     if (handR) handR->clear();
     if (handL) handL->clear();
-    if (!willie) return {};
-    std::string key;
-    for (const char* hand : {"Weapon R", "Weapon L"}) {
-        UObject* const* wp = Field<UObject*>(willie, hand);
-        UObject* w = wp ? *wp : nullptr;
-        if (!w || IsGarbage(w)) continue;
-        const std::string cls = ObjectName(reinterpret_cast<UObject*>(ClassOf(w)));
-        if (std::string* seen = hand[7] == 'R' ? handR : handL) *seen = cls;
-        if (key.empty() && hsm::IsCryptsKeyClass(cls)) key = std::string(hand) + ": " + cls;
-    }
-    if (!key.empty()) return key;
-    FProperty* p = FindProperty(ClassOf(willie), "MyKey");   // only an object field: another type is not read as a pointer
-    if (!p || PropertyType(p) != "ObjectProperty" || PropertySize(p) != int32_t(sizeof(UObject*))) return {};
-    UObject* k = *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(willie) + PropertyOffset(p));
-    return k && !IsGarbage(k) ? "MyKey: " + ObjectName(reinterpret_cast<UObject*>(ClassOf(k))) : std::string();
+    return {};
 }
 
-void Adapter::CryptsDoors(std::vector<UObject*>& out) {
-    out.clear();
-    UClass* door = FindClass("BP_Door_Gate_A_001_C");
-    if (!door) return;
-    for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
-        UObject* o = ObjectAt(i);
-        if (o && !IsDefaultObject(o) && !IsGarbage(o) && IsA(o, door)) out.push_back(o);
-    }
-}
+void Adapter::CryptsDoors(std::vector<UObject*>& out) { out.clear(); }
 
 bool Adapter::ApplyScenario(const hsm::ScenarioWorld& w) {
     UObject* gi = GameInstance();
@@ -2861,7 +2723,8 @@ std::vector<UObject*> Adapter::LooseArmor() {
 }
 
 // A quiver a fighter wears is a free-standing physics actor held to the pelvis by a constraint (Willie_BP.cpp Attach_Bolt_Quiver),
-// so it has no attach parent. Both ends of the link are tested: the quiver's MyWillie and that fighter's Attached Bolt Quiver.
+// so it has no attach parent. Build 24185754 (0.6.1.5) has no back-pointer on the quiver, so the fighters are searched for one
+// whose Attached Bolt Quiver is this actor.
 bool Adapter::WornGear(UObject* actor) {
     if (!actor) return false;
     Call parent(actor, "GetAttachParentActor");
@@ -2871,10 +2734,11 @@ bool Adapter::WornGear(UObject* actor) {
 
 bool Adapter::QuiverWorn(UObject* actor) {
     if (!actor) return false;
-    UObject** const owner = Field<UObject*>(actor, "MyWillie");
-    if (!owner || !*owner || IsGarbage(*owner) || (destroyAware_ && BeingDestroyed(*owner))) return false;
-    UObject** const worn = Field<UObject*>(*owner, "Attached Bolt Quiver");
-    return worn && *worn == actor;
+    for (UObject* w : AllWillies()) {
+        UObject** const worn = Field<UObject*>(w, "Attached Bolt Quiver");
+        if (worn && *worn == actor) return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------- crossbows (experimental; the owner's crossbow test)
@@ -2968,20 +2832,14 @@ static UObject* HeldCrossbow(UObject* willie) {
     return nullptr;
 }
 
-// "Event Load String" draws the string onto its peg (String Loaded, what fire and Load Bolt gate on), "Event Add Bolt"
-// spawns the bolt and the game seats it itself a second later ("Event Load Bolt" with that bolt). String Loaded is also
-// set directly in case the string event is missing or blocked (Block String Loading). A crossbow whose Load Bolt takes
-// no bolt (an older game build) is seated here.
+// "Event Add Bolt" spawns the bolt on the rails and "Event Load Bolt" seats it (a zero-delay latent chain); "String Loaded" is
+// what fire gates on. Build 24185754 (0.6.1.5) has no Event Load String, and its Load Bolt takes no bolt.
 bool Adapter::ArmCrossbow(UObject* willie) {
     UObject* x = HeldCrossbow(willie);
     if (!x) return false;
-    Call string(x, "Event Load String");
-    if (string.valid()) string.invoke();
     Call add(x, "Event Add Bolt");
-    bool armed = SetBool(x, "String Loaded", true) && add.invoke();
     Call load(x, "Event Load Bolt");
-    if (armed && load.valid() && !FindProperty(load.function(), "Loaded Ammo")) armed = load.invoke();
-    return armed;
+    return add.invoke() && load.invoke() && SetBool(x, "String Loaded", true);
 }
 
 int Adapter::CrossbowArmed(UObject* willie) {
@@ -3431,14 +3289,8 @@ UObject* Adapter::SpawnAbyssNpc(const FVector& at, int tier) {
     FTransform t; t.translation = at;
     Call c(level[0], "Spawn NPC");
     c.set("SpawnTransform", t);
-    // Build 26568321 picks the class by the host's own "Disable Revenants" setting (a plain fighter when it is on). The
-    // Zombies format's waves are zombies whatever the host's setting, so it is off for this one call.
-    UObject* gi = GameInstance();
-    bool noRevenants = false;
-    const bool had = gi && GetBool(gi, "Disable Revenants", noRevenants) && noRevenants;
-    if (had) SetBool(gi, "Disable Revenants", false);
+    // 0.6.1.5 has no "Disable Revenants" setting: Spawn NPC always follows the level's own roll.
     UObject* npc = c.invoke() ? c.get<UObject*>("ReturnValue") : nullptr;
-    if (had) SetBool(gi, "Disable Revenants", true);
     if (tierField) *tierField = hadTier;   // the level's own count of tiers is not ours to move
     return npc;
 }
@@ -3463,9 +3315,8 @@ UObject* Adapter::SpawnBot(int rank, const FVector& at, double yawDeg, int teamI
     g = fin.invoke() ? fin.get<UObject*>("ReturnValue") : nullptr;
     if (!g) return nullptr;
     Call make(g, "Generate Character");
-    // Faction (build 26568321): 1 is the plain arena fighter, whose gear follows Tier. 0 pins the tier to 0 in the Abyss's
-    // game mode, and 4 and 5 are the generator's special kits.
-    make.set<UClass*>("Actor Class", willie).set<uint8_t>("Nationality", 0).set<uint8_t>("Faction", zombie ? 0 : 1).set<uint8_t>("Tier", uint8_t(std::clamp(rank, 0, 7)))
+    // 0.6.1.5 has no Faction parameter: the kit follows Tier alone.
+    make.set<UClass*>("Actor Class", willie).set<uint8_t>("Nationality", 0).set<uint8_t>("Tier", uint8_t(std::clamp(rank, 0, 7)))
         .set<bool>("Is Mercenary", false).set<bool>("Ignore Budget", false);
     UObject* bot = nullptr;
     if (make.invoke()) {

@@ -18,18 +18,12 @@ constexpr uint8_t kMaxTries = 4;                    // and is given up after thi
 constexpr double kReassertMs = 2000.0;              // a hidden bone is checked still hidden this often (a rebuild resets it)
 constexpr const char* kPassTag = "Dismember Pass";  // Willie_BP.cpp:4452, the children the cut hides bones on as well
 constexpr const char* kHeadTwoTag = "Head 2";       // Willie_BP.cpp:4452: a head or neck cut no longer paints or hides this child
-// The physics-asset joint each loose joint (hsm_gore.h bit order) is. Break Arm/Leg and Snap Neck put it on the 'Broken'
-// constraint profile when a hit breaks the bone (Willie_BP.cpp:12135-12230, :28186; the elbows are joints of their own), and
-// a Skeletron's shoulder, knee or neck on its 'Skeletron' profile; Restore Bone puts each back on 'Motor'. Until build
-// 26737211 Dislocate Bone did so from strain as well; it is empty now.
-constexpr const char* kJointLoose[sync::kGoreJoints] = { "UserConstraint_10", "UserConstraint_14", "UserConstraint_0", "UserConstraint_18",
-                                                        "UserConstraint_7",  "UserConstraint_4",  "UserConstraint_11", "UserConstraint_15" };
-constexpr const char* kLooseProfile = "Broken";
-constexpr const char* kLooseProfileSkeletron = "Skeletron";
-// The joints a Skeletron's break puts on 'Skeletron' (the shoulders, knees and neck); its elbows and back stay on 'Broken'.
-constexpr bool kSkeletronJoint[sync::kGoreJoints] = { true, true, true, true, true, false, false, false };
-constexpr const char* kRestoreProfile = "Motor";
-constexpr const char* kJointName[sync::kGoreJoints] = { "arm R", "arm L", "leg R", "leg L", "neck", "spine", "elbow R", "elbow L" };
+// The bone each loose joint (hsm_gore.h bit order) is freed at: the child of its constraint, where the game looks the
+// constraints up (GetConstraintsFromBody, Willie_BP.cpp:8999 and its siblings in the 0.6.1.5 decompile). The elbows (0.7 only) are the lower arms.
+constexpr const char* kJointBone[8] = { "upperarm_r", "upperarm_l", "calf_r", "calf_l", "neck_02", "spine_04", "lowerarm_r", "lowerarm_l" };
+constexpr int32_t kMaxBoneConstraints = 16;         // a bone has a handful of constraints; more is a misread array
+static_assert(sync::kGoreJoints <= 8, "a bone per gore joint bit");
+constexpr const char* kJointName[8] = { "arm R", "arm L", "leg R", "leg L", "neck", "spine", "elbow R", "elbow L" };
 
 }  // namespace
 
@@ -145,7 +139,7 @@ void StandInGore::Reconcile(uint8_t entity, Entry& e, double nowMs) {
                             combat::SeverSpawnBone(part));
             } else if (o == Outcome::Nothing) {
                 r.did.gaveUp |= bit;
-                if (++n_.nothing <= kLogFirst) HSM_LOG("gore: e%u part %u: nothing to hide for it (the pelvis stays, a Skeletron is not cut)", entity, part);
+                if (++n_.nothing <= kLogFirst) HSM_LOG("gore: e%u part %u: nothing to hide for it (the pelvis stays)", entity, part);
             } else if (++r.tries[part] >= kMaxTries) {
                 r.did.gaveUp |= bit;
                 ++n_.failed;
@@ -158,20 +152,17 @@ void StandInGore::Reconcile(uint8_t entity, Entry& e, double nowMs) {
         for (unsigned joint = 0; joint < sync::kGoreJoints; ++joint) {
             const uint32_t bit = 1u << joint;
             if (!(joints & bit)) continue;
-            bool skeletron = false;
-            GetBool(w, "Skeletron", skeletron);
-            skeletron = skeletron && kSkeletronJoint[joint];
-            const int32_t made = Dislocate(w, joint, skeletron);
+            const int32_t made = Dislocate(w, joint, false);
             if (made > 0) {
                 r.did.freed |= bit;
-                if (++n_.dislocated <= kLogFirst) {
-                    HSM_LOG("gore: e%u %s loose: joint %s put on the %s profile", entity, kJointName[joint], kJointLoose[joint],
-                            skeletron ? kLooseProfileSkeletron : kLooseProfile);
-                }
+                if (++n_.dislocated <= kLogFirst)
+                    HSM_LOG("gore: e%u %s dislocated: %d constraint(s) at %s made breakable at 0", entity, kJointName[joint], made,
+                            kJointBone[joint]);
             } else if (++r.tries[sync::kGoreSeveredBits + joint] >= kMaxTries) {
                 r.did.jointsGaveUp |= bit;
                 ++n_.failed;
-                HSM_LOG("gore: e%u %s: gave up on the joint %s (no mesh or the call is missing)", entity, kJointName[joint], kJointLoose[joint]);
+                HSM_LOG("gore: e%u %s: gave up freeing the joint at %s (%s)", entity, kJointName[joint], kJointBone[joint],
+                        made == 0 ? "no live constraint on that bone" : "no mesh or no constraint calls");
             } else {
                 r.retryAtMs = nowMs + kRetryMs;
             }
@@ -189,8 +180,6 @@ void StandInGore::Reconcile(uint8_t entity, Entry& e, double nowMs) {
 // take its bone visibility, but the game does not rely on that and neither does this). Repeating it is harmless.
 StandInGore::Outcome StandInGore::ShowSeverFallback(UObject* willie, uint8_t part) {
     if (part >= sync::kGoreSeveredBits || sync::kGoreFallbackRoot[part] < 0) return Outcome::Nothing;
-    bool skeletron = false;
-    if (GetBool(willie, "Skeletron", skeletron) && skeletron) return Outcome::Nothing;   // Willie_BP.cpp:4417: the game does not cut a Skeletron
     const char* bone = combat::SeverSpawnBone(part);
     UObject* mesh = adapter_ ? adapter_->Mesh(willie) : nullptr;
     if (!bone || !mesh) return Outcome::Failed;
@@ -206,40 +195,46 @@ StandInGore::Outcome StandInGore::ShowSeverFallback(UObject* willie, uint8_t par
     return Outcome::Done;
 }
 
-// Break Arm/Leg, Snap Neck (Willie_BP.cpp:12135-12230, :28186): the joint goes on the 'Broken' constraint profile
-// ('Skeletron' for a Skeletron's shoulder, knee or neck), which Restore Bone later puts back to 'Motor'. 1 when the call went through, -1 when it or the mesh is missing.
-int32_t StandInGore::Dislocate(UObject* willie, unsigned joint, bool skeletron) {
+// Willie_BP.cpp:8998-9012 (and the same for the other joints): GetConstraintsFromBody(bone, true, false, false), then
+// SetLinearBreakable(accessor, true, 0) and SetAngularBreakable(accessor, true, 0) for each. The constraints made
+// breakable, 0 when the bone has no live one, -1 when a call or the mesh is missing.
+int32_t StandInGore::Dislocate(UObject* willie, unsigned joint, bool /*skeletron: 0.6.1.5 has no Skeletron; the header still declares it*/) {
     UObject* mesh = adapter_ && joint < sync::kGoreJoints ? adapter_->Mesh(willie) : nullptr;
-    if (!mesh) return -1;
-    return Call(mesh, "SetConstraintProfile")
-                   .setName("JointName", NameOf(kJointLoose[joint]))
-                   .setName("ProfileName", NameOf(skeletron ? kLooseProfileSkeletron : kLooseProfile))
-                   .set<bool>("bDefaultIfNotFound", false)
-                   .invoke()
-               ? 1
-               : -1;
+    UObject* constraintLib = nullptr;   // ConstraintInstanceBlueprintLibrary's default object
+    if (UClass* lib = FindClass("ConstraintInstanceBlueprintLibrary")) constraintLib = DefaultObject(lib);
+    if (!mesh || !constraintLib) return -1;
+    Call get(mesh, "GetConstraintsFromBody");
+    Call linear(constraintLib, "SetLinearBreakable");
+    Call angular(constraintLib, "SetAngularBreakable");
+    FProperty* outProp = get.valid() ? FindProperty(get.function(), "OutConstraints") : nullptr;
+    FProperty* accessor = linear.valid() ? FindProperty(linear.function(), "Accessor") : nullptr;
+    const int32_t stride = accessor ? PropertySize(accessor) : 0;
+    if (!outProp || stride <= 0 || !angular.valid()) return -1;
+    get.setName("BodyName", NameOf(kJointBone[joint]))
+        .set<bool>("bParentConstraints", true)
+        .set<bool>("bChildConstraints", false)
+        .set<bool>("bIncludesTerminated", false);
+    if (!get.invoke()) return -1;
+    void* out = get.paramPtr("OutConstraints");
+    const FByteArray* arr = static_cast<const FByteArray*>(out);
+    int32_t made = 0;
+    if (arr->data && arr->num > 0 && arr->num <= kMaxBoneConstraints) {
+        for (int32_t i = 0; i < arr->num; ++i) {
+            const uint8_t* item = arr->data + size_t(i) * size_t(stride);
+            Call(constraintLib, "SetLinearBreakable").setFrom("Accessor", item).set<bool>("bLinearBreakable", true)
+                .setReal("LinearBreakThreshold", 0.0).invoke();
+            Call(constraintLib, "SetAngularBreakable").setFrom("Accessor", item).set<bool>("bAngularBreakable", true)
+                .setReal("AngularBreakThreshold", 0.0).invoke();
+            ++made;
+        }
+    }
+    ClearPropertyValue(outProp, out);               // the engine filled the array: its own ClearValue releases it
+    return made;
 }
 
-// The owner's joint healed (Restore Bone, Willie_BP.cpp:6890-6990). The game puts the joint's constraint profile back to 'Motor'
-// (SetConstraintProfile) and clears the flags; so does this, on the joint the physics asset names, which undoes Dislocate.
-// The record forgets the joint as freed, so a dislocation after the heal frees it again.
+// Nothing to undo (see the header): the record keeps the joint as freed, so a flip back to dislocated is not freed again.
 void StandInGore::Relocate(uint8_t entity, unsigned joint) {
-    if (joint >= sync::kGoreJoints) return;
-    Entry& e = entries_[entity];
-    UObject* willie = env_.standInActor ? env_.standInActor(entity) : nullptr;
-    UObject* mesh = willie && adapter_ ? adapter_->Mesh(willie) : nullptr;
-    const uint32_t bit = 1u << joint;
-    int restored = 0;
-    if (mesh && e.rec.willie == willie && (e.rec.did.freed & bit)) {
-        if (Call(mesh, "SetConstraintProfile").setName("JointName", NameOf(kJointLoose[joint])).setName("ProfileName", NameOf(kRestoreProfile))
-                    .set<bool>("bDefaultIfNotFound", false).invoke())
-            ++restored;
-        e.rec.did.freed &= ~bit;
-        e.rec.did.jointsGaveUp &= ~bit;
-        e.rec.tries[sync::kGoreSeveredBits + joint] = 0;
-    }
-    if (++n_.relocated <= kLogFirst)
-        HSM_LOG("gore: e%u %s no longer loose (%d joint profile(s) put back to %s)", entity, kJointName[joint], restored, kRestoreProfile);
+    if (++n_.relocated <= kLogFirst) HSM_LOG("gore: e%u %s no longer dislocated (the freed joint stays freed)", entity, kJointName[joint]);
 }
 
 void StandInGore::Reassert(UObject* willie, uint32_t parts) {

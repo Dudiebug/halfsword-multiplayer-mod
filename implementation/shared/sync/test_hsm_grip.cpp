@@ -175,6 +175,17 @@ static SeatInput In(uint8_t grip, bool off, bool alt, bool mord, bool search) {
     return in;
 }
 static void TestSeatForBuild() {
+    if constexpr (hsm::kGameLine == hsm::GameLine::V0615) {
+        // Half Sword 0.6.1.5: the earlier rule (SeatFor) for every input.
+        for (unsigned g = 0; g < 32; ++g)
+            for (int bits = 0; bits < 16; ++bits) {
+                const SeatInput in = In(uint8_t(g), bits & 1, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0);
+                const GripSeat a = SeatForBuild(in), b = SeatFor(in.gripR, in.offhand, in.alt, in.mordhau, in.reverse, in.reverseType, in.master);
+                CHECK(a.point == b.point && a.flip == b.flip);
+            }
+        CHECK(SeatForBuild(In(3, false, false, false, false)).point == SeatPoint::Alt);   // grip 3 at the alt point, as before 0.7
+        return;
+    }
     CHECK(SeatForBuild(In(3, false, false, false, false)).point == SeatPoint::LeftDefault);   // not the alt point
     CHECK(SeatForBuild(In(3, true, false, false, false)).point == SeatPoint::LeftDefault);
     CHECK(SeatForBuild(In(3, false, true, false, false)).point == SeatPoint::Alt);           // the alt grip wins

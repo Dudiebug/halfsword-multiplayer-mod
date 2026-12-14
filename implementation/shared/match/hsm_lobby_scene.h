@@ -1310,12 +1310,15 @@ inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
         b.selected = IsBrawl(c) && !l.progression; b.enabled = l.host; b.brawl = true;
         s.modes.push_back(b);
     }
+    // A game without the Crypts map (Half Sword 0.6.1.5, hsm_maps.h) shows none of the four Crypts cards; they stay in the
+    // list so the card order and groups are the same on both lines.
+    const bool cryptsMap = CryptsMapIndex() < MapCount();
     {                                                // CRYPTS: picks the Crypts map (and Crypt Royale on it); on the map the two modes below take its place
         ModeCard k;
         k.format = kCryptsDefaultBattle;
         k.name = "CRYPTS";
         k.description = kCryptsBlurb;
-        k.enabled = l.host; k.crypts = true; k.shown = !IsCrypts(c) || l.progression;
+        k.enabled = l.host; k.crypts = true; k.shown = cryptsMap && (!IsCrypts(c) || l.progression);
         s.modes.push_back(k);
     }
     {
@@ -1330,14 +1333,14 @@ inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
         r.format = IsCrypts(c) ? f : kCryptsDefaultBattle;
         r.name = "CRYPT ROYALE";
         r.description = kCryptRoyaleBlurb;
-        r.selected = IsCryptRoyale(c) && !l.progression; r.enabled = l.host; r.crypts = true; r.shown = IsCrypts(c) && !l.progression;
+        r.selected = IsCryptRoyale(c) && !l.progression; r.enabled = l.host; r.crypts = true; r.shown = cryptsMap && IsCrypts(c) && !l.progression;
         s.modes.push_back(r);
         ModeCard g;
         g.format = r.format;
         g.name = "GRAVE ROBBERS";
         g.description = kGraveRobbersBlurb;
         g.selected = IsGraveRobbers(c) && !c.coopCrypts && !l.progression; g.enabled = l.host; g.crypts = true; g.graveRobbers = true;
-        g.shown = IsCrypts(c) && !l.progression && g_cryptsCoopOffered;   // hidden by [mod] crypts_coop=0
+        g.shown = cryptsMap && IsCrypts(c) && !l.progression && g_cryptsCoopOffered;   // hidden by [mod] crypts_coop=0
         s.modes.push_back(g);
     }
     {                                                // Co-op Crypts: a mode of its own, on every map (picking it enters the Crypts map)
@@ -1346,7 +1349,7 @@ inline LobbyScene BuildLobbyScene(const LobbyLocal& l) {
         k.name = "CRYPTS (CO-OP)";
         k.description = kCoopCryptsBlurb;
         k.selected = IsCoopCrypts(c) && !l.progression; k.enabled = l.host; k.crypts = true; k.graveRobbers = true; k.coopCrypts = true;
-        k.shown = g_cryptsCoopOffered;                // hidden by [mod] crypts_coop=0
+        k.shown = cryptsMap && g_cryptsCoopOffered;    // hidden by [mod] crypts_coop=0
         s.modes.push_back(k);
     }
     for (size_t i = 0; i < s.modes.size(); ++i) { s.modes[i].group = ModeGroupAt(i); s.modes[i].section = ModeSectionAt(i); }

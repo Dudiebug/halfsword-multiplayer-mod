@@ -6,6 +6,7 @@
 // empty, or holds the weapon only through the offhand constraint (the left hand of a two-handed grip never has a Weapon L,
 // so the pose says L grip 0 for a moment), while the stand-in's hand does hold something.
 #pragma once
+#include "session/hsm_game_line.h"
 #include <cstdint>
 
 namespace hsm::sync {
@@ -73,9 +74,10 @@ struct SeatInput {
 // default point; else the default point. SeatFor is the earlier rule (grip 3 at the alt point, the reach ignored).
 // With the hands switched the game places the weapon by Grip L Hand Off Hand (:25868); the rig seats it at the point and
 // lets the hand switch's slide (ApplySwitch, made again with the new joint) move it there, so that is not part of this.
+// Half Sword 0.6.1.5 picks as SeatFor does (kGameLine), whatever standin_seat_points says.
 constexpr GripSeat SeatForBuild(const SeatInput& in) {
     GripSeat s = SeatFor(in.gripR, in.offhand, in.alt, in.mordhau, in.reverse, in.reverseType, in.master);
-    if (in.mordhau) return s;
+    if (kGameLine == GameLine::V0615 || in.mordhau) return s;
     const bool oneHandLong = (in.gripR == 13 || in.gripR == 14 || in.gripR == 16) && !in.offSearching && !in.offhand;
     s.point = (in.alt || oneHandLong) ? SeatPoint::Alt : in.gripR == 3 ? SeatPoint::LeftDefault : SeatPoint::Default;
     return s;

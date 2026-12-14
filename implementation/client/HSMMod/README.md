@@ -7,8 +7,8 @@ their own loadout. Delete the DLL to
 return to vanilla. (Earlier builds used `xinput1_4.dll`, which the game only loads on its first controller poll, so
 the mod never started on PCs without a gamepad; delete any old copy.)
 
-Supported build: the current Steam build. The build it was last checked on is the newest `tools/game_build_<N>.json`
-(exe key `0xA54B1DAD09712000`, CL-2980, shared by every Steam build since 26568321). On an exe it has not seen, the mod
+Supported build: Half Sword 0.6.1.5, Steam build 24185754 (`tools/game_build_24185754.json`, exe key `0x8EFA122909712000`,
+CL-2705). The 0.7.0.x beta has its own mod line on `channel/0.7` (docs/CHANNEL_0_7.md). On an exe it has not seen, the mod
 checks the game's code first, and logs "staying vanilla" and does nothing only if something it needs is missing
 (`ue/engine.cpp`). On a newer build it checks the game names it uses, and the multiplayer page says if the update changed
 any (`gameplay/game_check.cpp`). On an older Steam build the multiplayer page says to update the game in Steam, and

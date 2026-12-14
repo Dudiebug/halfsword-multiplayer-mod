@@ -13,7 +13,7 @@ static size_t IndexOf(const MapInfo* m) { return m ? size_t(m - &kMaps[0]) : Map
 static size_t IndexOfName(const char* name) { return IndexOf(FindMap(name)); }
 
 static void TestCatalog() {
-    CHECK(MapCount() == 13);
+    CHECK(MapCount() == (kGameLine == GameLine::V07 ? 13 : 12));   // 0.6.1.5 has no Crypts map
     std::set<std::string> paths, shorts;
     for (size_t i = 0; i < MapCount(); ++i) {
         const MapInfo& m = MapAt(i);
@@ -177,7 +177,8 @@ static void TestCryptsMap() {
         CHECK(MapAllowsMatch(m, Format::LastManStanding, Gear::Crypts) && MapAllowsMatch(m, Format::PlayersVsBots, Gear::Crypts));
         CHECK(!MapAllowsMatch(m, Format::LastManStanding, Gear::Own) && !MapAllowsMatch(m, Format::Zombies, Gear::Crypts));
     }
-    CHECK(cryptsMaps == 1 && CryptsMapIndex() < MapCount() && kMaps[CryptsMapIndex()].crypts);
+    if constexpr (kGameLine == GameLine::V07) CHECK(cryptsMaps == 1 && CryptsMapIndex() < MapCount() && kMaps[CryptsMapIndex()].crypts);
+    else CHECK(cryptsMaps == 0 && CryptsMapIndex() == MapCount() && !FindMap("Map_Procedural_Block_Test_Main"));
     CHECK(!FindMap("Map_Procedural_Block_Test_Main#Purgatory") && !FindMap("Map_Procedural_Block_Test_Main#Catacombs") && !FindMap("Map_Procedural_Block_Test_Main#Kitchen"));
     for (const char* gone : {"Purgatory", "Boss Hall", "Descent", "Catacombs"})
         for (const MapInfo& m : kMaps) CHECK(std::string(m.display) != gone);

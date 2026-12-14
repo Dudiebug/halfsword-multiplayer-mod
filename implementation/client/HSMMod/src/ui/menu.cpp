@@ -1924,7 +1924,9 @@ void UpdatePanel(Session& session) {
     // The CLASSES tab and YOUR CLASS follow the Classes row (On or Unrestricted, with any Mods allowed preset).
     local.myClass = LobbyClassName(lobby.ClassesModeHere(), session.ClassesOff() ? std::string(kHseClassName) : session.ClassLabel(session.ClassName()));
     local.classBudget = ClassBudgetApplies(lobby.ClassesModeHere());
-    const LobbyScene scene = BuildLobbyScene(local);
+    LobbyScene scene = BuildLobbyScene(local);
+    // Half Sword 0.6.1.5 has no weapon mass fields, so this line shows no Weapon weight row (damage_pin.cpp).
+    std::erase_if(scene.settings, [](const auto& r) { return r.id == LobbyRow::WeaponWeight; });
     // Each shown row joins the listing it came from (the filters and the sort reorder them).
     const auto& list = lobby.listings();
     for (size_t i = 0; i < g.rowLobbies.size(); ++i) {

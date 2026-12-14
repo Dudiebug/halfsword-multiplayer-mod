@@ -28,13 +28,11 @@ static void TestOtherLevelsAreNot() {
 
 // The stock pak: only the procedural block test maps are solo, and every one of those is.
 static void TestStockMaps() {
-    int solo = 0;
     for (const char* p : kStockMapPaths) {
         const bool procedural = std::strstr(p, "ProceduralBlocksTest") != nullptr;
         CHECK(IsSoloLevel(p) == procedural);
-        solo += IsSoloLevel(p);
     }
-    CHECK(solo > 0);
+    // The stock list is generated per build: 0.7.0.x's pak has the procedural block maps, 0.6.1.5's has none.
 }
 
 // A Crypts gather (#3199) opens the dungeon's main map on purpose, and only that one, only while its run is opening.
@@ -51,7 +49,9 @@ static void TestGatherRun() {
     }
     int opened = 0;
     for (const char* p : kStockMapPaths) opened += SoloLevelAllowed(p, true) && IsSoloLevel(p);
-    CHECK(opened == 1);                                                                   // one stock solo map opens for a gather
+    int procedural = 0;
+    for (const char* p : kStockMapPaths) procedural += std::strstr(p, "ProceduralBlocksTest") != nullptr;
+    CHECK(opened == (procedural > 0 ? 1 : 0));                                            // one stock solo map opens for a gather
 }
 
 // The bare Crypts level is both things now: Crypt Royale Apart opens it as each machine's own run, and Grave Robbers (or a Together

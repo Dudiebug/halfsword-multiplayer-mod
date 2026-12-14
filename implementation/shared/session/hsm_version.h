@@ -16,9 +16,13 @@ namespace hsm {
 // number, then that number's full release) or the older -preN. pre == 0 is the full release, which is newer than every
 // beta of the same number (0.8.1-beta1 < 0.8.1-beta2 < 0.8.1 < 0.8.2-beta1). -betaN and -preN with the same N are the
 // same step (0.8.1-pre1 was published as 0.8.1-beta1): the label is only kept for FormatVersion.
+// A trailing -hs07 marks the build for Half Sword 0.7.0.x (channel/0.7, docs/CHANNEL_0_7.md): 0.9.3-hs07 and
+// 0.9.3-beta1-hs07 are the channel's builds of 0.9.3 and 0.9.3-beta1. The channel does not change the order; the update
+// check keeps the two channels apart (NewestOffer).
 struct Version {
     int major = 0, minor = 0, patch = 0, pre = 0;
     bool beta = false;   // tagged -betaN, not -preN
+    bool hs07 = false;   // tagged ...-hs07: the 0.7.0.x channel
     bool prerelease() const { return pre > 0; }
 };
 
@@ -32,7 +36,8 @@ inline int CompareVersion(const Version& a, const Version& b) {
 
 inline std::string FormatVersion(const Version& v) {
     std::string s = std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.patch);
-    return v.pre ? s + (v.beta ? "-beta" : "-pre") + std::to_string(v.pre) : s;
+    if (v.pre) s += (v.beta ? "-beta" : "-pre") + std::to_string(v.pre);
+    return v.hs07 ? s + "-hs07" : s;
 }
 
 namespace version_detail {
@@ -49,8 +54,8 @@ inline bool Number(const std::string& s, size_t& i, int& out) {
 }
 }  // namespace version_detail
 
-// The whole string: an optional "v", MAJOR.MINOR.PATCH, an optional "-betaN" or "-preN" (N >= 1). Anything else (-rc1,
-// _beta1, a fourth number, trailing text) does not parse.
+// The whole string: an optional "v", MAJOR.MINOR.PATCH, an optional "-betaN" or "-preN" (N >= 1), an optional "-hs07".
+// Anything else (-rc1, _beta1, a fourth number, -hs07 before the beta, other trailing text) does not parse.
 inline std::optional<Version> ParseVersion(const std::string& s) {
     using version_detail::Number;
     size_t i = !s.empty() && s[0] == 'v' ? 1 : 0;
@@ -58,11 +63,13 @@ inline std::optional<Version> ParseVersion(const std::string& s) {
     if (!Number(s, i, v.major) || i >= s.size() || s[i++] != '.') return std::nullopt;
     if (!Number(s, i, v.minor) || i >= s.size() || s[i++] != '.') return std::nullopt;
     if (!Number(s, i, v.patch)) return std::nullopt;
-    if (i == s.size()) return v;
+    size_t end = s.size();
+    if (end - i >= 5 && s.compare(end - 5, 5, "-hs07") == 0) { v.hs07 = true; end -= 5; }
+    if (i == end) return v;
     if (s.compare(i, 5, "-beta") == 0) { v.beta = true; i += 5; }
     else if (s.compare(i, 4, "-pre") == 0) i += 4;
     else return std::nullopt;
-    if (!Number(s, i, v.pre) || v.pre < 1 || i != s.size()) return std::nullopt;
+    if (!Number(s, i, v.pre) || v.pre < 1 || i != end) return std::nullopt;
     return v;
 }
 
@@ -259,13 +266,14 @@ struct UpdateOffer {
 };
 
 // The newest release newer than `running`, or nothing. Drafts are never offered; a prerelease (flagged, or tagged
-// -betaN or -preN) only to a player who is on one. Tags that do not parse are ignored.
+// -betaN or -preN) only to a player who is on one; a -hs07 release only to a player on the 0.7 channel, and a plain one
+// only to a player on the main line (each is for another game). Tags that do not parse are ignored.
 inline std::optional<UpdateOffer> NewestOffer(const std::vector<ReleaseInfo>& releases, const Version& running) {
     std::optional<UpdateOffer> best;
     for (const ReleaseInfo& r : releases) {
         if (r.draft) continue;
         std::optional<Version> v = ParseVersion(r.tag);
-        if (!v) continue;
+        if (!v || v->hs07 != running.hs07) continue;
         if ((r.prerelease || v->prerelease()) && !running.prerelease()) continue;
         if (CompareVersion(*v, running) <= 0) continue;
         if (!best || CompareVersion(*v, best->version) > 0) best = UpdateOffer{*v, r.tag, r.url, r.assets};

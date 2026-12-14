@@ -39,7 +39,7 @@ static void TestRows() {
     CHECK(d.size() == MapCount());
     for (size_t i = 0; i < d.size(); ++i) CHECK(d[i].index == i);
     CHECK(Shown(d) == 8);                                               // Duel is the Last man standing card with two players (0.9.0): its maps; the Crypts map is the Crypts modes'
-    CHECK(!d[Idx("Crypts")].shown);
+    if (CryptsMapIndex() < MapCount()) CHECK(!d[Idx("Crypts")].shown);   // 0.7.0.x only (hsm_maps.h)
     CHECK(!d[Idx("Tavern")].shown && !d[Idx("Smithery")].shown && !d[Idx("Abyss")].shown);
     CHECK(Selected(d) == 1 && d[Idx("Yard")].selected);
     CHECK(d[Idx("Yard")].label == "> Yard <");
@@ -50,7 +50,7 @@ static void TestRows() {
 
     std::vector<MapRow> f = MapRows(Format::FreeForAll, "/Game/Maps/Map_Hub_Tavern_Frank");
     CHECK(Shown(f) == 8);                                              // the pickable arenas, Forest too; the Abyss is for Zombies and Infection
-    CHECK(!f[Idx("Crypts")].shown);
+    if (CryptsMapIndex() < MapCount()) CHECK(!f[Idx("Crypts")].shown);   // 0.7.0.x only (hsm_maps.h)
     CHECK(Selected(f) == 1 && f[Idx("Alley")].selected && f[Idx("Alley")].label == "> Alley <");
     CHECK(!f[Idx("Tavern")].shown && !f[Idx("Cutting")].shown && !f[Idx("Abyss")].shown);
 
@@ -70,7 +70,8 @@ static void TestBattleMap() {
     CHECK(BattleMapFor(Format::Duel, "/Game/Maps/Map_Hub_Tavern_Frank") == abyss);   // known, not pickable: the default
     const std::string smithery = "/Game/Maps/Workshop_Smithery_Map";                       // allowed for the format, still not pickable
     CHECK(BattleMapFor(Format::LastManStanding, smithery) == abyss);
-    CHECK(BattleMapFor(Format::LastManStanding, kMaps[CryptsMapIndex()].path) == abyss);   // the Crypts map is never where the fight is
+    if (CryptsMapIndex() < MapCount())   // the Crypts map is never where the fight is (0.7.0.x only: hsm_maps.h)
+        CHECK(BattleMapFor(Format::LastManStanding, kMaps[CryptsMapIndex()].path) == abyss);
     // The gearless helpers are the Own-gear ones.
     for (size_t i = 0; i < MapCount(); ++i) CHECK(NextMap(i, Format::Duel) == NextMap(i, Format::Duel, Gear::Own));
     CHECK(EffectiveMap(Format::Zombies, yard) == EffectiveMap(Format::Zombies, Gear::Own, yard));
@@ -90,7 +91,8 @@ static void TestRematchMap() {
     CHECK(RematchBattleMap(Format::Tournament, abyss, pit) == MapAt(CryptsDefaultMap(Format::Tournament)).path);   // as START: arenas only
     CHECK(RematchBattleMap(Format::LastManStanding, "", pit) == pit);         // no pick: the last battle's map
     CHECK(RematchBattleMap(Format::Duel, "/Game/Mods/Arena/Map_Custom", pit) == pit);   // a modded pick
-    CHECK(RematchBattleMap(Format::Duel, kMaps[CryptsMapIndex()].path, pit) == abyss);   // the Crypts map is no fight map: the default
+    if (CryptsMapIndex() < MapCount())   // the Crypts map is no fight map: the default (0.7.0.x only)
+        CHECK(RematchBattleMap(Format::Duel, kMaps[CryptsMapIndex()].path, pit) == abyss);
 }
 
 int main() {

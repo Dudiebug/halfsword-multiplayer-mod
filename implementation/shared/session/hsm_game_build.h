@@ -14,9 +14,32 @@
 #include <string>
 #include <string_view>
 
+#include "session/hsm_game_line.h"
+
 namespace hsm {
 
-constexpr int kVerifiedSteamBuild = 26820056;
+// One verified build per game line (hsm_game_line.h): 24185754 is Half Sword 0.6.1.5 (Steam's default branch),
+// 26820056 is 0.7.0.4 (the open beta branch). tools/game_watch.py moves the line of the branch it watches.
+constexpr int kVerifiedSteamBuild0615 = 24185754;
+constexpr int kVerifiedSteamBuild07 = 26820056;
+constexpr int kVerifiedSteamBuild = kGameLine == GameLine::V0615 ? kVerifiedSteamBuild0615 : kVerifiedSteamBuild07;
+
+// The exe key (PE TimeDateStamp << 32 | SizeOfImage, ue/engine.cpp) of each line's game. Both exes hold every native
+// address at the same place, so the engine's address scan passes on the other line's exe too; the engine refuses it by
+// key instead, because the other game's content names do not fit this build (docs/CHANNEL_0_7.md).
+constexpr unsigned long long kExeKey0615 = 0x8EFA122909712000ull;
+constexpr unsigned long long kExeKey07 = 0xA54B1DAD09712000ull;
+constexpr bool OtherLineExe(unsigned long long key) {
+    return key == (kGameLine == GameLine::V0615 ? kExeKey07 : kExeKey0615);
+}
+// The log line for that exe: which game it is and which HSMMod build it needs.
+inline std::string OtherLineExeMessage() {
+    return kGameLine == GameLine::V0615
+        ? "this is Half Sword 0.7.0.x (Steam's beta branch); this HSMMod is for 0.6.1.5 (the default branch). Switch Half "
+          "Sword back to the default branch in Steam, or use HSMMod 0.9.1 (or a later release whose version ends in -hs07)"
+        : "this is Half Sword 0.6.1.5 (Steam's default branch); this HSMMod (-hs07) is for 0.7.0.x (the beta branch). "
+          "Use the HSMMod release without -hs07, or switch Half Sword to the beta branch in Steam";
+}
 
 enum class SteamBuildCheck : unsigned char { Unknown, Verified, Older, Newer };
 

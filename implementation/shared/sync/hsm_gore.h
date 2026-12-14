@@ -22,6 +22,7 @@
 // only when a seen bit clears) follow Cyrex0/HalfSword-MP mods/HSMPAvatars/Scripts/body_injury.lua (omit, select_mask),
 // Copyright (c) 2026 Cyrex0 and the HalfSword-MP contributors, MIT (see THIRD_PARTY_NOTICES.md).
 #pragma once
+#include "session/hsm_game_line.h"   // a leaf header with no includes of its own
 #include "sync/hsm_pose.h"
 #include <cstdint>
 
@@ -29,7 +30,9 @@ namespace hsm::sync {
 
 constexpr uint32_t kGoreSeveredBits = 15;                              // mirrors hsm::kCombatPartBits
 constexpr uint32_t kGoreSeveredMask = (1u << kGoreSeveredBits) - 1u;
-constexpr uint32_t kGoreJoints = 8;
+// Half Sword 0.6.1.5 (build 24185754) has only the first six: its broken arms, legs, back and snapped neck put no joint on a
+// loose profile, and a dislocation tears the joint (Willie_BP.cpp:1250-1255, the *_Dislocated fields). kGameLine picks.
+constexpr uint32_t kGoreJoints = kGameLine == GameLine::V0615 ? 6 : 8;
 constexpr uint32_t kGoreJointMask = (1u << kGoreJoints) - 1u;
 
 // A severed part's cosmetic fallback (hide + physics-inert, standin_gore.cpp) fires this long after the

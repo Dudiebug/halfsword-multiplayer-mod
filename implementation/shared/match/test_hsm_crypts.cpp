@@ -107,6 +107,7 @@ static void TestRegear() {
 // The maps: the Crypts modes are played on the Crypts map and nowhere else, every other mode is refused it, and the fight after a
 // Crypt Royale run is on the Fight map (the Abyss for the formats that take large levels; Duel and Tournament stay in the arenas).
 static void TestMaps() {
+    if (CryptsMapIndex() == MapCount()) return;   // Half Sword 0.6.1.5 has no Crypts map (hsm_maps.h)
     const size_t abyss = MapIndex("Abyss"), alley = MapIndex("Alley"), tavern = MapIndex("Tavern"), crypts = CryptsMapIndex();
     CHECK(abyss < MapCount() && alley < MapCount() && tavern < MapCount() && crypts < MapCount() && kMaps[abyss].abyss && kMaps[crypts].crypts);
     for (uint8_t i = 0; i < kFormatCount; ++i) {

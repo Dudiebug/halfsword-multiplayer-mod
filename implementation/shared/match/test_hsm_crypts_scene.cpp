@@ -399,16 +399,37 @@ static void TestFightMap() {
     CHECK(StepSetting(Crypts(), LobbyRow::FightMap, 1).format == Crypts().format);
 }
 
+// A game without the Crypts map (Half Sword 0.6.1.5, hsm_maps.h): none of the four Crypts cards is on the page, for
+// the host or a guest, whatever the config holds (an old save may still name the Crypts), and the map list has no Crypts.
+static void TestNoCryptsMap() {
+    const bool coopWas = g_cryptsCoopOffered;
+    for (bool coop : {false, true})
+    for (bool host : {true, false})
+        for (const MatchConfig& c : {MatchConfig{}, Crypts()}) {
+            g_cryptsCoopOffered = coop;                 // with co-op offered as well, no Crypts card shows
+            const LobbyScene s = BuildLobbyScene(InLobby(host, c));
+            int crypts = 0, shown = 0;
+            for (const ModeCard& m : s.modes) { crypts += m.crypts; shown += m.crypts && m.shown; }
+            CHECK(crypts == 4 && shown == 0);
+            for (const MapCard& m : s.maps) CHECK(m.name != "Crypts");
+        }
+    g_cryptsCoopOffered = coopWas;
+}
+
 int main() {
-    TestCoopCrypts(); TestCoopCryptsOff();
-    TestCard();
-    TestSelect();
-    TestRows();
-    TestSettings();
-    TestGraveRobbers();
-    TestNotReady();
-    TestMapsAndSummary();
-    TestFightMap();
+    if (CryptsMapIndex() == MapCount()) {
+        TestNoCryptsMap();
+    } else {
+        TestCoopCrypts(); TestCoopCryptsOff();
+        TestCard();
+        TestSelect();
+        TestRows();
+        TestSettings();
+        TestGraveRobbers();
+        TestNotReady();
+        TestMapsAndSummary();
+        TestFightMap();
+    }
     if (g_fail) { std::printf("test_hsm_crypts_scene: %d failure(s)\n", g_fail); return 1; }
     std::printf("test_hsm_crypts_scene: ok\n");
     return 0;

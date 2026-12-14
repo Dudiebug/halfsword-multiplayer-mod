@@ -1,5 +1,6 @@
 #include "gameplay/fx_sync.h"
 #include "combat/hsm_paintgate.h"
+#include "combat/hsm_ue_map.h"
 #include "match/hsm_bite.h"
 #include "match/hsm_strip.h"
 #include "log.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <unordered_map>
 
 namespace hsm::game {
@@ -77,19 +79,22 @@ bool Flag(UObject* willie, const char* name) {
     bool v = false;
     return GetBool(willie, name, v) && v;
 }
+// Live entries of a UE 5.4 TMap property (80 bytes: TSparseArray Data { ptr, Num at +8 } and NumFreeIndices at +52, SparseArray.h /
+// Set.h; the layout hsm_ue_map.h reads). 0 when the property is missing or does not have that size.
+int MapCount(UObject* obj, const char* name) {
+    const FProperty* p = obj ? FindProperty(ClassOf(obj), name) : nullptr;
+    if (!p || PropertySize(p) != int32_t(combat::kUeMapSize)) return 0;
+    const uint8_t* map = static_cast<const uint8_t*>(FieldPtr(obj, name));
+    if (!map) return 0;   // inside the live object, at the size checked above
+    int32_t num, freed;
+    std::memcpy(&num, map + 8, sizeof num);
+    std::memcpy(&freed, map + 52, sizeof freed);
+    return num >= freed && num - freed <= 4096 ? num - freed : 0;
+}
 // Box Vertex Paint's four busy flags on a fighter (Willie_BP.cpp:2206, build 26568321; combat::BoxVertexPaintBusy).
 bool PaintFlagsBusy(UObject* willie) {
     return combat::BoxVertexPaintBusy(Flag(willie, "Dismemberment In Process"), Flag(willie, "Armor Swap In Process"),
                                       Flag(willie, "Setup Armor in Process"), Flag(willie, "Hat Not Removable 2"));
-}
-// Block Undress Slots (Willie_BP.cpp:1395; filled by a dismember, 4366-4397): Strip Armor From Bone skips a slot in it.
-bool UndressBlocked(UObject* willie, uint8_t slot) {
-    const FObjArray* a = Field<FObjArray>(willie, "Block Undress Slots");   // a TArray<uint8>: read as bytes
-    if (!a || !a->data || a->num <= 0 || a->num > 64) return false;
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(a->data);
-    for (int32_t i = 0; i < a->num; ++i)
-        if (bytes[i] == slot) return true;
-    return false;
 }
 
 const char* KindName(FxKind k) {
@@ -158,8 +163,8 @@ bool FxSync::Start(Adapter& adapter, StandIns& standIns, Env env) {
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Spawn Blood", [this](ScriptCall& c) { OnSpawnBlood(c); });
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Box Vertex Paint", {}, [this](ScriptCall& c) { OnBoxVertexPaint(c); });
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Helmet Muffle Voice", [this](ScriptCall& c) { OnVoice(c); });
-    n += ObserveScript(kHookOwner, "Willie_BP_C", "Equip Armor", [this](ScriptCall& c) { BeforeEquipArmor(c); },
-                       [this](ScriptCall& c) { OnEquipArmor(c); });   // was Pick Up Armor before build 26568321 (Willie_BP.cpp:4623)
+    n += ObserveScript(kHookOwner, "Willie_BP_C", "Pick Up Armor", [this](ScriptCall& c) { BeforeEquipArmor(c); },
+                       [this](ScriptCall& c) { OnEquipArmor(c); });   // Willie_BP.cpp:4990 (build 24185754); Equip Armor is the 0.7 name
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Remove Armor", {}, [this](ScriptCall& c) { OnRemoveArmor(c); });
     n += HookScript(kHookOwner, "Willie_BP_C", "Remove Armor", [this](ScriptCall& c) { return StripKeepsArmor(c); });   // the Stripping row Off
     const int bite = HookScript(kHookOwner, "BP_Constraint_Bite_C", "ReceiveBeginPlay", [this](ScriptCall& c) { return StopBite(c); });   // the Biting row Off
@@ -233,8 +238,7 @@ void FxSync::OnSpawnBlood(ScriptCall& c) {
     if (!entity || Flag(self, "Is Zombie?")) return;
     bool skipCheck = false;
     c.getBool("Skip Check", skipCheck);
-    const FObjArray* emitters = Field<FObjArray>(self, "Attached Blood Emitters");   // a TArray: the count is all that is read
-    const int attached = emitters ? emitters->num : 0;
+    const int attached = MapCount(self, "Attached Blood Emitters");   // a Map in 0.6.1.5 (Willie_BP.cpp:559): the count is all that is read
     if (!combat::SendSpawnBlood(attached, skipCheck)) {
         if (n_.bloodGated++ < kLogFirst)
             HSM_LOG("fx: Spawn Blood on my e%u not sent: %s (%d Attached Blood Emitters) (%llu)", entity,
@@ -336,7 +340,7 @@ void FxSync::OnVoice(ScriptCall& c) {
     ++n_.pains;
 }
 
-// Equip Armor destroys the loose piece before it returns (Willie_BP.cpp:4409, K2_DestroyActor once the slot took its passport),
+// Pick Up Armor destroys the loose piece before it returns (Willie_BP.cpp:4990, K2_DestroyActor once the slot took its passport),
 // so where the piece was and its class are read on the way in. Read afterwards, the destroyed piece stood near the world's
 // origin: the report was refused as "too far from the bone" anywhere more than 20 m from it, so every piece put on deep in
 // the Crypts stayed off the other machines' stand-ins (#4415).
@@ -350,13 +354,13 @@ void FxSync::BeforeEquipArmor(ScriptCall& c) {
     equipping_.push_back({self, actor, adapter_->ActorLocation(actor), ObjectName(reinterpret_cast<UObject*>(ClassOf(actor)))});
 }
 
-// Equip Armor (Willie_BP.cpp:4409, build 26568321; Pick Up Armor before it) on a fighter simulated here, seen once it
-// returned: Picked Up says whether the piece went on. Its callers are the hand-to-body equips (19439, 19810, 19873).
+// Pick Up Armor (Willie_BP.cpp:4990, build 24185754; 0.7 calls it Equip Armor) on a fighter simulated here, seen once it
+// returned: Picked Up says whether the piece went on. Its callers are the hand-to-body equips (12848, 12860).
 void FxSync::OnEquipArmor(ScriptCall& c) {
     if (!active_) return;
     UObject* self = c.self();
     UObject* const argActor = [&] { UObject* a = nullptr; return c.get("Armor Actor", a) ? a : nullptr; }();
-    // The piece as it was on the way in (the newest entry of this call; a nested Equip Armor returns first).
+    // The piece as it was on the way in (the newest entry of this call; a nested Pick Up Armor returns first).
     std::optional<Equipping> seen;
     for (size_t i = equipping_.size(); i-- > 0;)
         if (equipping_[i].self == self && equipping_[i].actor == argActor) { seen = equipping_[i]; equipping_.erase(equipping_.begin() + long(i)); break; }
@@ -364,7 +368,7 @@ void FxSync::OnEquipArmor(ScriptCall& c) {
     if (!entity) return;
     if (!equipLogged_) {
         equipLogged_ = true;
-        HSM_LOG("fx: armour put on is observed at Equip Armor (build 26568321; it was Pick Up Armor before)");
+        HSM_LOG("fx: armour put on is observed at Pick Up Armor (build 24185754)");
     }
     bool picked = false;
     UObject* actor = nullptr;
@@ -474,17 +478,22 @@ bool FxSync::StripKeepsArmor(ScriptCall& c) {
 bool FxSync::StopBite(ScriptCall& c) {
     if (!active_ || !env_.biteOff || !env_.playerFighter || !env_.biteOff()) return false;
     UObject* self = c.self();
-    UObject* const* bitter = self ? Field<UObject*>(self, "Bitter Actor") : nullptr;
+    UObject* const* biterComp = self ? Field<UObject*>(self, "Bitter Component") : nullptr;   // 0.6.1.5 has the component, not the actor
     UObject* const* bitten = self ? Field<UObject*>(self, "Bitten Actor") : nullptr;
     UObject** component = self ? Field<UObject*>(self, "Bitten Component") : nullptr;
-    if (!bitter || !bitten || !component) return false;
-    const bool player = *bitter && env_.playerFighter(*bitter);
+    if (!biterComp || !bitten || !component) return false;
+    UObject* bitter = nullptr;
+    if (*biterComp) {
+        Call owner(*biterComp, "GetOwner");
+        if (owner.invoke()) bitter = owner.get<UObject*>("ReturnValue");
+    }
+    const bool player = bitter && env_.playerFighter(bitter);
     const bool fighter = *bitten && adapter_->IsWillie(*bitten);
     if (!BlockBite(true, player, fighter)) return false;
     *component = nullptr;
     if (n_.biteOff++ < kLogFirst)
         HSM_LOG("fx: Biting is Off in this lobby: e%u's bite on another fighter was stopped (no hold, no damage) (%llu)",
-                unsigned(env_.ownedEntity(*bitter)), static_cast<unsigned long long>(n_.biteOff));
+                unsigned(env_.ownedEntity(bitter)), static_cast<unsigned long long>(n_.biteOff));
     return true;
 }
 
@@ -832,7 +841,7 @@ void FxSync::LogBolt(bool seated, uint8_t e, int hand, CrossbowWatch& w) {
         UObject* root = RootOf(w.bolt);
         Call parent(w.bolt, "GetAttachParentActor");
         UObject* by = parent.invoke() ? parent.get<UObject*>("ReturnValue") : nullptr;
-        const FObjArray* holders = Field<FObjArray>(w.bolt, "Parent Actors");
+        UObject* const* holder = Field<UObject*>(w.bolt, "Parent Actor");   // one holder in 0.6.1.5
         int gravity = -1;
         double cm = -1;
         if (root) {
@@ -844,10 +853,10 @@ void FxSync::LogBolt(bool seated, uint8_t e, int hand, CrossbowWatch& w) {
                 cm = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
         }
         char buf[320];
-        std::snprintf(buf, sizeof buf, "%s sim %d gravity %d weapon %d bodycoll %d, attached to %s, holders %d, %.0f cm from the crossbow",
+        std::snprintf(buf, sizeof buf, "%s sim %d gravity %d weapon %d bodycoll %d, attached to %s, holder %d, %.0f cm from the crossbow",
                       ObjectName(w.bolt).c_str(), root ? Simulates(root) : -1, gravity, root ? ChannelResponse(root, kWeaponCh) : -1,
                       root ? ChannelResponse(root, kBodyCollisionCh) : -1, by ? ObjectName(by).c_str() : "nothing",
-                      holders ? int(holders->num) : -1, cm);
+                      holder ? int(*holder != nullptr) : -1, cm);
         bolt = buf;
     }
     std::string rails;
@@ -876,37 +885,15 @@ void FxSync::LogBolt(bool seated, uint8_t e, int hand, CrossbowWatch& w) {
             rails.empty() ? "none found" : rails.c_str());
 }
 
-// A bolt of the stand-in's own on its crossbow: the bolt Event Add Bolt left waiting, else a new one spawned out of the
-// way as the game spawns it, then Event Load Bolt with it (it needs String Loaded and no bolt; it gives the bolt the
-// crossbow's holder, the stand-in, so the bolt deals no damage here). A bolt that did not seat is destroyed.
+// A bolt of the stand-in's own on its crossbow: Event Add Bolt spawns one from the quiver and Event Load Bolt (no parameter in
+// 0.6.1.5, Crossbow_Light.cpp:90) seats it; the stand-in's quiver is topped up to one first, so the Add Bolt is not refused.
 bool FxSync::LoadBolt(UObject* crossbow, UObject* standIn) {
     Call load(crossbow, "Event Load Bolt");
     if (!load.valid()) return false;
-    if (!FindProperty(load.function(), "Loaded Ammo")) {   // an older crossbow: Add Bolt spawns from the quiver, Load Bolt seats it
-        if (UObject** q = Field<UObject*>(standIn, "Attached Bolt Quiver"); q && *q)
-            if (int32_t* n = Field<int32_t>(*q, "Projectile Count"); n && *n < 1) *n = 1;
-        Call(crossbow, "Event Add Bolt").invoke();
-        return load.invoke();
-    }
-    UObject** waiting = Field<UObject*>(crossbow, "Loaded Ammo");
-    UObject* bolt = waiting && *waiting && !IsGarbage(*waiting) ? *waiting : nullptr;
-    const bool spawned = !bolt;
-    if (spawned) {
-        UClass* cls = adapter_->CrossbowBoltClass();
-        bolt = cls ? adapter_->SpawnActorAt(cls, FVector{0, 0, -100000}, FRotator{}) : nullptr;
-        if (!bolt) {
-            if (!crossbowFailLogged_)
-                HSM_LOG("fx: crossbow bolt class %s: stand-ins' crossbows show no bolt", cls ? "spawn failed" : "missing");
-            crossbowFailLogged_ = true;
-            return false;
-        }
-    }
-    load.set<UObject*>("Loaded Ammo", bolt);
-    load.invoke();
-    combat::CrossbowState s;
-    if (ReadCrossbow(crossbow, s) && s.bolt) return true;
-    if (spawned) adapter_->DestroyActor(bolt);
-    return false;
+    if (UObject** q = Field<UObject*>(standIn, "Attached Bolt Quiver"); q && *q)
+        if (int32_t* n = Field<int32_t>(*q, "Projectile Count"); n && *n < 1) *n = 1;
+    Call(crossbow, "Event Add Bolt").invoke();
+    return load.invoke();
 }
 
 UObject* FxSync::StandInCrossbow(UObject* standIn, int hand) {
@@ -968,16 +955,14 @@ void FxSync::CrossbowOwedTick() {
     }
 }
 
+
 bool FxSync::RunCrossbowSteps(UObject* x, UObject* standIn, const std::vector<combat::CrossbowStep>& steps) {
     ScriptHookBypass bypass;   // our own calls
     bool ok = true;
     for (combat::CrossbowStep step : steps) {
         switch (step) {
             case combat::CrossbowStep::LoadString: {
-                Call string(x, "Event Load String");
-                if (string.valid()) string.invoke();
-                combat::CrossbowState now;
-                if (!ReadCrossbow(x, now) || !now.string) ok &= SetBool(x, "String Loaded", true);   // Block String Loading held it
+                ok &= SetBool(x, "String Loaded", true);   // 0.6.1.5 has no Event Load String: the game sets the flag itself (Crossbow_Light.cpp:253, 339)
                 break;
             }
             case combat::CrossbowStep::LoadBolt: ok &= LoadBolt(x, standIn); break;
@@ -1018,8 +1003,7 @@ void FxSync::ApplyVoice(const PaintFxMsg& m, UObject* standIn) {
 }
 
 // A strip request for a fighter simulated here: another machine's fighter stripped our fallen fighter's stand-in
-// there. Honoured only while it really is fallen and the slot is not in its Block Undress Slots (Strip Armor From Bone's
-// own per-slot gate, Willie_BP.cpp:10298); the Remove Armor it runs is then reported to everyone as usual.
+// there. Honoured only while it really is fallen (0.6.1.5 has no Block Undress Slots, so no per-slot gate here); the Remove Armor it runs is then reported to everyone as usual.
 void FxSync::ApplyStrip(const PaintFxMsg& m) {
     UObject* own = env_.ownedActor ? env_.ownedActor(m.entity) : nullptr;
     if (!own || !Flag(own, "Fallen")) { ++n_.skipped; return; }
@@ -1028,13 +1012,6 @@ void FxSync::ApplyStrip(const PaintFxMsg& m) {
         if (n_.stripOff++ < kLogFirst)
             HSM_LOG("fx: strip of armour slot %u from my fallen e%u refused: Stripping is Off in this lobby (%llu)", unsigned(m.rate), m.entity,
                     static_cast<unsigned long long>(n_.stripOff));
-        return;
-    }
-    if (UndressBlocked(own, uint8_t(m.rate))) {
-        ++n_.skipped;
-        if (n_.stripBlocked++ < kLogFirst)
-            HSM_LOG("fx: strip of armour slot %u from my fallen e%u refused: the slot is in its Block Undress Slots (a limb is off) (%llu)",
-                    unsigned(m.rate), m.entity, static_cast<unsigned long long>(n_.stripBlocked));
         return;
     }
     UObject* mesh = adapter_->Mesh(own);
@@ -1053,7 +1030,7 @@ void FxSync::ApplyStrip(const PaintFxMsg& m) {
     Count(ok, m);
 }
 
-// The nearest loose piece of the owner's class to where the owner's lay, put on the stand-in by its own Equip Armor
+// The nearest loose piece of the owner's class to where the owner's lay, put on the stand-in by its own Pick Up Armor
 // (Willie_BP.cpp:4623, build 26568321: it reads no Player flag, so none is raised any more).
 void FxSync::ApplyArmorOn(const PaintFxMsg& m, UObject* standIn, const Xform& boneWorld) {
     // M2: only the armour Blueprint family is searched for (then handed to a Blueprint call on the stand-in). A class no
@@ -1103,7 +1080,7 @@ void FxSync::ApplyArmorOn(const PaintFxMsg& m, UObject* standIn, const Xform& bo
     bool staticMesh = false;
     GetBool(best, "World Mesh Static", staticMesh);
     UObject* const* piece = Field<UObject*>(best, staticMesh ? "Armor Mesh Static" : "Armor Mesh Skeletal");
-    Call pick(standIn, "Equip Armor");
+    Call pick(standIn, "Pick Up Armor");
     pick.set<UObject*>("Picked Armor", piece ? *piece : nullptr).set<UObject*>("Armor Actor", best);
     bool ok = false;
     {

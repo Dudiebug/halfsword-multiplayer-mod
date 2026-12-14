@@ -8,6 +8,7 @@
 // rotation, which the host already gives its fighter (Adapter::KeepRemoteFighter), carries the lock to every screen.
 // Pure rules; the engine side only feeds positions in and the rotation out. Unit-tested in test_hsm_lockon.cpp.
 #pragma once
+#include "session/hsm_game_line.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -83,11 +84,13 @@ inline double InterpAngle(double cur, double target, double dt, double speed) {
 // distance from the head to the target (10 uu: 0.1, 100 uu or more: 4), so it does not spin when close. Yaw also carries
 // the game's own x2 (:23837 of Willie_BP at build 26820056: (Lock on Strength * 2) * MapRangeClamped(...)) and, only in
 // the Versus play card (Versus (Temp), set at :22067), x3; `versus` defaults off, as the mod never runs that card.
+// Half Sword 0.6.1.5 has no x2 (Willie_BP.cpp:16528 of build 24185754: Lock on Strength * MapRangeClamped(...)): kGameLine picks.
+constexpr double kLockOnYawScale = kGameLine == GameLine::V0615 ? 1.0 : 2.0;
 inline Rot Slew(Rot cur, V3 head, V3 at, double dtSec, double strength, bool versus = false) {
     const Rot want = LookAt(head, at);
     const double flat = std::hypot(at.x - head.x, at.y - head.y);
     const double ramp = 0.1 + (4.0 - 0.1) * std::clamp((flat - 10.0) / 90.0, 0.0, 1.0);
-    return {InterpAngle(cur.yaw, want.yaw, dtSec, strength * 2.0 * ramp * (versus ? 3.0 : 1.0)), InterpAngle(cur.pitch, want.pitch, dtSec, strength)};
+    return {InterpAngle(cur.yaw, want.yaw, dtSec, strength * kLockOnYawScale * ramp * (versus ? 3.0 : 1.0)), InterpAngle(cur.pitch, want.pitch, dtSec, strength)};
 }
 
 // The pulse clock: Due() says when to trace again; the target found is kept until the next pulse and dropped the moment

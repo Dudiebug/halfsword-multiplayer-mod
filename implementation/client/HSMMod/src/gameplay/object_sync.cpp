@@ -1549,20 +1549,16 @@ UObject* ObjectSync::ObjectField(UObject* o, int which) {
     auto it = offs.find(cls);
     if (it == offs.end()) {
         FProperty* p = nullptr;
-        if (which == 0) p = FindProperty(ClassOf(o), "Parent Actors");   // build 26641406: a TArray of the holders
+        if (which == 0) p = FindProperty(ClassOf(o), "Parent Actor");   // 0.6.1.5: one holder (ModularWeaponBP.cpp:31)
         else if (which == 1) p = FindProperty(ClassOf(o), "Weapon R");
         else p = FindProperty(ClassOf(o), "Weapon L");
-        const int32_t size = which == 0 ? int32_t(sizeof(FObjArray)) : int32_t(sizeof(UObject*));
+        const int32_t size = int32_t(sizeof(UObject*));
         it = offs.emplace(cls, p && PropertySize(p) == size ? PropertyOffset(p) : -1).first;
     }
     const int32_t off = it->second;
     if (off < 0) return nullptr;
     const uint8_t* at = reinterpret_cast<const uint8_t*>(o) + off;
-    if (which != 0) return *reinterpret_cast<UObject* const*>(at);
-    const FObjArray* a = reinterpret_cast<const FObjArray*>(at);    // the holder added last, as Adapter::WeaponHolder
-    if (a->num <= 0 || a->num > 64 || !a->data) return nullptr;
-    for (int32_t i = a->num - 1; i >= 0; --i) if (a->data[i]) return a->data[i];
-    return nullptr;
+    return *reinterpret_cast<UObject* const*>(at);
 }
 
 // Every machine decides by itself (IdleDespawnDue): the FREE Grant came to all of them at once. Only in the bot formats

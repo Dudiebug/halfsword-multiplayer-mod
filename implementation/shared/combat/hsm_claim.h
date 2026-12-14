@@ -8,6 +8,7 @@
 // contributors, MIT (see THIRD_PARTY_NOTICES.md).
 #pragma once
 #include "hsm_protocol.h"
+#include "session/hsm_game_line.h"
 #include "session/hsm_lease.h"
 #include "sync/hsm_pose.h"
 #include "util/hsm_names.h"
@@ -135,8 +136,9 @@ struct HitClaim {
 // Stuck claims: Raw Damage above this is not a stuck blade's. Build 26568321 raised the lodged-blade multiplier from x10 to
 // x1000 for a brain pierce (x500 heart, x25 other bone) and its density term from 5000 to 10000
 // (Constraint_Weapon_Stuck_BP.cpp:903-925), up to 200 times the old range, so the cap went from 1e7 to 2e9. The sender clamps
-// to this (claims.cpp), it never drops a claim for being over it.
-constexpr double kMaxStuckRawDamage = 2e9;
+// to this (claims.cpp), it never drops a claim for being over it. Half Sword 0.6.1.5 keeps the x10 (Constraint_Weapon_Stuck_BP.cpp:1025
+// of build 24185754), so there the cap stays 1e7 (kGameLine).
+constexpr double kMaxStuckRawDamage = kGameLine == GameLine::V0615 ? 1e7 : 2e9;
 constexpr double kMaxStuckCuttingPower = 1e6;   // and so is a Cutting Power above this (the game's own are a few thousand at most)
 
 // Hit velocity bound (#3845, blows of 4,000+ damage). The game hands Deal Complex Damage max(|Weapon Velocity|, |Normal

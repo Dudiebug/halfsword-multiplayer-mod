@@ -8,6 +8,7 @@
 #   run_tests.sh            run all tests
 #   run_tests.sh FILTER     run tests whose path contains FILTER
 #   run_tests.sh --root DIR run test_*.cpp under DIR instead (used for the known-bad calibration fixture)
+# HSM_GAME_LINE=7 builds the tests for Half Sword 0.7.0.x (session/hsm_game_line.h); unset is the 0.6.1.5 line.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 search="$here"
@@ -32,6 +33,11 @@ fi
 
 flags=(-std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
        -I"$here/protocol" -I"$here")
+case "${HSM_GAME_LINE:-}" in
+  '') ;;
+  615|7) flags+=(-DHSM_GAME_LINE="$HSM_GAME_LINE") ;;
+  *) echo "run_tests: HSM_GAME_LINE must be 615 or 7" >&2; exit 2 ;;
+esac
 launch=()
 if [ -n "${COMPILER_LAUNCHER:-}" ] && [ ${#run_prefix[@]} -eq 0 ]; then read -r -a launch <<<"$COMPILER_LAUNCHER"; fi
 jobs=${TEST_JOBS:-$(( ($(nproc 2>/dev/null || echo 2) + 1) / 2 ))}

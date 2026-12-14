@@ -699,14 +699,14 @@ UObject* FindTextBlock(UObject* root, int depth) {
     return nullptr;
 }
 
-// UI_HUD lost TextHurt in build 26568321 (decomp UI/UI_HUD.cpp keeps TextWin and TextWin_1 as its only TextBlocks); the
+// UI_HUD (0.6.1.5, decomp UI/UI_HUD.cpp:19) has the TextBlocks TextWin and TextHurt; the
 // older main menu has TextFreeMode. The first member the widget has and that gives a font wins; a widget with none (this
 // build's UI_Startup_Menu: ribbons with the label baked in) sizes by a new TextBlock's font.
 bool ProbeFont(Kit& kit, UObject* userWidget) {
     if (kit.HasFont()) return true;
     if (userWidget) {
         if (UObject** t = Field<UObject*>(userWidget, "TextWin"); t && *t && kit.FontFrom(*t, "UI_HUD.TextWin")) return true;
-        if (UObject** t = Field<UObject*>(userWidget, "TextWin_1"); t && *t && kit.FontFrom(*t, "UI_HUD.TextWin_1")) return true;
+        if (UObject** t = Field<UObject*>(userWidget, "TextHurt"); t && *t && kit.FontFrom(*t, "UI_HUD.TextHurt")) return true;
         if (UObject** t = Field<UObject*>(userWidget, "TextFreeMode"); t && *t && kit.FontFrom(*t, "UI_MainMenuSNF.TextFreeMode")) return true;
     }
     if (Text probe = kit.MakeText()) if (kit.FontFrom(probe.get(), "a new TextBlock")) { HSM_LOG("umg: no stock TextBlock font on %s; using a new TextBlock's", userWidget ? ObjectName(userWidget).c_str() : "(none)"); return true; }

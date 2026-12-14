@@ -38,6 +38,7 @@
 #include "combat/hsm_crossbow_fx.h"
 #include "combat/hsm_sever.h"
 #include "hsm_protocol.h"
+#include "session/hsm_game_line.h"
 #include "util/hsm_validate.h"
 #include <algorithm>
 #include <cmath>
@@ -90,7 +91,11 @@ inline bool EndsWith(std::string_view s, std::string_view tail, bool ignoreCase)
 // The two drinking sounds Voice Audio plays since build 26568321 (VO_Gulp and VO_Spit, Willie_BP.cpp:31009, 31065) are
 // plain SoundWave assets (/Game/Sounds/Body/Eat/Gulp and Spit, each with a .ubulk in the pak), not cues: their names do
 // not end in "Cue" and they are looked up as a SoundWave, not a SoundCue. Exactly these two names, nothing like them.
-inline bool IsVoiceWaveName(std::string_view name) { return name == "Gulp" || name == "Spit"; }
+// Half Sword 0.6.1.5 has neither (kGameLine): there every voice sound is a cue.
+inline bool IsVoiceWaveName(std::string_view name) {
+    if constexpr (kGameLine == GameLine::V0615) return false;
+    return name == "Gulp" || name == "Spit";
+}
 
 // A voice sound's object name as the game names them (Pain_Cue, Pain_Big_Cue, ScreamLongPain_Cue, Englishman001_De_Cue ...:
 // every one of the stock cues in the reflection index ends in "Cue"; IsVoiceWaveName's two are the only waves): ASCII
@@ -293,7 +298,11 @@ inline bool IsStripRequest(const PaintFxMsg& m) { return m.kind == FxKind::Armor
 // Spawn Blood's first gate (build 26568321, Willie_BP.cpp:28789): it returns at once unless the fighter has fewer than
 // 4 Attached Blood Emitters or the call carries Skip Check. A burst it drops shows nowhere, so it is not reported.
 constexpr int kSpawnBloodEmitterCap = 4;
-inline bool SpawnBloodRuns(int attachedEmitters, bool skipCheck) { return attachedEmitters < kSpawnBloodEmitterCap || skipCheck; }
+// Half Sword 0.6.1.5 (build 24185754, Willie_BP.cpp:20312-20328) has no such cap: every call runs.
+inline bool SpawnBloodRuns(int attachedEmitters, bool skipCheck) {
+    if constexpr (kGameLine == GameLine::V0615) return true;
+    return attachedEmitters < kSpawnBloodEmitterCap || skipCheck;
+}
 
 // Whether a Spawn Blood is worth reporting: it runs (SpawnBloodRuns) and is not a Skip Check call. Those are Dismember
 // Function Delayed's two bursts (Willie_BP.cpp:4204, 4225), which the stand-in's own replayed sever makes again.
@@ -301,7 +310,9 @@ inline bool SendSpawnBlood(int attachedEmitters, bool skipCheck) { return !skipC
 
 // Box Vertex Paint's first gate (Willie_BP.cpp:2206, build 26568321): it paints only while !Invulnerable and none of
 // Dismemberment In Process, Armor Swap In Process, Setup Armor in Process, Hat Not Removable 2 is set.
+// Half Sword 0.6.1.5 (Willie_BP.cpp:1870-1873) checks none of the four: only Invulnerable, so it is never busy there.
 inline bool BoxVertexPaintBusy(bool dismembering, bool armorSwap, bool settingUpArmor, bool hatNotRemovable) {
+    if constexpr (kGameLine == GameLine::V0615) return false;
     return dismembering || armorSwap || settingUpArmor || hatNotRemovable;
 }
 inline bool BoxVertexPaintRuns(bool invulnerable, bool dismembering, bool armorSwap, bool settingUpArmor, bool hatNotRemovable) {
@@ -313,17 +324,20 @@ inline bool BoxVertexPaintRuns(bool invulnerable, bool dismembering, bool armorS
 // 0.1, the bone crack at clamp(Damage Raw Scaled * 0.0008 * (Lower Threshold ? 3 : 1)) from 1000 damage up (the game
 // also x10 on a zombie: not carried, a zombie's crack is quieter on a stand-in); nothing when the blow went Inside. Its slash cue's volume is
 // |Impulse| * 0 * Cutting Power, never above its 0.1 gate, so there is none. (Before build 26568321: 0.0005, tiers at
-// 1000 and 3000.)
+// 1000 and 3000, as Half Sword 0.6.1.5 still has them: Willie_BP.cpp:4379-4385 of build 24185754; kGameLine picks.)
+constexpr double kBluntCueScale = kGameLine == GameLine::V0615 ? 0.0005 : 0.0003;
+constexpr double kBluntWetHardFrom = kGameLine == GameLine::V0615 ? 1000 : 2000;
+constexpr double kBluntHardFrom = kGameLine == GameLine::V0615 ? 3000 : 4000;
 enum class BluntCue : uint8_t { None, Light, WetHard, BluntHard };
 struct HitSoundPlan { BluntCue blunt = BluntCue::None; double bluntVolume = 0, boneVolume = 0; };
 inline HitSoundPlan PlanHitSound(double impulseLen, double damageRawScaled, bool lowerThreshold, bool inside) {
     HitSoundPlan p;
     if (inside || !std::isfinite(impulseLen) || !std::isfinite(damageRawScaled)) return p;
     const double k = lowerThreshold ? 3.0 : 1.0;
-    const double blunt = std::clamp(impulseLen * 0.0003 * k, 0.0, 1.0);
+    const double blunt = std::clamp(impulseLen * kBluntCueScale * k, 0.0, 1.0);
     if (blunt > 0.1) {
         p.bluntVolume = blunt;
-        p.blunt = damageRawScaled >= 4000 ? BluntCue::BluntHard : damageRawScaled >= 2000 ? BluntCue::WetHard : BluntCue::Light;
+        p.blunt = damageRawScaled >= kBluntHardFrom ? BluntCue::BluntHard : damageRawScaled >= kBluntWetHardFrom ? BluntCue::WetHard : BluntCue::Light;
     }
     if (damageRawScaled >= 1000) p.boneVolume = std::clamp(damageRawScaled * 0.0008 * k, 0.0, 1.0);
     return p;

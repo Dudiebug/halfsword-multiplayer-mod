@@ -276,11 +276,11 @@ ObjectSync::DropResult ObjectSync::DropFromHands(UObject* standIn, int hand, UOb
         bool ok = false;
         if (h == 0) {
             Call c(standIn, "Set Up Right Hand Weapon");
-            c.set<bool>("Dropped With no Damage", true).set<bool>("Don't Save", true);   // Don't Save: Willie_BP.cpp:9372
+            c.set<bool>("Dropped With no Damage", true);
             ok = c.invoke();
         } else {
             Call c(standIn, "Set Up Left Hand Weapon");
-            c.set<bool>("Dropped with No Damage", true).set<bool>("Don't Save", true);   // Willie_BP.cpp:8714
+            c.set<bool>("Dropped with No Damage", true);
             ok = c.invoke();
         }
         if (!ok) break;
@@ -509,11 +509,11 @@ bool ObjectSync::TakeIntoHand(UObject* standIn, int h, UObject* weapon) {
     bool ok = false;
     if (h == 0) {
         Call c(standIn, "Set Up Right Hand Weapon");
-        c.set<UObject*>("Weapon R", weapon).set<bool>("Don't Save", true);
+        c.set<UObject*>("Weapon R", weapon);
         ok = c.valid() && c.invoke();
     } else {
         Call c(standIn, "Set Up Left Hand Weapon");
-        c.set<UObject*>("Weapon L", weapon).set<bool>("Don't Save", true);
+        c.set<UObject*>("Weapon L", weapon);
         ok = c.valid() && c.invoke();
     }
     return ok && ObjectField(standIn, h == 0 ? 1 : 2) == weapon && Adapter::WeaponHeldBy(weapon, standIn);

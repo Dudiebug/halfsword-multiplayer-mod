@@ -11,6 +11,7 @@
 //              mode may pick it. The fight after a Crypt Royale run is on another map, the Fight map (MapAllowsFight).
 #pragma once
 #include "match/hsm_match.h"
+#include "session/hsm_game_line.h"
 #include <cctype>
 #include <cstddef>
 #include <string_view>
@@ -42,8 +43,12 @@ inline constexpr MapInfo kMaps[] = {
     // Forest: the Ambush arena (it has a BP_CombatEvent_Forest_C); an arena like the others, offered to every arena format.
     {"/Game/Maps/Arenas/Map_Arena_Ambush_Test", "Forest",     true,  false, false, true,  false},
     {"/Game/Maps/Abyss/Abyss_Map_Open_EA",      "Abyss",      false, false, true,  true,  false},
+#if HSM_GAME_LINE == 7
     // The Crypts: the game's whole dungeon. The one map of Grave Robbers and Crypt Royale (the Crypt Royale fight is on the Fight map).
+    // Half Sword 0.6.1.5 has no Crypts: on that line the row is left out, CryptsMapIndex() is MapCount() and the lobby
+    // hides the Crypts cards (hsm_lobby_scene.h).
     {"/Game/Maps/Test/ProceduralBlocksTest/Map_Procedural_Block_Test_Main", "Crypts", false, false, false, true, true},
+#endif
 };
 
 constexpr size_t MapCount() { return sizeof(kMaps) / sizeof(kMaps[0]); }

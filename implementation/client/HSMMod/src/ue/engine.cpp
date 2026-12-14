@@ -1,5 +1,6 @@
 #include "ue/engine.h"
 #include "log.h"
+#include "session/hsm_game_build.h"
 #include "util/hsm_names.h"
 #include "util/hsm_objects_wait.h"
 #include "util/hsm_sigscan.h"
@@ -26,12 +27,12 @@ struct ScriptVm {
 };
 struct BuildInfo { uint64_t key; const char* label; uintptr_t gobjects, appendString; uint32_t processEventIndex; ScriptVm vm; };
 // key = PE TimeDateStamp << 32 | SizeOfImage. Unknown key => mod disables itself.
-// The current Steam build only (tools/check_game_binary.py checks it). 26568321 kept every RVA of 24185754, which the
-// mod no longer starts on: its content changed too much for one mod build to serve both. 26615445, 26641406, 26737211 and
-// 26820056 changed only the content pak: their exe is byte for byte 26568321's, so the key is the same and the Steam
-// build id tells them apart (session/hsm_game_build.h).
+// This line's Steam build only (tools/check_game_binary.py checks it): Half Sword 0.6.1.5. The 0.7.0.x exe (key
+// 0xA54B1DAD09712000) keeps every RVA of this one, but its content differs too much for one mod build to serve both,
+// so it belongs to channel/0.7 (docs/CHANNEL_0_7.md). Here it is an unknown exe: the address scan below would pass on
+// it, so the build gate in Init refuses its key first.
 constexpr BuildInfo kBuilds[] = {
-    {0xA54B1DAD09712000ull, "exe of Steam build 26568321 (CL-2980)", 0x08BFD240, 0x012C1CB0, 0x4D,
+    {0x8EFA122909712000ull, "exe of Steam build 24185754 (CL-2705)", 0x08BFD240, 0x012C1CB0, 0x4D,
      {0x014A4850, 0x014A4950, 0x6C, 0x036AF990, 0x014A4EF0}},
 };
 // Prologues of the two VM functions in the builds above (MSVC, /GS): checked before the executor is detoured.
@@ -278,6 +279,10 @@ bool Init(int forceUnknownBuild) {
     g_forceFind = forceUnknownBuild >= 2;
     if (forceUnknownBuild <= 0)
         for (const BuildInfo& b : kBuilds) if (b.key == g_key) { g_build = &b; break; }
+    if (!g_build && forceUnknownBuild <= 0 && hsm::OtherLineExe(g_key)) {
+        HSM_LOG("engine: build key %016llx: %s; staying vanilla", (unsigned long long)g_key, hsm::OtherLineExeMessage().c_str());
+        return false;
+    }
     if (!g_build) {
         char forced[40] = {};
         if (forceUnknownBuild > 0) std::snprintf(forced, sizeof forced, " (force_unknown_build=%d)", forceUnknownBuild);

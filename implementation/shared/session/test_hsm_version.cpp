@@ -165,8 +165,37 @@ static void TestBeta() {
     CHECK(!NewestOffer(list, V("0.8.1-beta2")));
 }
 
+// The 0.7.0.x channel (docs/CHANNEL_0_7.md): the main line's number plus -hs07, kept apart by the update check.
+static void TestChannel() {
+    CHECK(V("v0.9.3-hs07").hs07 && V("v0.9.3-hs07").patch == 3 && !V("v0.9.3-hs07").prerelease() && !V("0.9.3").hs07);
+    CHECK(V("0.9.3-beta1-hs07").hs07 && V("0.9.3-beta1-hs07").beta && V("0.9.3-beta1-hs07").pre == 1);
+    CHECK(FormatVersion(V("v0.9.3-hs07")) == "0.9.3-hs07" && FormatVersion(V("0.9.3-beta1-hs07")) == "0.9.3-beta1-hs07");
+    CHECK(CompareVersion(V("0.9.3-hs07"), V("0.9.3")) == 0 && CompareVersion(V("0.9.3-beta1-hs07"), V("0.9.3-hs07")) < 0);
+    for (const char* bad : {"v0.9.3-hs07-beta1", "v0.9.3-hs07-hs07", "v0.9.3-hs7", "v0.9.3-HS07", "v0.9.3hs07", "-hs07", "v0.9.3-beta-hs07",
+                            "v0.9.3-hs08", "v0.9.3-hs07x", "v0.9-hs07"})
+        CHECK(!ParseVersion(bad));
+    CHECK(ParseDescribedVersion("v0.9.3-hs07-3-gabc1234") && ParseDescribedVersion("v0.9.3-hs07-3-gabc1234")->hs07);
+    CHECK(ParseDescribedVersion("v0.9.3-beta1-hs07-3-gabc1234-dirty") && ParseDescribedVersion("v0.9.3-beta1-hs07-3-gabc1234-dirty")->pre == 1);
+    CHECK(RunningVersion("0.9.3-beta1-hs07") && RunningVersion("0.9.3-beta1-hs07")->hs07);
+    // Each channel is offered only its own releases, betas the same way as on the main line.
+    const std::vector<ReleaseInfo> list = {{"v0.9.4-hs07", "c", false, false, {}}, {"v0.9.4", "m", false, false, {}},
+                                           {"v0.9.5-beta1-hs07", "cb", true, false, {}}, {"v0.9.5-beta1", "mb", true, false, {}},
+                                           {"v0.9.6-hs07", "", false, true, {}}};
+    auto o = NewestOffer(list, V("0.9.3"));
+    CHECK(o && o->tag == "v0.9.4" && !o->version.hs07);
+    o = NewestOffer(list, V("0.9.3-hs07"));
+    CHECK(o && o->tag == "v0.9.4-hs07" && o->version.hs07);
+    o = NewestOffer(list, V("0.9.3-beta1"));
+    CHECK(o && o->tag == "v0.9.5-beta1");
+    o = NewestOffer(list, V("0.9.3-beta1-hs07"));
+    CHECK(o && o->tag == "v0.9.5-beta1-hs07");
+    CHECK(!NewestOffer({{"v0.9.9-hs07", "", false, false, {}}}, V("0.9.3")));
+    CHECK(!NewestOffer({{"v0.9.9", "", false, false, {}}}, V("0.9.3-hs07")));
+}
+
 int main() {
     TestParse();
+    TestChannel();
     TestOrder();
     TestDescribed();
     TestRunning();

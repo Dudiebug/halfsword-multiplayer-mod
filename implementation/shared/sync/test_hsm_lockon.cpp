@@ -67,10 +67,11 @@ static void TestSlew() {
     CHECK(tight.yaw < one.yaw);                                             // close by it turns slower (the ramp 0.1..4)
     Rot wrap = Slew({179, 0}, {0, 0, 0}, {-300, -10, 0}, 1.0 / 60.0, 0.5);
     CHECK(wrap.yaw > 179 || wrap.yaw < -170 || Near(std::fabs(wrap.yaw), 180, 1.0));   // the short way round, not back across zero
-    CHECK(Near(one.yaw, 45.0 * (1.0 / 60.0) * (0.5 * 2.0 * 4.0), 1e-9));  // yaw: strength x 2 x ramp (Willie_BP 26820056 :23837); pitch is strength x 1
-    CHECK(Near(Slew({0, 0}, head, at, 1.0 / 60.0, 0.5, true).yaw, 45.0 * (1.0 / 60.0) * (0.5 * 2.0 * 4.0 * 3.0), 1e-9));   // Versus card x3
+    CHECK(Near(one.yaw, 45.0 * (1.0 / 60.0) * (0.5 * kLockOnYawScale * 4.0), 1e-9));  // yaw: strength x 2 (0.6.1.5: x 1) x ramp (Willie_BP 26820056 :23837); pitch is strength x 1
+    CHECK(Near(Slew({0, 0}, head, at, 1.0 / 60.0, 0.5, true).yaw, 45.0 * (1.0 / 60.0) * (0.5 * kLockOnYawScale * 4.0 * 3.0), 1e-9));   // Versus card x3
     CHECK(Near(Slew({0, 0}, head, {300, 0, 220}, 1.0 / 60.0, 0.5).pitch, Rot{0, std::atan2(60.0, 300.0) * 180.0 / 3.14159265358979323846}.pitch * (0.5 / 60.0), 1e-6));
     CHECK(Near(Slew({10, 5}, head, at, 0.0, 0.5).yaw, 10));                // no time, no turn
+    CHECK(kLockOnYawScale == (hsm::kGameLine == hsm::GameLine::V0615 ? 1.0 : 2.0));   // Willie_BP 24185754 :16528 has no x2
 }
 
 static void TestTracker() {

@@ -161,7 +161,6 @@ private:
     ue::UClass* primitiveClass_ = nullptr;
     std::array<std::array<CrossbowWatch, 2>, kMaxWillies + 1> crossbows_{};
     std::unordered_map<const ue::UClass*, bool> crossbowClass_;      // a weapon class with String Loaded and Bolt Loaded
-    bool crossbowFailLogged_ = false;
     // #4118: a crossbow report that reached a stand-in holding no crossbow, kept as the owner's state after it (the last
     // one wins) until the stand-in holds one again or kCrossbowOwedMs passes.
     struct CrossbowOwed { bool owed = false; int hand = 0; uint16_t seq = 0; double since = 0; combat::CrossbowTarget target; };

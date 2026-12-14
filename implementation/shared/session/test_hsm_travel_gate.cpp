@@ -21,8 +21,10 @@ static void TestCatalog() {
     CHECK(TravelAllowed("/Game/Maps/Menus/Map_Menu_Startup.Map_Menu_Startup", ""));
     CHECK(TravelAllowed("/Game/Maps/Menus/Map_Menu_Other", ""));
     // the Crypts map is a lobby map now (the bare level); the old layout tags are not
-    CHECK(TravelAllowed("/Game/Maps/Test/ProceduralBlocksTest/Map_Procedural_Block_Test_Main", ""));
-    CHECK(TravelAllowed("Map_Procedural_Block_Test_Main", ""));
+    // (0.7.0.x only: Half Sword 0.6.1.5 has no Crypts map, hsm_maps.h)
+    const bool crypts = CryptsMapIndex() < MapCount();
+    CHECK(TravelAllowed("/Game/Maps/Test/ProceduralBlocksTest/Map_Procedural_Block_Test_Main", "") == crypts);
+    CHECK(TravelAllowed("Map_Procedural_Block_Test_Main", "") == crypts);
     CHECK(!TravelAllowed("/Game/Maps/Test/ProceduralBlocksTest/Map_Procedural_Block_Test_Main#Descent", ""));
     CHECK(!TravelAllowed("Map_Procedural_Block_Test_Main#BossHall", ""));
     CHECK(!TravelAllowed("/Game/Maps/Test/ProceduralBlocksTest/Map_Procedural_Block_Test_Main#Catacombs", ""));

@@ -529,7 +529,7 @@ static HitClaim RandClaim(std::mt19937& rng) {
     } else if (rng() % 4 == 0) {   // a lodged blade or bolt
         c.striker = StrikerKind::Stuck;
         c.source = StrikeSource(1 + rng() % 3);
-        c.rawDamage = 1 + std::fabs(RandFinite(rng)) * 1000.0;
+        c.rawDamage = 1 + std::fmod(std::fabs(RandFinite(rng)) * 1000.0, kMaxStuckRawDamage - 1);   // within the line's cap
         c.cuttingPower = std::fabs(RandFinite(rng)) * 0.1;
         if (c.hitBone.empty()) c.hitBone = "b";
     }
@@ -560,6 +560,11 @@ static bool ClaimEq(const HitClaim& a, const HitClaim& b) {
            a.striker == b.striker && a.propId == b.propId &&
            V3F32Eq(a.propVelocity, b.propVelocity) && F32Eq(a.rawDamage, b.rawDamage) &&
            a.armorPiece == b.armorPiece && a.victimLife == b.victimLife && a.victimViewTsMs == b.victimViewTsMs && V3F32Eq(a.worldLocation, b.worldLocation);
+}
+
+// The stuck cap follows the game line: Half Sword 0.6.1.5 keeps the x10 lodged-blade multiplier (1e7), 0.7 has x1000 (2e9).
+static void TestStuckCapPerLine() {
+    CHECK(kMaxStuckRawDamage == (hsm::kGameLine == hsm::GameLine::V0615 ? 1e7 : 2e9));
 }
 
 static void TestSerializationRoundTrip() {
@@ -924,6 +929,7 @@ int main() {
     TestCoalescerForget();
     TestStuckDamageLimiter();
     TestReplayQueue();
+    TestStuckCapPerLine();
     TestSerializationRoundTrip();
     TestHostileDecode();
     TestPropStriker();
