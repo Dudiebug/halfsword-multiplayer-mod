@@ -387,6 +387,7 @@ public:
     explicit SessionImpl(const Config& c) : cfg_(c) {
         adapter_.SetHairSettle(cfg_.hairSettle);
         adapter_.SetHairHideFirst(cfg_.hairHideFirst);
+        adapter_.SetHairPauseFirst(cfg_.hairPauseFirst);
         spawnPace_.SetGap(uint32_t(cfg_.spawnGapMs));
         lobby_.onEntered = [this] { OnLobbyEntered(); };
         lobby_.onLeft = [this] {
@@ -1617,6 +1618,10 @@ public:
         bool joined = net_ && (steamMode() ? lobby_.InLobby() : true);
         game::TickPaintDefer();
         adapter_.TickDeferredDestroys();
+        if (const uint32_t now = NowMs(); now - paintCensusAtMs_ >= 5000) {   // crash family E1: the queue's state for a crash line
+            paintCensusAtMs_ = now;
+            if (std::string line = adapter_.PaintQueueCensus(); !line.empty()) NoteLastPaintCensus(line.c_str() + 3);   // without " | "
+        }
         laps.Lap(TickPart::Inputs);   // the guards part was 1.7 ms a frame in 0.8.x and beta3 logs, idle too: split to find out why
         saveGuard_.Tick(adapter_, joined, MatchLevel(),   // a session never touches the player's own save; a Crypts run holds it too
                         hsm::session::GuardHoldsLevel(MatchLevel(), IsSoloLevel(currentLevel_)));
@@ -11715,6 +11720,7 @@ private:
     uint32_t blobRejects_ = 0;      // #4496: refused loadout chunks logged (the first 20)
     hsm::SpawnPace spawnPace_;    // crash family J: fighter spawns on this machine at least spawn_gap_ms apart
     uint32_t paceHeldAt_ = 0;     // when a stand-in (client) or a queued respawn (host) was first held for the gap (0: none held)
+    uint32_t paintCensusAtMs_ = 0;   // crash family E1: the last paint queue census handed to the crash log
     uint8_t mySlot_ = 0;
     ReportOffer reportOffer_;                     // another player's report this player may add a log to
     BanList bans_;                                // HSMMod.bans plus the short blocks of kicked players (host)

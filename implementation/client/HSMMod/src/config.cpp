@@ -125,6 +125,9 @@ constexpr char kDefaultIni[] =
     ";hair_settle=1\n"
     "; 1: with hair_settle, the removed fighter is hidden first and its hair simulation goes off 3 frames later; 0: right away\n"
     ";hair_hide_first=1\n"
+    "; 1: with hair_hide_first, the removed fighter's hair simulation is also paused at the hide and goes off 4 frames later;\n"
+    ";   0: hidden only\n"
+    ";hair_pause_first=1\n"
     "; ms between two fighters appearing on this machine at a match start or a respawn (0-500; 0: one a frame)\n"
     ";spawn_gap_ms=120\n"
     "; ms a stand-in waits for its player's loadout before it appears in the last one this machine has (0: waits for it)\n"
@@ -438,6 +441,7 @@ Config LoadConfig() {
     c.standInBoxFix = ReadString(ini, L"standin_box_fix", "1") != "0";
     c.hairSettle = ReadString(ini, L"hair_settle", "1") != "0";
     c.hairHideFirst = ReadString(ini, L"hair_hide_first", "1") != "0";
+    c.hairPauseFirst = ReadString(ini, L"hair_pause_first", "1") != "0";
     c.spawnGapMs = std::clamp(std::atoi(ReadString(ini, L"spawn_gap_ms", "120").c_str()), 0, 500);
     c.standInBlobWaitMs = std::clamp(std::atoi(ReadString(ini, L"standin_blob_wait_ms", "2000").c_str()), 0, 60000);
     c.fenceFix = ReadString(ini, L"fence_fix", "1") != "0";
@@ -683,7 +687,8 @@ Config LoadConfig() {
     HSM_LOG("config: drive_lean=%d host_input_delay=%s host_lock_on=%d scabbard_fix=%d force_strength=%d stuck_armor_gate=%d standin_parts_off=%d standin_box_fix=%d", c.driveLean ? 1 : 0,
             c.hostInputDelay.mode == HostDelayMode::Auto ? "auto" : c.hostInputDelay.mode == HostDelayMode::Off ? "0" : std::to_string(c.hostInputDelay.fixedMs).c_str(),
             c.hostLockOn ? 1 : 0, c.scabbardFix ? 1 : 0, c.forceStrength ? 1 : 0, c.stuckArmorGate ? 1 : 0, c.standInPartsOff ? 1 : 0, c.standInBoxFix ? 1 : 0);
-    HSM_LOG("config: hair_settle=%d hair_hide_first=%d", c.hairSettle ? 1 : 0, c.hairHideFirst ? 1 : 0);
+    HSM_LOG("config: hair_settle=%d hair_hide_first=%d hair_pause_first=%d", c.hairSettle ? 1 : 0, c.hairHideFirst ? 1 : 0,
+            c.hairPauseFirst ? 1 : 0);
     HSM_LOG("config: spawn_gap_ms=%d", c.spawnGapMs);
     HSM_LOG("config: standin_blob_wait_ms=%d", c.standInBlobWaitMs);
     HSM_LOG("config: netcode competitive=%d late_send=%d combat_copies=%d min_fps=%d input_timeline=%d", c.competitive ? 1 : 0, c.lateSend ? 1 : 0,

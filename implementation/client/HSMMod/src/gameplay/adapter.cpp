@@ -1339,6 +1339,43 @@ bool Adapter::StopHair(UObject* willie, bool destroy) {
     return true;
 }
 
+int Adapter::PauseHair(UObject* willie) {
+    UObject** p = Field<UObject*>(willie, "Hair");
+    UObject* hair = p ? *p : nullptr;
+    if (!hair || IsGarbage(hair) || BeingDestroyed(hair)) return 0;
+    if (!niagaraClassLooked_) {
+        niagaraClassLooked_ = true;
+        niagaraClass_ = FindClass("NiagaraComponent");
+        HSM_LOG("adapter: Niagara component class %s (hair_pause_first %s)", niagaraClass_ ? "ok" : "MISSING",
+                niagaraClass_ ? "can pause the hair simulation" : "falls back to hiding first");
+    }
+    if (!niagaraClass_) return 0;
+    // UGroomComponent attaches one Niagara component per simulated hair group to itself.
+    Call kids(hair, "GetChildrenComponents");
+    kids.set<bool>("bIncludeAllDescendants", true);
+    if (!kids.invoke()) return 0;
+    void* const value = kids.paramPtr("Children");
+    const FObjArray* arr = static_cast<const FObjArray*>(value);
+    struct Release {   // the engine filled the array: its own ClearValue releases it, on every way out
+        Call& call; void* value;
+        ~Release() { if (FProperty* prop = FindProperty(call.function(), "Children"); prop && value) ClearPropertyValue(prop, value); }
+    } release{kids, value};
+    if (!arr || !arr->data || arr->num <= 0 || arr->num > 64) return 0;
+    int paused = 0;
+    for (int32_t i = 0; i < arr->num; ++i) {
+        UObject* sim = arr->data[i];
+        if (!sim || IsGarbage(sim) || BeingDestroyed(sim) || !IsA(sim, niagaraClass_)) continue;
+        Call pause(sim, "SetPaused");
+        if (!pause.valid()) continue;
+        if (bool* on = static_cast<bool*>(pause.paramPtr("bInPaused"))) *on = true;
+        else continue;   // a renamed parameter: the zeroed buffer would unpause it
+        if (!pause.invoke()) continue;
+        Call check(sim, "IsPaused");
+        if (check.valid() && check.invoke() && check.get<bool>("ReturnValue")) ++paused;
+    }
+    return paused;
+}
+
 bool Adapter::IsParked(UObject* willie) const {
     for (const Parked& pk : parked_) if (pk.willie == willie) return true;
     return false;
@@ -1407,7 +1444,9 @@ void Adapter::DestroyFighter(UObject* willie, int32_t index) {
         UObject** groom = Field<UObject*>(willie, "Hair");
         UObject* hair = groom ? *groom : nullptr;
         pk.hair = hair && !IsGarbage(hair) && !BeingDestroyed(hair);
-        pk.hideTicks = hsm::HairHideTicks(true, pk.hair);
+        // hair_pause_first: hiding does not stop the simulation; pausing it does, so nothing is mid-read when it goes off.
+        if (pk.hair && hairPauseFirst_) pk.pausedSims = PauseHair(willie);
+        pk.hideTicks = hsm::HairOffTicks(true, hairPauseFirst_, pk.hair, pk.pausedSims);
         pk.simOff = !pk.hair;
     } else {
         pk.hair = StopHair(willie, !hairSettle_) && hairSettle_;
@@ -1440,6 +1479,9 @@ void Adapter::TickDeferredDestroys() {
         if (pk.hair && hsm::HairSimOffDue(pk.hideTicks, pk.simOff, pk.ticks)) {
             pk.simOff = true;
             if (!StopHair(pk.willie, false)) pk.hair = false;   // no live groom any more: nothing to wait for
+            else if (pk.pausedSims > 0)
+                HSM_LOG("adapter: hair_pause_first: %s had %d hair simulation(s) paused %d frames before its hair simulation went off",
+                        ObjectName(pk.willie).c_str(), pk.pausedSims, pk.ticks);
             else HSM_LOG("adapter: hair_hide_first: %s was hidden %d frames before its hair simulation went off", ObjectName(pk.willie).c_str(), pk.ticks);
         }
         const hsm::ParkStep step = hsm::ParkTick(hairSettle_, pk.hair, pk.ticks, now - pk.sinceMs, pk.hideTicks, [&] {
@@ -2734,6 +2776,14 @@ bool Adapter::WornGear(UObject* actor) {
 
 bool Adapter::QuiverWorn(UObject* actor) {
     if (!actor) return false;
+    if (wornQuiverBatches_ > 0) {   // inside a WornQuiverBatch: one object-array pass for the whole loop, not one per actor
+        if (!wornQuiversRead_) {
+            wornQuiversRead_ = true;
+            for (UObject* w : AllWillies())
+                if (UObject** const worn = Field<UObject*>(w, "Attached Bolt Quiver"); worn && *worn) wornQuivers_.insert(*worn);
+        }
+        return wornQuivers_.count(actor) != 0;
+    }
     for (UObject* w : AllWillies()) {
         UObject** const worn = Field<UObject*>(w, "Attached Bolt Quiver");
         if (worn && *worn == actor) return true;

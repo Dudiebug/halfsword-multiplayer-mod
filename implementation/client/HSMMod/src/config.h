@@ -106,6 +106,10 @@ struct Config {
     // hair_hide_first=1 (with hair_settle, exe+0x4DF161E): the removed fighter is hidden first and its hair simulation goes off 3
     // frames later, not in the same call (the 0.8.3-0.9.0 render-thread hair crashes came 0-34 ms after that call). 0: as 0.9.0. Per machine.
     bool hairHideFirst = true;
+    // hair_pause_first=1 (with hair_hide_first, exe+0x4DF1614/161E): the removed fighter's hair simulations are also paused at
+    // the hide, and the simulation goes off 4 frames later. Hiding alone does not stop them (the 0.9.1-0.9.3-beta1 hair
+    // crashes came 3-103 ms after the delayed call). 0: as 0.9.1. Per machine.
+    bool hairPauseFirst = true;
     // spawn_gap_ms (crash family J, exe+0x21E5CA4; shared/session/hsm_spawn_pace.h): a stand-in spawn here waits this
     // long after the last fighter spawn here, and so does a host's queued respawn. 0-500; 0: one a frame, as in
     // 0.8.2-beta1. Per machine.

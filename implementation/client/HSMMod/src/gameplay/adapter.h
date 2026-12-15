@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hsm { struct VitalsMsg; }
@@ -160,7 +161,7 @@ public:
     // 0.8.0-pre7: a fighter destroyed while the vertex-paint plugin still had a task queued on its mesh (a splash of blood
     // just applied) left that task's worker reading a freed mesh (#72, a crash at a kill on the host). DestroyFighter
     // parks such a fighter out of sight (hidden, no collision) and this destroys it once the plugin is idle, or after
-    // kParkMaxMs. Called once a frame.
+    // kParkMaxMs, or kPaintParkMaxMs while paint tasks are queued on it (crash family E1). Called once a frame.
     void TickDeferredDestroys();
     // The game turns a Willie's hair simulation off before it destroys the groom (Willie_BP.cpp:16487-16488); destroying a
     // live, simulating one left Niagara's hair-strands data interface reading freed buffers on a worker thread (public
@@ -173,6 +174,10 @@ public:
     // hair_hide_first=1 (with hair_settle): the fighter is hidden first and its hair simulation goes off kHairHideTicks frames
     // later (the render thread's Niagara hair read crashed 0-34 ms after the simulation went off). 0: off in the same call.
     void SetHairHideFirst(bool on) { hairHideFirst_ = on; }
+    // hair_pause_first=1 (with hair_hide_first): the groom's Niagara simulations are paused at the hide and the hair
+    // simulation goes off kHairPauseTicks frames later. Hiding alone does not stop them: the 0.9.1-0.9.3-beta1 hair crashes
+    // still came 3-103 ms after the delayed simulation-off call. 0: as 0.9.1.
+    void SetHairPauseFirst(bool on) { hairPauseFirst_ = on; }
     bool StillValid(ue::UObject* o, int32_t index) const;  // index from ue::ObjectIndex at spawn time
     // Owner sync: StillValid and AllWillies also treat an object the game is destroying (BeingDestroyed) or has destroyed
     // (IsGarbage) as gone, instead of until garbage collection frees its slot. Off in host sync, which keeps its old behaviour.
@@ -388,6 +393,18 @@ public:
     // (a quiver is not attached but held to the pelvis by a physics constraint; its "MyWillie" names the wearer). #3909.
     bool WornGear(ue::UObject* actor);
     bool QuiverWorn(ue::UObject* actor);   // the second half of WornGear alone: no engine call
+    // 0.6.1.5 has no back-pointer on a quiver, so QuiverWorn alone walks the whole object array for the fighters. A loop that
+    // asks it of many actors (the level walk, the props clear) holds one of these: while it lives, QuiverWorn answers from the
+    // worn quivers read in one pass, made at its first question. Nests; the set is dropped when the outermost one ends.
+    class WornQuiverBatch {
+    public:
+        explicit WornQuiverBatch(Adapter& a) : a_(a) { ++a_.wornQuiverBatches_; }
+        ~WornQuiverBatch() { if (--a_.wornQuiverBatches_ == 0) { a_.wornQuivers_.clear(); a_.wornQuiversRead_ = false; } }
+        WornQuiverBatch(const WornQuiverBatch&) = delete;
+        WornQuiverBatch& operator=(const WornQuiverBatch&) = delete;
+    private:
+        Adapter& a_;
+    };
     // Survival loot: a fallen fighter lets go of what its hands hold and sheds the worn pieces LootPicks(seed) picks
     // through its own Remove Armor (a loose piece each, reported to the other machines like a strip). Returns how many
     // pieces it shed; weapons: how many hands let go.
@@ -493,11 +510,18 @@ private:
         bool hair = false;          // it has a groom that waits for the destroy (hair_settle); its simulation is off, or goes off at hideTicks
         bool simOff = false;        // hair_hide_first: the simulation has been turned off
         int hideTicks = 0;          // hair_hide_first: frames hidden before the simulation goes off (0: it went off in DestroyFighter)
+        int pausedSims = 0;         // hair_pause_first: the groom's Niagara simulations paused at the park
         bool paintWaited = false;   // the paint plugin had a task queued on it
     };
     std::vector<Parked> parked_;
     bool hairSettle_ = true;
     bool hairHideFirst_ = true;
+    bool hairPauseFirst_ = true;
+    // The Niagara components under the fighter's groom (its hair simulation), paused. The number now paused; 0 when it has
+    // none or the calls are missing.
+    int PauseHair(ue::UObject* willie);
+    ue::UClass* niagaraClass_ = nullptr;
+    bool niagaraClassLooked_ = false;
     bool IsParked(ue::UObject* willie) const;    // DestroyFighter has it out of sight: AllWillies leaves it out
     void DestroySettledHair(ue::UObject* willie);
     ue::UClass* paintClass_ = nullptr;
@@ -532,6 +556,9 @@ private:
     ue::UObject* statics_ = nullptr;               // GameplayStatics CDO
     ue::UClass* willieClass_ = nullptr;
     bool destroyAware_ = false;
+    int wornQuiverBatches_ = 0;                        // WornQuiverBatch: how many are alive
+    bool wornQuiversRead_ = false;                     // wornQuivers_ was filled for the current batch
+    std::unordered_set<ue::UObject*> wornQuivers_;     // every live fighter's Attached Bolt Quiver, for the current batch
     bool lean_ = true;
     std::unordered_map<ue::UObject*, ControlRotationGate> rotationGate_;   // per remote fighter (KeepRemoteFighter)
     ue::UObject* gi_ = nullptr;            // GameInstance(), found once

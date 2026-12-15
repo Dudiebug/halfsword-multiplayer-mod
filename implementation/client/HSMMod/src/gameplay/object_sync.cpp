@@ -791,6 +791,7 @@ std::vector<ObjectSync::LevelActor> ObjectSync::WalkLevel(size_t& notSimulating)
     // kWalkQueriesPerPass fresh ones (the rest answer from what was last known, or "not simulating", and are asked on later passes).
     const double startMs = SteadyNowMs();
     if (startMs >= simPruneMs_) { simPruneMs_ = startMs + 10000.0; simCache_.Prune(startMs); }
+    Adapter::WornQuiverBatch quivers(*adapter_);   // QuiverWorn below, once per actor: one fighter pass for the walk, not one each
     size_t comps = 0, asked = 0, cached = 0, capped = 0;
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* o = ObjectAt(i);
