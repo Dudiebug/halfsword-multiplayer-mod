@@ -428,6 +428,7 @@ Config LoadConfig() {
     c.structureBridgesFollow = ReadString(ini, L"structure_bridges_follow", "1") != "0";
     c.structureGameBreak = ReadString(ini, L"structure_game_break", "1") != "0";
     c.hostLockOn = ReadString(ini, L"host_lock_on", "1") != "0";
+    c.hostInputRecovery = ReadString(ini, L"host_input_recovery", "1") != "0";
     c.driveLean = ReadString(ini, L"drive_lean", "1") != "0";
     c.forceStrength = ReadString(ini, L"force_strength", "1") != "0";
     {

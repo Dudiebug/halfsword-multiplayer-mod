@@ -59,6 +59,7 @@ static void TestQuietThenPress() {
     LeanFeed g; g.Target(&w);
     unsigned fed = 0, skipped = 0;
     for (int i = 0; i < 100; ++i) {
+        if (i && i % 10 == 0) { fr.seq++; fr.clientTimeMs += 160; CHECK(a.Receive(fr)); } // a held trigger keeps its stream fresh
         InputApplier::Step s = a.Tick(16.f);
         g.Trim(s.axes, s.skip);
         if (s.skip[RG]) ++skipped; else ++fed;

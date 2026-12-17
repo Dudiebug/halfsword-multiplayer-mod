@@ -148,16 +148,18 @@ constexpr int8_t kHumanTeam = 0, kBotTeam = 1;   // players vs bots
 // doubles, 0..1; the game's own is 0.5, and so is the rows' default), as a percent of 1.0. The host's are every machine's in a session, the host's own
 // too (gameplay/damage_pin.cpp); the player's own come back after it.
 inline constexpr uint8_t kWeightStockPct = 50, kWeightDefaultPct = kWeightStockPct, kWeightMaxPct = 100, kWeightStepPct = 5;
+inline constexpr uint8_t kBoneFragilityMaxPct = 200;
 inline float WeightScale(uint8_t pct) { return float(pct) / 100.f; }
 // A step of the row's arrows: to the next multiple of kWeightStepPct that way, within 0..kWeightMaxPct (no wrap).
 inline uint8_t StepWeight(uint8_t pct, int dir) {
     const int v = std::min<int>(pct, kWeightMaxPct), st = kWeightStepPct;
     return uint8_t(std::clamp(dir < 0 ? (v + st - 1) / st * st - st : (v / st + 1) * st, 0, int(kWeightMaxPct)));
 }
-// The row's slider position (0..100) as the nearest step; not a number: 0.
-inline uint8_t WeightFromSlider(float at) {
+// Combat sliders use five-point steps. Clamp before converting to an integer.
+inline uint8_t WeightFromSlider(float at, uint8_t maxPct = kWeightMaxPct) {
     if (!(at >= 0.f)) return 0;
-    return uint8_t(std::min<int>(int(at / kWeightStepPct + 0.5f) * kWeightStepPct, kWeightMaxPct));
+    if (at >= maxPct) return maxPct;
+    return uint8_t(int(at / kWeightStepPct + 0.5f) * kWeightStepPct);
 }
 inline std::string WeightLabel(uint8_t pct) { return std::to_string(pct) + "%"; }
 
@@ -188,6 +190,9 @@ struct MatchConfig {
     uint8_t headStartS = 0;                          // One Crossbow: the holder's wait each round, seconds (kHeadStartOptions, lobby key hsm_head); host-side, never on the wire
     uint8_t taggerSpeedPct = kTaggerSpeedDefault;   // Tag: the run and walk speed of whoever is "it", percent (kTaggerSpeedOptions, lobby key hsm_tspd); host-side, never on the wire
     uint16_t damagePct = kDamageStock;   // the Player Damage Rate every machine runs in the session (hsm_damage.h)
+    uint8_t boneFragilityPct = 100;   // relative to the host's saved Bone Snapping setting
+    bool vanillaGrabbing = false;
+    bool progressionOneLife = false;  // sit out later rounds of the same Progression fight
     uint8_t deadWeightPct = kWeightDefaultPct;     // the Dead weight row (lobby key hsm_dwt): Dead Weight Scale for everyone, percent of 1.0
     uint8_t weaponWeightPct = kWeightDefaultPct;   // the Weapon weight row (lobby key hsm_wwt): Weapon Weight Scale for everyone, percent of 1.0
     uint8_t maxBotsAlive = 0;         // bot formats: at most this many bots alive at once (1..Match::kMaxBotsAlive; the host's [net] max_bots_alive, #4502);
@@ -548,6 +553,11 @@ public:
     bool Leave(uint8_t entity, uint32_t nowMs);
     void SetTeam(uint8_t entity, int8_t team);          // Riot / Juggernaut: the roles are dealt again at a rematch, so a fighter changes sides
     void Return(uint8_t entity);                        // a leaver is back: it stays down until the next respawn / round
+    // Progression's optional One life rule: keep this human out of every later round in the same fight. The session
+    // carries the stable identity between level travels and calls this after Start; a current-round death sets the same
+    // state through OnDeath. False for an unknown or non-human fighter.
+    bool MarkOneLifeEliminated(uint8_t entity);
+    bool OneLifeEliminated(uint8_t entity) const;
     // K1/K2: a human the match counts down in a fought phase (a leaver back within its reservation, or any fighter that fell)
     // has no body in the round: a rejoiner is not spawned until the match respawns it (Duel and wave formats: the next
     // round or wave; free-for-all and teams: the respawn delay), and spectates meanwhile. False for a fighter still gone.
@@ -622,7 +632,7 @@ public:
     size_t size() const { return fighters_.size(); }
 
 private:
-    struct F { int8_t team = kNoTeam; bool human = true, alive = true; uint32_t diedAt = 0; int kills = 0, deaths = 0; uint64_t id = 0; };
+    struct F { int8_t team = kNoTeam; bool human = true, alive = true, oneLifeEliminated = false; uint32_t diedAt = 0; int kills = 0, deaths = 0; uint64_t id = 0; };
     void AddPoints(int key, int points);
     void RefreshInfectionScores();                      // Infection: score_ = the survivors alive and the infected
     void CheckInfectionEnd(uint32_t nowMs);             // Infection: no survivor left alive ends it

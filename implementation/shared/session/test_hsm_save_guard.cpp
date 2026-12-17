@@ -26,8 +26,10 @@ static void TestLeavingInAMenuRestores() {
     SaveGuardPolicy g;
     g.Update(true, true);
     CHECK(g.Update(false, false) == SaveAction::Restore);
-    CHECK(!g.Blocking());
+    CHECK(g.Blocking() && g.RestorePending());
     CHECK(g.Update(false, false) == SaveAction::None);
+    g.CompleteRestore(true);
+    CHECK(!g.Blocking());
 }
 
 static void TestLeavingInAFightHoldsUntilTheMenu() {
@@ -37,6 +39,8 @@ static void TestLeavingInAFightHoldsUntilTheMenu() {
     CHECK(g.Blocking());
     CHECK(g.Update(false, true) == SaveAction::None);
     CHECK(g.Update(false, false) == SaveAction::Restore);
+    CHECK(g.Blocking());
+    g.CompleteRestore(true);
     CHECK(!g.Blocking());
 }
 
@@ -46,13 +50,30 @@ static void TestRejoiningWhileHeldKeepsTheFirstBackup() {
     CHECK(g.Update(false, true) == SaveAction::None);
     CHECK(g.Update(true, true) == SaveAction::None);    // the save on disk is still the original one
     CHECK(g.Update(false, false) == SaveAction::Restore);
+    g.CompleteRestore(true);
 }
 
 static void TestASecondSessionBacksUpAgain() {
     SaveGuardPolicy g;
     g.Update(true, false);
     CHECK(g.Update(false, false) == SaveAction::Restore);
+    g.CompleteRestore(true);
     CHECK(g.Update(true, false) == SaveAction::Backup);
+}
+
+static void TestFailedRestoreStaysGuardedAndCanBeRejoined() {
+    SaveGuardPolicy g;
+    CHECK(g.Update(true, false) == SaveAction::Backup);
+    CHECK(g.Update(false, false) == SaveAction::Restore);
+    CHECK(g.Blocking() && g.RestorePending());
+    g.CompleteRestore(false);
+    CHECK(g.Blocking() && g.RestorePending());
+    CHECK(g.Update(false, false) == SaveAction::None);
+    CHECK(g.Update(true, false) == SaveAction::None);    // no second backup while the first is still pending
+    CHECK(g.Blocking() && !g.RestorePending());
+    CHECK(g.Update(false, false) == SaveAction::Restore);
+    g.CompleteRestore(true);
+    CHECK(!g.Blocking());
 }
 
 static void TestLeftBackups() {
@@ -68,7 +89,9 @@ static void TestCryptsRunHolds() {
     SaveGuardPolicy g;
     CHECK(g.Update(true, GuardHoldsLevel(false, true)) == SaveAction::Backup);
     CHECK(g.Update(false, GuardHoldsLevel(false, true)) == SaveAction::None && g.Blocking());
-    CHECK(g.Update(false, GuardHoldsLevel(false, false)) == SaveAction::Restore && !g.Blocking());
+    CHECK(g.Update(false, GuardHoldsLevel(false, false)) == SaveAction::Restore && g.Blocking());
+    g.CompleteRestore(true);
+    CHECK(!g.Blocking());
 }
 
 int main() {
@@ -79,6 +102,7 @@ int main() {
     TestLeavingInAFightHoldsUntilTheMenu();
     TestRejoiningWhileHeldKeepsTheFirstBackup();
     TestASecondSessionBacksUpAgain();
+    TestFailedRestoreStaysGuardedAndCanBeRejoined();
     TestLeftBackups();
     if (g_fail) { std::printf("test_hsm_save_guard: %d failure(s)\n", g_fail); return 1; }
     std::printf("test_hsm_save_guard: ok\n");

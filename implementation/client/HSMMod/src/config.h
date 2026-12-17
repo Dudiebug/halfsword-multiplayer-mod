@@ -80,6 +80,7 @@ struct Config {
     // aims at its target itself, as the game's lock-on does, and tells the host which fighter it holds. host_lock_on=0: no lock-on
     // for a client under host physics, as up to 0.8.0-pre18. Per machine (the client's).
     bool hostLockOn = true;
+    bool hostInputRecovery = true;   // client fallback for a stalled native camera under host physics
     // true (default from 0.8.0-pre19): the host plays other players' input on their fighters with fewer game calls
     // (sync/hsm_drivelean.h: a held guard is fed once, an unchanged aim is not set again, the game instance is found
     // once). drive_lean=0: fed as in 0.8.0-pre17. Host only.

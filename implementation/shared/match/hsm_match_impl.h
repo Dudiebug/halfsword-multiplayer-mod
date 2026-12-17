@@ -48,6 +48,7 @@ inline MatchConfig Sanitize(MatchConfig c) {
         c.crossbows = 0;                                                                     // no Crossbows row
     }
     if (c.damagePct != kDamageStock) c.damagePct = std::min(c.damagePct, kDamageMaxPct);
+    c.boneFragilityPct = std::min(c.boneFragilityPct, kBoneFragilityMaxPct);
     c.deadWeightPct = std::min(c.deadWeightPct, kWeightMaxPct);
     c.weaponWeightPct = std::min(c.weaponWeightPct, kWeightMaxPct);
     if (!ValidWaveBreakS(c.waveBreakS) || !IsBotFormat(c.format)) c.waveBreakS = 0;     // a bot-format setting
@@ -231,6 +232,20 @@ inline void Match::SetTeam(uint8_t entity, int8_t team) {
     RefreshInfectionScores();
 }
 
+inline bool Match::MarkOneLifeEliminated(uint8_t entity) {
+    if (!cfg_.progressionOneLife || cfg_.format != Format::PlayersVsBots) return false;
+    auto it = fighters_.find(entity);
+    if (it == fighters_.end() || !it->second.human) return false;
+    it->second.alive = false;
+    it->second.oneLifeEliminated = true;
+    RefreshInfectionScores();
+    return true;
+}
+inline bool Match::OneLifeEliminated(uint8_t entity) const {
+    auto it = fighters_.find(entity);
+    return it != fighters_.end() && it->second.human && it->second.oneLifeEliminated;
+}
+
 // Infection's two scores are headcounts: the living survivors (team 0) and everyone infected (team 1, the fallen included: they
 // come back). Kept in score_ so the MatchInfo, the strip and the board read them like any team score.
 inline void Match::RefreshInfectionScores() {
@@ -344,6 +359,7 @@ inline void Match::OnDeath(uint8_t victim, uint8_t killer, uint32_t nowMs) {
         return;
     }
     bool pvb = IsBotFormat(cfg_.format);
+    if (cfg_.progressionOneLife && cfg_.format == Format::PlayersVsBots && v.human) v.oneLifeEliminated = true;   // the session carries this out to later contest rounds
     auto kit = fighters_.find(killer);
     if (IsRoundFormat(cfg_.format)) {                     // rounds go to the last one standing, not to kills
         if (kit != fighters_.end() && killer != victim) ++kit->second.kills;
@@ -653,7 +669,7 @@ inline Match::Events Match::Advance(uint32_t nowMs) {
                 return ev;
             }
             inBreak_ = true; breakStart_ = nowMs;
-            for (const auto& [e, f] : fighters_) if (f.human && !f.alive && !gone_.count(e)) ev.respawn.push_back(e);
+            for (const auto& [e, f] : fighters_) if (f.human && !f.alive && !f.oneLifeEliminated && !gone_.count(e)) ev.respawn.push_back(e);
             return ev;
         }
         int room = MaxBotsAlive() - alive - spawnOwed_;
@@ -662,14 +678,14 @@ inline Match::Events Match::Advance(uint32_t nowMs) {
         return ev;
     }
     for (const auto& [e, f] : fighters_)
-        if (!f.alive && f.human && !gone_.count(e) && (!IsInfection(cfg_.format) || f.team == kInfectedTeam || phase_ == MatchPhase::Countdown) && nowMs - f.diedAt >= uint32_t(cfg_.respawnDelayS) * 1000u)
+        if (!f.alive && !f.oneLifeEliminated && f.human && !gone_.count(e) && (!IsInfection(cfg_.format) || f.team == kInfectedTeam || phase_ == MatchPhase::Countdown) && nowMs - f.diedAt >= uint32_t(cfg_.respawnDelayS) * 1000u)
             ev.respawn.push_back(e);   // Infection: only the infected come back; a survivor who fell is out
     return ev;
 }
 
 inline void Match::MarkRespawned(uint8_t entity) {
     auto it = fighters_.find(entity);
-    if (it != fighters_.end()) it->second.alive = true;
+    if (it != fighters_.end() && !it->second.oneLifeEliminated) it->second.alive = true;
     RefreshInfectionScores();
 }
 

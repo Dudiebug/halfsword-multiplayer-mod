@@ -135,6 +135,8 @@ void PlaceCamera(Follow& f, const FVector& pos, double yaw, double pitch) {
 
 UObject* FollowCamera(Adapter& a, UObject* target, UObject* alsoIgnore, bool snap, float dtSeconds, const freecam::Orbit& orbit) {
     if (!target) return nullptr;
+    const int32_t targetIndex = ObjectIndex(target);
+    if (!a.StillValid(target, targetIndex)) return nullptr;   // a death/respawn can replace the actor between target selection and this frame
     FVector head;
     if (!a.BoneLocation(target, "head", head)) { head = a.ActorLocation(target); head.z += 60; }
     if (!std::isfinite(head.x) || !std::isfinite(head.y) || !std::isfinite(head.z)) return nullptr;
@@ -217,6 +219,7 @@ void EndFollowCamera(Adapter& a) {
 
 bool SetViewTarget(Adapter& a, UObject* target, float blendSeconds) {
     if (!target || !std::isfinite(blendSeconds)) return false;
+    if (!a.StillValid(target, ObjectIndex(target))) return false;
     UObject* controller = LocalController(a);
     if (!controller) return false;
     return Blend(controller, target, std::max(0.0f, blendSeconds));
@@ -339,14 +342,17 @@ void RestoreDeathOverlays(Adapter& a) {
     g_hidden.clear();
 }
 
-bool ResetViewToPawn(Adapter& a) {
+bool ResetViewToPawn(Adapter& a, UObject* expected) {
     UObject* statics = GameplayStatics();
     if (!statics || !a.World()) return false;
-    Call p(statics, "GetPlayerPawn");
-    p.set<UObject*>("WorldContextObject", worldctx::For(a.World())).set<int32_t>("PlayerIndex", kLocalPlayer);
-    UObject* pawn = p.invoke() ? p.get<UObject*>("ReturnValue") : nullptr;
+    UObject* pawn = expected;
+    if (!pawn) {
+        Call p(statics, "GetPlayerPawn");
+        p.set<UObject*>("WorldContextObject", worldctx::For(a.World())).set<int32_t>("PlayerIndex", kLocalPlayer);
+        pawn = p.invoke() ? p.get<UObject*>("ReturnValue") : nullptr;
+    }
     UObject* controller = LocalController(a);
-    if (!pawn || !controller) return false;
+    if (!pawn || !controller || !a.StillValid(pawn, ObjectIndex(pawn))) return false;
     return Blend(controller, pawn, 0.0f);
 }
 

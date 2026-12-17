@@ -83,8 +83,10 @@ static void TestTables() {
         CHECKF(!rows.empty() && rows.back() == LobbyRow::Sync, i);
         {   // Player damage, Dead weight and Weapon weight in every format, in that order; Chaos deals all three each round, so has none
             const auto d = std::find(rows.begin(), rows.end(), LobbyRow::Damage);
-            if (IsChaos(f)) CHECKF(d == rows.end() && !std::count(rows.begin(), rows.end(), LobbyRow::DeadWeight) && !std::count(rows.begin(), rows.end(), LobbyRow::WeaponWeight), i);
-            else CHECKF(d != rows.end() && rows.end() - d >= 3 && d[1] == LobbyRow::DeadWeight && d[2] == LobbyRow::WeaponWeight, i);
+            if (IsChaos(f)) CHECKF(d == rows.end() && !std::count(rows.begin(), rows.end(), LobbyRow::DeadWeight) && !std::count(rows.begin(), rows.end(), LobbyRow::WeaponWeight) &&
+                                  std::count(rows.begin(), rows.end(), LobbyRow::BoneFragility) == 1 && std::count(rows.begin(), rows.end(), LobbyRow::VanillaGrabbing) == 1, i);
+            else CHECKF(d != rows.end() && rows.end() - d >= 5 && d[1] == LobbyRow::BoneFragility && d[2] == LobbyRow::DeadWeight &&
+                       d[3] == LobbyRow::WeaponWeight && d[4] == LobbyRow::VanillaGrabbing, i);
         }
         std::set<uint8_t> seen;
         const LobbyLocal l = InLobby(f, 4);

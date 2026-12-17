@@ -482,6 +482,9 @@ void StandIns::TickOne(Adapter& adapter, uint8_t entity, Slot& s, double nowMs, 
         if (!pauseGrip) a.rig.ApplyGrip(target.grip);
         const auto twoHand = a.rig.ApplyTwoHandPose(target, now, held, st.info.stale, nowMs);
         if (!pauseGrip) a.rig.ApplyHeld(target, now, nowMs);   // skips a grip currently owned by the pose path
+        // A full-body placement invalidates this tick's pre-shift readings. Observe the gap, but wait for a fresh read.
+        a.rig.RecoverArmsAfterPoseGap(target, now, st.info.cut, st.info.stale || st.place || st.struck || st.pelvisErrUu < 0.0,
+                                       st.info.extrapolatedMs, held, nowMs, dt);
         if (audit_) {
             if ((target.grip.offhand || a.rig.HasTwoHandPose()) && nowMs >= a.nextTwoHandLogMs &&
                 (!a.twoHandReason || std::strcmp(a.twoHandReason, twoHand.reason) != 0)) {

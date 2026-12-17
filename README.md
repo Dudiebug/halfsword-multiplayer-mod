@@ -5,16 +5,14 @@ Online multiplayer for Half Sword in one drop-in DLL. No game files are changed;
 [![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/QZcSFnwxra)
 [![Latest release](https://img.shields.io/github/v/release/Dudiebug/halfsword-multiplayer-mod?label=download)](../../releases/latest)
 
-> **Status:** v0.7.3 is the current release. Expect rough edges and please report what you find with `/bug` in the
-> game. Everyone in a session needs the same version (0.7.3 connects only to 0.7.3).
->
-> **Prerelease:** v0.8.0-pre7 tries out object and shatter sync, modded maps, UE4SS loading, a map reset every round
-> and shared map randomness, with fixes from the latest play-session reports. It connects only to 0.8.0-pre7.
+> Everyone needs the same Half Sword build and the same version of the mod. Check your Steam branch before
+> [choosing a download](#which-version-do-i-need). Use `/bug` in the game to report an issue.
 
 **Community:** find players, get help and talk about the mod on the [HSMMod Discord](https://discord.gg/QZcSFnwxra).
 
 ## Contents
 
+- [Which version do I need?](#which-version-do-i-need)
 - [Install](#install)
 - [Features](#features)
 - [Settings](#settings)
@@ -24,9 +22,27 @@ Online multiplayer for Half Sword in one drop-in DLL. No game files are changed;
 - [Build from source](#build-from-source-linux-no-msvc)
 - [License](#license) and [credits](#credits)
 
+## Which version do I need?
+
+It depends on the Half Sword branch you play in Steam (right-click Half Sword, Properties, Betas):
+
+- **Default branch** runs Half Sword 0.6.1.5 (Steam build 24185754). Choose a release for this branch, such as
+  [v0.9.3-beta3](../../releases/tag/v0.9.3-beta3).
+- **0.7 beta branch** runs Half Sword 0.7.0.x. Choose a release ending in `-hs07`. If none is available, use
+  [v0.9.1](../../releases/tag/v0.9.1).
+
+Each version only starts on its own branch of the game, and players on different branches cannot play together.
+
 ## Install
 
-1. Download `dwmapi.dll` from the [latest release](../../releases/latest).
+**Half Sword Builds** is a small launcher on the [release page for your branch](../../releases) with this
+version of the mod inside it: `Half-Sword-Builds-Windows.exe` on Windows, `Linux-Half-Sword-Builds` on Linux and Steam
+Deck (run `chmod +x Linux-Half-Sword-Builds` first). Run it, press U to install the mod, pick a class if you want one,
+and it starts the game through Steam. On Linux it also sets the Proton override from step 3. It can set your other mods
+aside for online play (press I; press it again to put them back) and pack your logs into a zip (press L; nothing is
+sent anywhere). The steps below do the same by hand.
+
+1. Download `dwmapi.dll` from the [release for your Steam branch](#which-version-do-i-need).
 2. Copy it into `<Half Sword>/HalfswordUE5/Binaries/Win64/`.
 3. **Linux / Steam Deck (Proton) only:** Proton loads its own built-in `dwmapi.dll` unless told otherwise. In Steam,
    right-click Half Sword → Properties → General → Launch Options and set:
@@ -44,12 +60,20 @@ Online multiplayer for Half Sword in one drop-in DLL. No game files are changed;
    this.
 5. Start the game and click **MULTIPLAYER** on the main menu. `HSMMod.ini` is created next to the DLL on first run.
 
-Every player needs the same mod version and the same game build (Steam build 26820056). On any other game build the
-mod logs "unsupported build" and does nothing.
+Use the same game build and mod version on every machine. For beta3, the Steam build is 24185754.
 
 ## Features
 
 ### Playing together
+
+- **Mode voting** starts on the host's **Mode** tab. Choose **Vote on mode**, then pick a different mode.
+  Everyone gets 30 seconds to vote. The host counts as one yes. More than half the lobby must agree.
+  A change to the player list cancels the vote. Passing selects the mode, and the host starts the match.
+- **Rules → Combat** has a **Bone fragility** slider. At 100% it uses the host's usual bone snapping rate.
+  Lower values make fractures from hits less likely. **Vanilla grabbing** defaults to off. In Progression,
+  turn **One life** on to have players who die spectate the rest of that fight. They rejoin after the Tavern.
+- **Giants** is under **Rules → Teams** in Teams and Team Duel. Each team gets one Giant.
+- **Ping** is shown in the player list. There is no automatic ping cutoff. Slow motion is disabled during matches.
 
 - **Steam lobbies:** host for friends or in public, invite through the Steam overlay, join from the friends list.
   Traffic goes through Steam's relay network, so no port forwarding is needed.

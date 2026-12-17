@@ -20,26 +20,39 @@ namespace hsm::session {
 enum class SaveAction : uint8_t {
     None,       // nothing to do this tick
     Backup,     // the guard comes on: back the save up (unless a backup is already there) and start blocking
-    Restore,    // the guard goes off: put the backup back, reload the game instance from it, stop blocking
+    Restore,    // recovery starts; blocking remains until CompleteRestore(true)
 };
 
 class SaveGuardPolicy {
 public:
     // One tick: joined = in a session (lobby joined or hosting); fightLevel = this machine is in a fight level.
     SaveAction Update(bool joined, bool fightLevel) {
-        if (!on_) {
+        if (state_ == State::Off) {
             if (!joined) return SaveAction::None;
-            on_ = true;
+            state_ = State::Guarded;
             return SaveAction::Backup;
         }
+        if (state_ == State::Restoring) {
+            // A player can rejoin while a locked save is waiting to be restored. Keep the original backup and resume
+            // the guarded state; a later leave starts recovery again without making a second backup.
+            if (joined || fightLevel) state_ = State::Guarded;
+            return SaveAction::None;
+        }
         if (joined || fightLevel) return SaveAction::None;
-        on_ = false;
+        state_ = State::Restoring;
         return SaveAction::Restore;
     }
-    bool Blocking() const { return on_; }   // the game's own Save Game / Reset Player Character / ... are blocked
+    // Recovery is complete only after the native layer has either put the original back or kept it aside as a
+    // conflict. A failed attempt deliberately leaves the guard on so a game save cannot race the next retry.
+    void CompleteRestore(bool complete) {
+        if (complete && state_ == State::Restoring) state_ = State::Off;
+    }
+    bool Blocking() const { return state_ != State::Off; }   // the game's own Save Game / Reset Player Character / ... are blocked
+    bool RestorePending() const { return state_ == State::Restoring; }
 
 private:
-    bool on_ = false;
+    enum class State : uint8_t { Off, Guarded, Restoring };
+    State state_ = State::Off;
 };
 
 // The levels that hold the guard after the session ends: a match level, and a solo level (the procedural dungeon), which a
@@ -57,14 +70,16 @@ inline bool RestoreLeftBackup(bool backupExists, bool ownerAlive, bool ownBackup
 // What to do with a backup file left in the save folder (found at the next start, by RestoreLeft or the startup sweep).
 //   Restore   - put it back over GameProgress.sav (the session that made it ended without restoring)
 //   KeepAside - do not touch the save; rename the backup to HSMMP_stale_<utc>_... so nothing restores it later
+//   Cleanup   - restoration was already confirmed; remove the backup and its completion marker only
 //   Ignore    - not ours to touch (no such file, our own live session's, or another live process's)
 // The stale rules (S1): an empty backup means "there was no save", and restoring it would delete one, so it is never
 // restored; a save written more than kSaveNewerSlackSec after the backup is progress made without the mod's help
 // (the mod was inert, or the session ended unseen) and the backup would wipe it.
-enum class LeftBackup : uint8_t { Ignore, Restore, KeepAside };
+enum class LeftBackup : uint8_t { Ignore, Restore, KeepAside, Cleanup };
 constexpr int64_t kSaveNewerSlackSec = 60;
 inline LeftBackup DecideLeftBackup(bool exists, bool ownerAlive, bool own, uint64_t backupBytes, int64_t backupMtimeSec,
-                                   bool saveExists, int64_t saveMtimeSec) {
+                                   bool saveExists, int64_t saveMtimeSec, bool completed = false) {
+    if (completed) return LeftBackup::Cleanup;
     if (!RestoreLeftBackup(exists, ownerAlive, own)) return LeftBackup::Ignore;
     if (backupBytes == 0) return LeftBackup::KeepAside;
     if (saveExists && saveMtimeSec - backupMtimeSec > kSaveNewerSlackSec) return LeftBackup::KeepAside;

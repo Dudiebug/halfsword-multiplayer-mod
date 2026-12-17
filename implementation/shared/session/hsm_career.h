@@ -173,6 +173,28 @@ private:
     std::set<uint8_t> out_;
 };
 
+// A player's One life elimination follows its Steam identity between the level travel that starts the next contest round
+// and a reconnect. Direct-IP peers have no stable identity, so their current entity is the best available fallback. A
+// nonzero identity deliberately does not consult the entity fallback: a replacement player on a reused slot must still
+// get a life.
+class ProgressionEliminations {
+public:
+    bool Mark(uint64_t id, uint8_t entity) {
+        if (id) return eliminatedIds_.insert(id).second;
+        return entity && eliminatedEntities_.insert(entity).second;
+    }
+    bool Contains(uint64_t id, uint8_t entity) const {
+        if (id) return eliminatedIds_.count(id) != 0;
+        return entity && eliminatedEntities_.count(entity) != 0;
+    }
+    void Clear() { eliminatedIds_.clear(); eliminatedEntities_.clear(); }
+    size_t size() const { return eliminatedIds_.size() + eliminatedEntities_.size(); }
+
+private:
+    std::set<uint64_t> eliminatedIds_;
+    std::set<uint8_t> eliminatedEntities_;
+};
+
 // How long a co-op fight's results stay up. Won: until a player holds G (the stock Talk key after a win), at most the
 // fallback (a pad player, someone away). Lost, or progression_claim_g=0: back after 3 s, as before.
 constexpr uint32_t kCoopResultsMs = 3000, kCoopClaimFallbackMs = 120000;

@@ -12,6 +12,7 @@ namespace hsm::report {
 struct Result {
     ReportJob job = ReportJob::Report;
     ReportVerdict verdict;
+    bool sent = false;   // the request body left this machine; a terminal answer may safely consume a crash signature
 };
 
 // url: https://host[:port][/base] (http only for 127.0.0.1, for testing). An empty or bad url turns reports off.

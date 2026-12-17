@@ -190,6 +190,20 @@ static void TestOutAndResults() {
     CHECK(CoopResultsMs(false, true) == kCoopResultsMs && CoopResultsMs(false, false) == kCoopResultsMs);
 }
 
+// One life follows a Steam identity over a reused entity slot; without an identity, the entity is the only safe
+// fallback and a replacement player on that slot must not inherit the old player's elimination.
+static void TestProgressionEliminations() {
+    ProgressionEliminations out;
+    CHECK(!out.Contains(77, 1) && out.size() == 0);
+    CHECK(out.Mark(77, 1) && out.Contains(77, 1));
+    CHECK(!out.Mark(77, 4) && out.Contains(77, 4));       // reconnect on another entity
+    CHECK(!out.Contains(88, 4));                         // a new identity on the reused slot
+    CHECK(out.Mark(0, 3) && out.Contains(0, 3));
+    CHECK(!out.Mark(0, 3) && !out.Contains(0, 4));        // direct-IP fallback is tied to the entity
+    out.Clear();
+    CHECK(out.size() == 0 && !out.Contains(77, 1) && !out.Contains(0, 3));
+}
+
 static void TestOnce() {
     ResultOnce once;
     CHECK(once.Take(7));
@@ -240,6 +254,7 @@ int main() {
     TestWire();
     TestContest();
     TestOutAndResults();
+    TestProgressionEliminations();
     TestOnce();
     TestOutcomeAtRematch();
     if (g_fail) { std::printf("test_hsm_career: %d failure(s)\n", g_fail); return 1; }

@@ -430,24 +430,24 @@ static void TestHostAgainstMember() {
 static void TestRowsPerFormat() {
     using V = std::vector<LobbyRow>;
     using enum LobbyRow;
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));   // 0.8.0-pre20: the tier is strength, own gear too; PR4: the tier chips sit under Gear, so no Tier row outside Crypts; every row is here, in the order the sub-tabs show them
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll, Gear::RandomTier))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll, Gear::Mirror))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TwoTeams))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(Teamed(true, 3, Gear::Mirror))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(Teamed(false, 4))) == (V{Players, Limit, Time, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::LastManStanding))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));   // Duel's rows
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll))) == (V{Players, Limit, Time, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));   // 0.8.0-pre20: the tier is strength, own gear too; PR4: the tier chips sit under Gear, so no Tier row outside Crypts; every row is here, in the order the sub-tabs show them
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll, Gear::RandomTier))) == (V{Players, Limit, Time, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::FreeForAll, Gear::Mirror))) == (V{Players, Limit, Time, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TwoTeams))) == (V{Players, Limit, Time, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(Teamed(true, 3, Gear::Mirror))) == (V{Players, Limit, Time, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Weapons, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(Teamed(false, 4))) == (V{Players, Limit, Time, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, ClearGround, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::LastManStanding))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));   // Duel's rows
     CHECK(Ids(BuildLobbyScene(InLobby(true, Format::LastManStanding, Gear::RandomTier))) == Ids(BuildLobbyScene(InLobby(true, Format::Duel, Gear::RandomTier))));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Duel))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Duel, Gear::RandomTier))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::PlayersVsBots))) == (V{Players, Time, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, Gear, Bodies, Crossbows, Strip, TimeOfDay, WaveBreak, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Zombies, Gear::RandomTier))) == (V{Players, Time, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, Gear, Weapons, Crossbows, Strip, WaveBreak, Props, NameTags, Sync}));   // 0.8.0-pre20: the bot formats take a gear setting; Zombies' arena has no day cycle and no scenarios
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::PlayersVsBots, Gear::Mirror))) == (V{Players, Time, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, Gear, Weapons, Crossbows, Strip, TimeOfDay, WaveBreak, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Duel))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Duel, Gear::RandomTier))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Gear, Weapons, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::PlayersVsBots))) == (V{Players, Time, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, FriendlyFire, Gear, Bodies, Crossbows, Strip, TimeOfDay, WaveBreak, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Zombies, Gear::RandomTier))) == (V{Players, Time, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, FriendlyFire, Gear, Weapons, Crossbows, Strip, WaveBreak, Props, NameTags, Sync}));   // 0.8.0-pre20: the bot formats take a gear setting; Zombies' arena has no day cycle and no scenarios
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::PlayersVsBots, Gear::Mirror))) == (V{Players, Time, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, FriendlyFire, Gear, Weapons, Crossbows, Strip, TimeOfDay, WaveBreak, Props, NameTags, Sync}));
     // Wave 2 integration: the team rounds and the role formats take every row that fits them. Team Duel is Duel's rows with the team rows; Riot and
     // Juggernaut deal gear, tier, build and team by role, so only the match rules, Free camera, Team colours and Crossbows remain.
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TeamDuel))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Riot))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, TeamKit, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
-    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Juggernaut))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, DeadWeight, WeaponWeight, Bite, FriendlyFire, TeamKit, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::TeamDuel))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants, Gear, Bodies, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Riot))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, FriendlyFire, TeamKit, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
+    CHECK(Ids(BuildLobbyScene(InLobby(true, Format::Juggernaut))) == (V{Players, Limit, Time, WinBy, Respawn, Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, FriendlyFire, TeamKit, Crossbows, Strip, TimeOfDay, Props, NameTags, Sync}));
     for (Format f : {Format::TwoTeams, Format::TeamDuel, Format::Riot, Format::Juggernaut}) { MatchConfig c; c.format = f; CHECK(HasTeams(f)); bool k = false; for (LobbyRow r : SettingsFor(c)) k = k || r == TeamKit; CHECK(k); }
     for (Format f : {Format::FreeForAll, Format::Duel, Format::LastManStanding, Format::PlayersVsBots, Format::Zombies}) { MatchConfig c; c.format = f; for (LobbyRow r : SettingsFor(c)) CHECK(r != TeamKit); }   // no teams (the bot formats always wear the full kit)
     { MatchConfig br; br.gear = Gear::Fists; for (LobbyRow r : SettingsFor(br)) CHECK(r != Crossbows && r != TeamKit); CHECK(SectionOf(TeamKit) == LobbySection::Teams); }
@@ -830,7 +830,7 @@ static void TestBrawl() {
     int selected = 0, brawls = 0;
     for (const ModeCard& m : s.modes) { selected += m.selected; brawls += m.brawl; }
     CHECK(selected == 1 && brawls == 1 && !s.modes[0].selected);              // the free-for-all card is not also lit
-    CHECK(Ids(s) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Bite, LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::ClearGround, LobbyRow::Props, LobbyRow::NameTags, LobbyRow::Sync}));   // no Gear, no Tier
+    CHECK(Ids(s) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Bite, LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::ClearGround, LobbyRow::Props, LobbyRow::NameTags, LobbyRow::Sync}));   // no Gear, no Tier
     CHECK(RowOf(s, LobbyRow::Gear) == nullptr && RowOf(s, LobbyRow::Tier) == nullptr);
     LobbyScene own = BuildLobbyScene(InLobby(true));
     CHECK(own.modes[0].selected && !own.modes[kModeOrderCount].selected && RowOf(own, LobbyRow::Gear) != nullptr);
@@ -969,7 +969,8 @@ static void TestDamage() {
     LobbyLocal m = InLobby(false, Format::FreeForAll);
     CHECK(!Need(BuildLobbyScene(m), LobbyRow::Damage).enabled);                 // the host's alone
     LobbyLocal prog = InLobby(true, Format::FreeForAll); prog.progression = true;
-    CHECK(Ids(BuildLobbyScene(prog)) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::ScaleFights, LobbyRow::Props}));   // co-op takes them too, and the Props row (#4863)
+    CHECK(Ids(BuildLobbyScene(prog)) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight, LobbyRow::WeaponWeight,
+                                                               LobbyRow::VanillaGrabbing, LobbyRow::ScaleFights, LobbyRow::OneLife, LobbyRow::Props}));   // co-op takes them too, and the Props row (#4863)
 }
 
 // The Dead weight and Weapon weight rows: 50% of the game's 0..1 sliders (its own default) unless the host moves them,
@@ -1012,6 +1013,36 @@ static void TestWeights() {
     CHECK(Need(BuildLobbyScene(l), LobbyRow::DeadWeight).value == "20%" && Need(BuildLobbyScene(l), LobbyRow::WeaponWeight).value == "75%");
     LobbyLocal guest = InLobby(false, Format::FreeForAll);
     CHECK(!Need(BuildLobbyScene(guest), LobbyRow::DeadWeight).enabled && !Need(BuildLobbyScene(guest), LobbyRow::WeaponWeight).enabled);   // the host's alone
+}
+
+static void TestCombatControls() {
+    MatchConfig c;
+    CHECK(c.boneFragilityPct == 100 && !c.vanillaGrabbing && !c.progressionOneLife);
+    c.boneFragilityPct = 255;
+    CHECK(Sanitize(c).boneFragilityPct == kBoneFragilityMaxPct);
+    CHECK(WeightField(c, LobbyRow::BoneFragility) == &c.boneFragilityPct);
+    c.boneFragilityPct = 100;
+    CHECK(StepSetting(c, LobbyRow::BoneFragility, 1).boneFragilityPct == 105 && StepSetting(c, LobbyRow::BoneFragility, -1).boneFragilityPct == 95);
+    c.boneFragilityPct = 200;
+    CHECK(StepSetting(c, LobbyRow::BoneFragility, 1).boneFragilityPct == 200);
+    c.boneFragilityPct = 0;
+    CHECK(StepSetting(c, LobbyRow::BoneFragility, -1).boneFragilityPct == 0);
+
+    LobbyLocal l = InLobby(true, Format::FreeForAll);
+    CHECK(Need(BuildLobbyScene(l), LobbyRow::BoneFragility).label == "Bone fragility" && Need(BuildLobbyScene(l), LobbyRow::BoneFragility).value == "100%");
+    CHECK(Need(BuildLobbyScene(l), LobbyRow::VanillaGrabbing).value == "Off" && Need(BuildLobbyScene(l), LobbyRow::VanillaGrabbing).enabled);
+    l.config.boneFragilityPct = 150; l.config.vanillaGrabbing = true;
+    CHECK(Need(BuildLobbyScene(l), LobbyRow::BoneFragility).value == "150%" && Need(BuildLobbyScene(l), LobbyRow::VanillaGrabbing).value == "On");
+    LobbyLocal guest = InLobby(false, Format::FreeForAll);
+    CHECK(!Need(BuildLobbyScene(guest), LobbyRow::BoneFragility).enabled && !Need(BuildLobbyScene(guest), LobbyRow::VanillaGrabbing).enabled);
+
+    LobbyLocal prog = InLobby(true, Format::FreeForAll); prog.progression = true;
+    CHECK(Need(BuildLobbyScene(prog), LobbyRow::OneLife).value == "Off" && Need(BuildLobbyScene(prog), LobbyRow::OneLife).enabled);
+    prog.config.progressionOneLife = true;
+    CHECK(Need(BuildLobbyScene(prog), LobbyRow::OneLife).value == "On");
+    prog.progression = false;
+    CHECK(RowOf(BuildLobbyScene(prog), LobbyRow::OneLife) == nullptr);
+    CHECK(StepSetting(c, LobbyRow::VanillaGrabbing, 1).vanillaGrabbing && StepSetting(c, LobbyRow::OneLife, 1).progressionOneLife);
 }
 
 static void TestModdedMaps() {
@@ -1352,7 +1383,7 @@ static void TestTaggerSpeedRow() {
     c.taggerSpeedPct = 100; CHECK(StepSetting(c, R::TaggerSpeed, 1).taggerSpeedPct == 110 && StepSetting(c, R::TaggerSpeed, -1).taggerSpeedPct == 120);
     c.taggerSpeedPct = 105; CHECK(StepSetting(c, R::TaggerSpeed, 1).taggerSpeedPct == 100 && StepSetting(c, R::TaggerSpeed, -1).taggerSpeedPct == 120);   // unknown: like the other steppers
     c.taggerSpeedPct = 110;
-    CHECK(SettingsFor(c) == (std::vector<R>{R::Limit, R::Respawn, R::Fuse, R::TaggerSpeed, R::Damage, R::DeadWeight, R::WeaponWeight, R::Sync}));
+    CHECK(SettingsFor(c) == (std::vector<R>{R::Limit, R::Respawn, R::Fuse, R::TaggerSpeed, R::Damage, R::BoneFragility, R::DeadWeight, R::WeaponWeight, R::VanillaGrabbing, R::Sync}));
     for (int i = 0; i < kFormatCount; ++i) {
         if (Format(i) == Format::Tag) continue;
         MatchConfig m; m.format = Format(i);
@@ -1596,7 +1627,7 @@ static void TestSectionTable() {
     struct Sec { LobbySection s; std::vector<R> rows; };
     const std::vector<Sec> mock = {
         {LobbySection::Match, {R::Players, R::Battle, R::Gather, R::CryptsRun, R::CryptsTier, R::FightMap, R::Limit, R::Time, R::WinBy, R::Respawn, R::Fuse, R::TaggerSpeed, R::HeadStart, R::ClassPower}},
-        {LobbySection::Combat, {R::Damage, R::DeadWeight, R::WeaponWeight, R::Bite, R::ScaleFights}},
+        {LobbySection::Combat, {R::Damage, R::BoneFragility, R::DeadWeight, R::WeaponWeight, R::VanillaGrabbing, R::Bite, R::ScaleFights, R::OneLife}},
         {LobbySection::Teams, {R::Teams, R::FriendlyFire, R::MyTeam, R::TeamKit, R::Shuffle, R::Giants}},
         {LobbySection::Gear, {R::Gear, R::Tier, R::Bodies, R::Weapons, R::Crossbows, R::Strip, R::KeepKit}},
         {LobbySection::World, {R::TimeOfDay, R::WaveBreak, R::ClearGround, R::Props, R::NameTags, R::Sync}},
@@ -1619,7 +1650,8 @@ static void TestSectionTable() {
     CHECK(SectionOf(R::Players) == LobbySection::Match && SectionOf(R::WinBy) == LobbySection::Match && SectionOf(R::ClassPower) == LobbySection::Match);
     CHECK(SectionOf(R::Strip) == LobbySection::Gear && SectionOf(R::KeepKit) == LobbySection::Gear);
     CHECK(SectionOf(R::Props) == LobbySection::World && SectionOf(R::TimeOfDay) == LobbySection::World);
-    CHECK(SectionOf(R::Damage) == LobbySection::Combat && SectionOf(R::DeadWeight) == LobbySection::Combat && SectionOf(R::WeaponWeight) == LobbySection::Combat);
+    CHECK(SectionOf(R::Damage) == LobbySection::Combat && SectionOf(R::BoneFragility) == LobbySection::Combat && SectionOf(R::DeadWeight) == LobbySection::Combat &&
+          SectionOf(R::WeaponWeight) == LobbySection::Combat && SectionOf(R::VanillaGrabbing) == LobbySection::Combat && SectionOf(R::OneLife) == LobbySection::Combat);
     // A scene lists its rows section by section.
     for (Format f : {Format::FreeForAll, Format::TwoTeams, Format::Duel, Format::PlayersVsBots, Format::Tag}) {
         const LobbyScene sc = BuildLobbyScene(InLobby(true, f));
@@ -1744,6 +1776,7 @@ int main() {
     TestBuildMismatch();
     TestDamage();
     TestWeights();
+    TestCombatControls();
     TestGroupsAndSections(); TestModeSections();
     TestClassLine();
     TestSummary();

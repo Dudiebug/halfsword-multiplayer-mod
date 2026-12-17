@@ -979,6 +979,37 @@ void FighterRig::Drive(const sync::FighterCommand& cmd) {
         if (weapons_[w].read && !weapons_[w].driven && !Pinned(w) && GripLoose(w)) HoldStill(weapons_[w]);
 }
 
+uint32_t FighterRig::RecoverArmsAfterPoseGap(const sync::PoseFrame& target, const sync::FighterNow& now, bool cut, bool stale,
+                                             double extrapolatedMs, uint32_t heldBones, double nowMs, double dtS) {
+    if (!StillValid()) {
+        poseRecovery_.Reset();
+        return 0;
+    }
+    const uint32_t blocked = sync::PoseRecoveryBlockedArmBones(heldBones, pinned_, HasTwoHandPose());
+    const uint32_t bad = !stale && poseRecovery_.NeedsMeasurement(cut, extrapolatedMs) ? sync::PoseRecoveryErrorBones(now, target) : 0;
+    const sync::PoseRecoveryDecision decision = poseRecovery_.Observe(nowMs, cut, stale, extrapolatedMs, bad, blocked);
+    if (!decision.Resync()) return 0;
+
+    const sync::ServoParams params;
+    const double h = sync::ClampDt(dtS, params);
+    uint32_t recovered = 0;
+    for (int i = 0; i < sync::kPoseBones; ++i) {
+        if (!(decision.bones & (uint32_t{1} << i)) || !sync::kPoseHasBody[size_t(i)] || !now.valid[size_t(i)]) continue;
+        const sync::BodyTarget tg = sync::TargetOf(target.bones[size_t(i)]);
+        const sync::ServoCommand command = sync::ArmCatchUp(now.bones[size_t(i)], tg, h);
+        setLin_.put(0, ToF(command.vel)).put(1, false).put(2, bones_[size_t(i)]);
+        setLin_.invoke(mesh_);
+        setAng_.put(0, ToF(command.angVelDeg)).put(1, false).put(2, bones_[size_t(i)]);
+        setAng_.invoke(mesh_);
+        recovered |= uint32_t{1} << i;
+    }
+    if (recovered && decision.began) {
+        HSM_LOG("rig: %s: pose-gap arm recovery bones 0x%08x (error 80uu/35deg, held 150ms)",
+                ObjectName(willie_).c_str(), recovered);
+    }
+    return recovered;
+}
+
 void FighterRig::Nudge(const sync::Reconciler::Nudge& n) {
     if (!StillValid()) return;
     for (int i = 0; i < sync::kPoseBones; ++i) {

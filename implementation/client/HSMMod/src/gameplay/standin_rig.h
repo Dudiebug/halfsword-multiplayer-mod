@@ -15,6 +15,7 @@
 #include "gameplay/standin_slots.h"
 #include "sync/hsm_hand_dump.h"
 #include "sync/hsm_held.h"
+#include "sync/hsm_pose_recovery.h"
 #include "sync/hsm_reconcile.h"
 #include "sync/hsm_standin.h"
 #include "sync/hsm_two_hand_pose.h"
@@ -57,6 +58,11 @@ public:
     // driven this frame is held still. A flail head is driven whenever commanded and not pinned, also while a locked
     // hand carries its weapon: the chain between them is free.
     void Drive(const sync::FighterCommand& cmd);
+    // After a playback gap, pulls only arm bodies that remain materially away from a fresh target. The
+    // shared gate holds through stale data and skips local grabs, pinned weapons and active two-hand poses.
+    // Call after Drive and grip writers so the bounded correction is the final arm velocity for this frame.
+    uint32_t RecoverArmsAfterPoseGap(const sync::PoseFrame& target, const sync::FighterNow& now, bool cut, bool stale,
+                                     double extrapolatedMs, uint32_t heldBones, double nowMs, double dtS);
     // Rev 42 (sync/hsm_reconcile.h): adds each body's share of a correction to its velocity (bAddToCurrent), so a fighter
     // that moves by its own muscles keeps that motion and only drifts back onto the truth. Bodies and held weapons only;
     // grips and the slots are left as they are. Needs Bind, not Neutralise.
@@ -294,6 +300,7 @@ private:
     bool typesLogged_ = false;
     sync::V3 pelvis_{};                                      // this frame's Read
     bool pelvisRead_ = false;
+    sync::PoseGapRecovery poseRecovery_;
     ue::UObject* failLogged_ = nullptr;                      // the fighter whose bind failure was logged
     ue::UClass* primitiveClass_ = nullptr;                   // "PrimitiveComponent", for ScanParts
     StandInSlots slots_;                                     // the sheathed weapons (standin_slots.h)

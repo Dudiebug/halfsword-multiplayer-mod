@@ -211,6 +211,7 @@ void Lobby::Tick() {
         }
     }
     StrandTick();
+    if (InLobby() && (vote_.view.result != ModeBallot::Result::None || !sentBallot_.empty())) TickModeVote();
 }
 
 // Public #4296: a host lost its internet for 20 s. Steam dropped it from the lobby and named another member the owner;
@@ -408,6 +409,7 @@ void Lobby::Join(steam::SteamId lobby, const std::string& password) {
 }
 
 void Lobby::Enter(steam::SteamId lobby) {
+    vote_ = {}; sentBallot_.clear(); nextVotePoll_ = clearVoteAt_ = answerSerial_ = 0;
     lobby_ = lobby; state_ = State::InLobby; owner_ = steam::LobbyOwner(lobby);
     steam::SetMemberData(lobby_, "hsm_ver", kModVersion);
     steam::SetMemberData(lobby_, "hsm_mod", ModBuild());   // the lobby names every other player on another build
@@ -427,6 +429,7 @@ void Lobby::Enter(steam::SteamId lobby) {
 }
 
 void Lobby::Leave() {
+    vote_ = {}; sentBallot_.clear();
     if (state_ != State::InLobby && state_ != State::Joining) return;
     steam::LeaveLobby(state_ == State::Joining ? joining_ : lobby_);
     for (const LobbyMember& m : members_) if (m.id != steam::MySteamId() && onMemberLeft) onMemberLeft(m.id);
@@ -475,6 +478,9 @@ MatchConfig Lobby::config() const {
     c.giants = steam::LobbyData(lobby_, "hsm_giant") == "1";                                                // none: Off
     c.biteOff = steam::LobbyData(lobby_, "hsm_bite") == "0";                                                // none: On (an older host has no row)
     c.scaleFightsOff = steam::LobbyData(lobby_, "hsm_pscl") == "0";                                         // none: On (Scale fights)
+    c.progressionOneLife = steam::LobbyData(lobby_, "hsm_life") == "1";
+    c.vanillaGrabbing = steam::LobbyData(lobby_, "hsm_vgrab") == "1";
+    c.boneFragilityPct = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_bone"), 100), 0, int(kBoneFragilityMaxPct)));
     c.ownBodies = steam::LobbyData(lobby_, "hsm_body") == "1";                                             // none: Same for all
     c.keepKit = steam::LobbyData(lobby_, "hsm_keep") == "1";                                               // none: New each fight
     c.scenario = ScenarioFromKey(steam::LobbyData(lobby_, "hsm_scen"));                              // none: Standard
@@ -517,6 +523,9 @@ void Lobby::SetConfig(const MatchConfig& in) {
     steam::SetLobbyData(lobby_, "hsm_strip", c.stripOff ? "0" : "1");
     steam::SetLobbyData(lobby_, "hsm_bite", c.biteOff ? "0" : "1");
     steam::SetLobbyData(lobby_, "hsm_pscl", c.scaleFightsOff ? "0" : "1");
+    steam::SetLobbyData(lobby_, "hsm_life", c.progressionOneLife ? "1" : "0");
+    steam::SetLobbyData(lobby_, "hsm_vgrab", c.vanillaGrabbing ? "1" : "0");
+    steam::SetLobbyData(lobby_, "hsm_bone", std::to_string(c.boneFragilityPct));
     steam::SetLobbyData(lobby_, "hsm_giant", c.giants ? "1" : "0");
     steam::SetLobbyData(lobby_, "hsm_keep", c.keepKit ? "1" : "0");
     steam::SetLobbyData(lobby_, "hsm_body", c.ownBodies ? "1" : "0");
@@ -621,8 +630,101 @@ void Lobby::RepublishMyCard() {
 
 void Lobby::SetReady(bool ready) { if (InLobby()) steam::SetMemberData(lobby_, "ready", ready ? "1" : "0"); }
 
+// Use the same cards as the panel so unavailable modes cannot win a stale ballot.
+std::vector<ModeCard> Lobby::CurrentModes() const {
+    LobbyLocal l;
+    l.phase = LobbyPhase::InLobby; l.host = IsHost();
+    l.config = config(); l.progression = Progression();
+    l.playerCount = PlayerCount(); l.maxPlayers = MaxPlayers();
+    return BuildLobbyScene(l).modes;
+}
+
+void Lobby::PickMode(const ModeCard& mode) {
+    if (!IsHost() || !mode.enabled || !mode.shown) return;
+    CancelModeVote();
+    if (mode.progression) { SetProgression(true); return; }
+    if (Progression()) SetProgression(false);
+    const MatchConfig c = config();
+    const MatchConfig next = SelectMode(c, mode.format, mode.brawl, mode.crypts, mode.blossfechten, mode.graveRobbers, mode.coopCrypts);
+    if (next.format != c.format || next.gear != c.gear || next.scenario != c.scenario ||
+        next.graveRobbers != c.graveRobbers || next.coopCrypts != c.coopCrypts) {
+        SetConfig(next);
+        ClearOverrides();
+    }
+}
+
+static uint64_t BallotTime() {
+    using namespace std::chrono;
+    return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+bool Lobby::ProposeMode(size_t card) {
+    if (!IsHost() || ServerLobby() || steam::LobbyData(lobby_, "state") != "menu") return false;
+    const auto ids = steam::LobbyMembers(lobby_);
+    if (!vote_.Start(owner_, card, {ids.begin(), ids.end()}, BallotTime(), CurrentModes())) return false;
+    clearVoteAt_ = nextVotePoll_ = 0;
+    sentBallot_ = vote_.view.Encode();
+    if (!steam::SetLobbyData(lobby_, "hsm_modevote", sentBallot_)) {
+        vote_ = {}; sentBallot_.clear();
+        return false;
+    }
+    HSM_LOG("lobby: vote for mode %zu started with %u players", card, vote_.view.total);
+    return true;
+}
+
+void Lobby::AnswerModeVote(uint64_t serial, bool yes) {
+    const auto& v = vote_.view;
+    if (!InLobby() || IsHost() || !v.open() || v.owner != owner_ || serial != v.serial) return;
+    steam::SetMemberData(lobby_, "hsm_answer", v.Answer(yes));
+    answerSerial_ = serial; answerYes_ = yes;
+}
+
+void Lobby::CancelModeVote() {
+    if (IsHost() && vote_.view.open()) {
+        vote_.view.result = ModeBallot::Result::Cancelled;
+        nextVotePoll_ = 0;
+    }
+}
+
+void Lobby::TickModeVote() {
+    using Result = ModeBallot::Result;
+    const uint64_t now = BallotTime();
+    if (now < nextVotePoll_) return;
+    nextVotePoll_ = now + 250;
+    if (!IsHost()) {
+        const auto current = ModeBallot::Read(steam::LobbyData(lobby_, "hsm_modevote"), owner_);
+        if (current.serial != vote_.view.serial) answerSerial_ = 0;
+        vote_.view = current;
+        return;
+    }
+    auto& v = vote_.view;
+    if (v.open()) {
+        if (steam::LobbyOwner(lobby_) != v.owner || steam::LobbyData(lobby_, "state") != "menu") CancelModeVote();
+        else {
+            std::vector<std::pair<uint64_t, std::string>> answers;
+            for (const auto id : steam::LobbyMembers(lobby_))
+                answers.emplace_back(id, steam::MemberData(lobby_, id, "hsm_answer"));
+            if (vote_.Tick(now, answers) == Result::Passed) {
+                const auto modes = CurrentModes();
+                if (ModeVote::Available(v.card, modes)) PickMode(modes[v.card]);
+                else v.result = Result::Cancelled;
+            }
+        }
+    }
+    if (!v.open() && v.result != Result::None) {
+        if (!clearVoteAt_) {
+            HSM_LOG("lobby: mode %zu vote ended (%d), %u yes, %u no of %u", v.card, int(v.result), v.yes, v.no, v.total);
+            clearVoteAt_ = now + 6000;
+        }
+        if (now >= clearVoteAt_) { vote_ = {}; clearVoteAt_ = 0; }
+    }
+    const std::string text = v.result == Result::None ? "" : v.Encode();
+    if (text != sentBallot_ && steam::SetLobbyData(lobby_, "hsm_modevote", text)) sentBallot_ = text;
+}
+
 void Lobby::SetPublicState(const std::string& state, const std::string& map, const std::string& mode) {
     if (!IsHost()) return;
+    if (state != "menu") CancelModeVote();
     steam::SetLobbyData(lobby_, "state", state); steam::SetLobbyData(lobby_, "map", map); steam::SetLobbyData(lobby_, "mode", mode);
 }
 
@@ -671,12 +773,20 @@ void Lobby::RefreshMembers() {
     if (owner && owner != owner_) {           // host left and Steam promoted someone
         const steam::SteamId old = owner_;
         owner_ = owner;
+        vote_ = {}; answerSerial_ = nextVotePoll_ = clearVoteAt_ = 0;
+        sentBallot_.clear();
+        if (IsHost()) steam::SetLobbyData(lobby_, "hsm_modevote", "");
         if (!onOwnerChanged || !onOwnerChanged(old, owner)) {
             SetStatus("Host left the lobby");
             Leave();
             return;
         }
         SetStatus(owner == steam::MySteamId() ? "The host left. You are the new host." : "The host left. " + (steam::PersonaName(owner).empty() ? std::string("Another player") : steam::PersonaName(owner)) + " is the new host.");
+    }
+    if (!IsHost()) {
+        // Steam sends a lobby-data event to every member, including when a vote begins or ends.
+        nextVotePoll_ = 0;
+        TickModeVote();
     }
     std::vector<steam::SteamId> ids = steam::LobbyMembers(lobby_);
     const bool synced = !members_.empty();   // the first refresh after Enter lists whoever was here: not "joined" lines

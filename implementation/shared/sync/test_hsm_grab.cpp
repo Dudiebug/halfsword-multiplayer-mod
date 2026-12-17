@@ -704,6 +704,28 @@ static void TestDownCarry() {
     CHECK(!GrabBlocksSnap(1u << 3, 400.0) && !GrabBlocksSnap(0, 160.0));
 }
 
+static void TestFighterGrabAuthority() {
+    using hsm::sync::FighterGrabHandoffEnabled;
+    using hsm::sync::NativeFighterGrabAvailable;
+
+    // The new rule is opt-in: owner sync keeps the existing custom pull by default.
+    CHECK(!FighterGrabHandoffEnabled(false, false, false));
+    CHECK(!NativeFighterGrabAvailable(false, false, false));
+
+    // Vanilla fighter grabs use the existing owner-authoritative hand-off.  Host physics already
+    // has both bodies locally and must not start an extra hand-off.
+    CHECK(FighterGrabHandoffEnabled(true, false, false));
+    CHECK(NativeFighterGrabAvailable(true, false, false));
+    CHECK(!FighterGrabHandoffEnabled(true, true, false));
+    CHECK(NativeFighterGrabAvailable(true, true, false));
+
+    // The old per-machine hand_off rule remains unchanged, including when the lobby rule is off.
+    CHECK(FighterGrabHandoffEnabled(false, false, true));
+    CHECK(NativeFighterGrabAvailable(false, false, true));
+    CHECK(!FighterGrabHandoffEnabled(false, true, true));
+    CHECK(NativeFighterGrabAvailable(false, true, true));
+}
+
 int main() {
     TestRoundTrip();
     TestRejects();
@@ -715,6 +737,7 @@ int main() {
     TestDropTarget();
     TestPullLaw();
     TestDownCarry();
+    TestFighterGrabAuthority();
     // A Grappler carries a fighter on its feet the way a body is carried, and nobody else does.
     if (!(sync::GrabCarried(false, true) && sync::GrabCarried(true, false) && !sync::GrabCarried(false, false))) { std::printf("GrabCarried\n"); ++g_fail; }
     if (g_fail) { std::printf("test_hsm_grab: %d check(s) failed\n", g_fail); return 1; }

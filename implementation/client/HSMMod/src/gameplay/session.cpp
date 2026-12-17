@@ -381,10 +381,21 @@ struct ActorRef {
     void Clear() { obj = nullptr; index = -1; }
 };
 
+// A foe entry is an actor identity as well as a bot entity.  The entity map can keep the same size when one body leaves
+// and a different stock body is adopted into its slot, so ScaleFightsTick cannot use the count alone to confirm a spawn.
+struct ScaleFoeEntry {
+    uint8_t entity = 0;
+    ActorRef actor;
+    bool operator==(const ScaleFoeEntry& other) const {
+        return entity == other.entity && actor.obj == other.actor.obj && actor.index == other.actor.index;
+    }
+};
+
 
 class SessionImpl final : public Session {
 public:
     explicit SessionImpl(const Config& c) : cfg_(c) {
+        ArmReportFactsSnapshot();   // retain the prior process in memory, then mark this launch unknown until its first tick
         adapter_.SetHairSettle(cfg_.hairSettle);
         adapter_.SetHairHideFirst(cfg_.hairHideFirst);
         adapter_.SetHairPauseFirst(cfg_.hairPauseFirst);
@@ -1640,7 +1651,7 @@ public:
         adapter_.SwallowTavernHub(cfg_.loadoutTrial && modPauseMatch_);   // the trial's inventory screen makes the Tavern's hub menu on its way out
         adapter_.SuppressStockScreens(joined && MatchLevel(), true, modPauseMatch_ && ui::PausePanelReady());   // the panel is the pause menu: a pause screen the game makes is skipped
         if (stockFlowGuard_ && adapter_.ResetTimeDilation() && ++timeReset_ % 100 == 1)
-            HSM_LOG("session: world time was not normal speed during a session match; reset (%u time(s))", timeReset_);
+            HSM_LOG("session: stock global/local slow motion was active during a session match; reset (%u time(s))", timeReset_);
         if (stockFlowGuard_ && adapter_.GamePaused()) {   // owner sync: a paused game stops this player's stream
             adapter_.SetGamePaused(false);
             if (++unpaused_ % 100 == 1) HSM_LOG("session: game was paused during an owner-sync match; unpaused (%u time(s))", unpaused_);
@@ -3133,6 +3144,7 @@ public:
     }
     void SetHelpImprove(bool on) override {
         cfg_.helpImprove = on;
+        if (!on) ClearReportFactsSnapshot();
         hitProbe_.SetOn(on);
         standIns_.SetAudit(on);   // stop and discard motion diagnostics immediately when consent is withdrawn
         cfg_.helpImproveAsked = true;
@@ -3151,6 +3163,20 @@ public:
             const bool manual = filing && reportIsManual_;
             const bool sameSession = reportSession_ == sessionGen_;   // a late answer is not shared into another session (R2)
             if (filing) reportIsManual_ = false;
+            if (r->job == ReportJob::Crash && crashReportInFlight_) {
+                crashReportInFlight_ = false;
+                if (CrashReportAttemptConsumed(v.outcome, r->sent)) {
+                    RememberCrashSent();
+                    crashReportResolved_ = true;
+                } else if (crashReportAttempts_ >= kCrashReportMaxAttempts) {
+                    crashReportResolved_ = true;
+                    HSM_LOG("report: the crash report failed before sending after %u attempts; no signature was persisted", unsigned(crashReportAttempts_));
+                } else {
+                    crashReportRetryAt_ = now + kCrashReportRetryMs;
+                    HSM_LOG("report: the crash report did not leave this machine; retrying (attempt %u/%u)",
+                            unsigned(crashReportAttempts_ + 1), kCrashReportMaxAttempts);
+                }
+            }
             // The cooldown counts reports the relay may have filed: a lost answer is no reason to send it again (R10).
             if (manual && v.outcome != ReportOutcome::NotSent && v.outcome != ReportOutcome::Refused) { reportedOnce_ = true; lastReportAt_ = now; }
             bool shared = false;
@@ -3161,6 +3187,7 @@ public:
             }
             ReportOutcomeToPlayer(ReportOutcomeLine(r->job, v, shared), notices::ReportResult(r->job, v, shared));
         }
+        if (cfg_.helpImprove && (!crashFactsSnapshotAt_ || DueAt(now, crashFactsSnapshotAt_))) SaveReportFactsSnapshot(now);
         ReportOutcomeFlush();
         if (!report::Busy() && SessionUp()) {              // a crash report filed before this session: shared once
             std::string id, token;
@@ -3207,51 +3234,150 @@ public:
         return true;
     }
 
-    // help_improve: the last session's log ends in a crash (crash_log.cpp): report it once, at the first tick of this one.
-    // The report's text is the crash line only; both logs go to the relay redacted as for /report.
-    void CrashReportAtStart() {
-        if (crashChecked_) return;
-        crashChecked_ = true;
-        std::string tail;
-        if (FILE* f = _wfopen(InstanceFilePath(L"HSMMod", L".prev.log").c_str(), L"rb")) {
+    void LoadReportFactsSnapshot() {
+        if (crashFactsLoaded_) return;
+        crashFactsLoaded_ = true;
+        crashFacts_ = UnknownReportFacts();
+        std::string json;
+        if (FILE* f = _wfopen(InstanceFilePath(L"HSMMod", L".crashfacts").c_str(), L"rb")) {
             if (std::fseek(f, 0, SEEK_END) == 0) {
                 const long size = std::ftell(f);
-                const long from = size > long(kCrashTailBytes) ? size - long(kCrashTailBytes) : 0;
-                if (size > 0 && std::fseek(f, from, SEEK_SET) == 0) {
-                    tail.resize(size_t(size - from));
-                    tail.resize(std::fread(tail.data(), 1, tail.size(), f));
+                if (size > 0 && size <= 8192 && std::fseek(f, 0, SEEK_SET) == 0) {
+                    json.resize(size_t(size));
+                    json.resize(std::fread(json.data(), 1, json.size(), f));
                 }
             }
             std::fclose(f);
         }
-        const std::string line = CrashLineOf(tail);
-        if (line.empty()) return;
+        if (!json.empty() && !ReportFactsFromJson(json, crashFacts_)) {
+            crashFacts_ = UnknownReportFacts();
+            HSM_LOG("report: previous-session crash facts were invalid; missing fields are unknown");
+        }
+    }
+
+    bool WriteReportFactsSnapshot(const std::string& json) {
+        const std::wstring path = InstanceFilePath(L"HSMMod", L".crashfacts"), tmp = path + L".tmp";
+        bool wrote = false;
+        if (FILE* f = _wfopen(tmp.c_str(), L"wb")) {
+            wrote = std::fwrite(json.data(), 1, json.size(), f) == json.size();
+            wrote = std::fclose(f) == 0 && wrote;
+        }
+        const bool moved = wrote && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!moved) DeleteFileW(tmp.c_str());
+        return moved;
+    }
+
+    void ArmReportFactsSnapshot() {
         if (!cfg_.helpImprove) {
-            HSM_LOG("report: the last session crashed (%s); help_improve is off, nothing sent", line.c_str());
-            // Said once, where the player can see it (held like a report outcome until the chat or the page is up).
-            if (report::Enabled())
-                ReportOutcomeToPlayer("The game crashed last session. Turn on HELP IMPROVE THE MOD on the multiplayer page "
-                                      "(or the Esc menu in a match) to send crash reports automatically.", notices::Make(notices::Id::CrashHint));
+            crashFactsLoaded_ = true;
+            crashFacts_ = UnknownReportFacts();
+            const std::string unknown = ReportFactsJson(crashFacts_);
+            if (WriteReportFactsSnapshot(unknown)) crashFactsSnapshotJson_ = unknown;
+            else { DeleteFileW(InstanceFilePath(L"HSMMod", L".crashfacts").c_str()); crashFactsSnapshotJson_.clear(); }
             return;
         }
-        if (!report::Enabled() || report::Busy()) { HSM_LOG("report: the last session crashed; reports are off or busy, not sent"); return; }
-        // The same crash at every start is sent once a day (session/hsm_report.h CrashReportDue).
+        LoadReportFactsSnapshot();
+        const std::string unknown = ReportFactsJson(UnknownReportFacts());
+        if (WriteReportFactsSnapshot(unknown)) crashFactsSnapshotJson_ = unknown;
+        else { DeleteFileW(InstanceFilePath(L"HSMMod", L".crashfacts").c_str()); crashFactsSnapshotJson_.clear(); }
+    }
+
+    void ClearReportFactsSnapshot() {
+        crashFactsLoaded_ = true;
+        crashFacts_ = UnknownReportFacts();
+        crashFactsSnapshotAt_ = 0;
+        const std::string unknown = ReportFactsJson(crashFacts_);
+        if (WriteReportFactsSnapshot(unknown)) crashFactsSnapshotJson_ = unknown;
+        else { DeleteFileW(InstanceFilePath(L"HSMMod", L".crashfacts").c_str()); crashFactsSnapshotJson_.clear(); }
+    }
+
+    void SaveReportFactsSnapshot(uint32_t now) {
+        if (!cfg_.helpImprove) return;
+        crashFactsSnapshotAt_ = now + kCrashFactsSnapshotMs;
+        const std::string json = ReportFactsJson(ReportFactsNow());
+        if (json == crashFactsSnapshotJson_) return;
+        if (WriteReportFactsSnapshot(json)) crashFactsSnapshotJson_ = json;
+    }
+
+    void LoadCrashSent() {
         const std::wstring sentPath = InstanceFilePath(L"HSMMod", L".crashsent");
-        const std::string sig = CrashSignature(line);
+        if (FILE* f = _wfopen(sentPath.c_str(), L"rb")) {
+            char buf[512] = {};
+            if (std::fscanf(f, "%lld", &crashLastAt_) == 1 && std::fgetc(f) != EOF && std::fgets(buf, sizeof buf, f)) crashLastSig_ = buf;
+            while (!crashLastSig_.empty() && (crashLastSig_.back() == '\n' || crashLastSig_.back() == '\r')) crashLastSig_.pop_back();
+            std::fclose(f);
+        }
+    }
+
+    void RememberCrashSent() {
+        if (crashSignature_.empty()) return;
+        const std::wstring path = InstanceFilePath(L"HSMMod", L".crashsent"), tmp = path + L".tmp";
         const int64_t now = int64_t(std::time(nullptr));
-        {
-            long long lastAt = 0; std::string lastSig;
-            if (FILE* f = _wfopen(sentPath.c_str(), L"rb")) {
-                char buf[512] = {};
-                if (std::fscanf(f, "%lld", &lastAt) == 1 && std::fgetc(f) != EOF && std::fgets(buf, sizeof buf, f)) lastSig = buf;
-                while (!lastSig.empty() && (lastSig.back() == '\n' || lastSig.back() == '\r')) lastSig.pop_back();
+        bool wrote = false;
+        if (FILE* f = _wfopen(tmp.c_str(), L"wb")) {
+            wrote = std::fprintf(f, "%lld\n%s\n", static_cast<long long>(now), crashSignature_.c_str()) > 0;
+            wrote = std::fclose(f) == 0 && wrote;
+        }
+        const bool moved = wrote && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (moved) {
+            crashLastAt_ = now;
+            crashLastSig_ = crashSignature_;
+        } else DeleteFileW(tmp.c_str());
+    }
+
+    // help_improve: the last session's log ends in a crash (crash_log.cpp): report it at the first available tick. The
+    // previous session's facts are loaded before this process writes its own snapshot, so a relaunch cannot be reported
+    // as the crashed session.
+    void CrashReportAtStart() {
+        if (!crashChecked_) {
+            crashChecked_ = true;
+            std::string tail;
+            if (FILE* f = _wfopen(InstanceFilePath(L"HSMMod", L".prev.log").c_str(), L"rb")) {
+                if (std::fseek(f, 0, SEEK_END) == 0) {
+                    const long size = std::ftell(f);
+                    const long from = size > long(kCrashTailBytes) ? size - long(kCrashTailBytes) : 0;
+                    if (size > 0 && std::fseek(f, from, SEEK_SET) == 0) {
+                        tail.resize(size_t(size - from));
+                        tail.resize(std::fread(tail.data(), 1, tail.size(), f));
+                    }
+                }
                 std::fclose(f);
             }
-            if (!CrashReportDue(lastSig, int64_t(lastAt), sig, now)) { HSM_LOG("report: the last session crashed the same way as the one reported today; not sent again: %s", line.c_str()); return; }
+            crashLine_ = CrashLineOf(tail);
+            if (crashLine_.empty()) { crashReportResolved_ = true; return; }
+            LoadReportFactsSnapshot();
+            crashSignature_ = CrashSignature(crashLine_);
+            LoadCrashSent();
+            if (!CrashReportDue(crashLastSig_, crashLastAt_, crashSignature_, int64_t(std::time(nullptr)))) {
+                crashReportResolved_ = true;
+                HSM_LOG("report: the last session crashed the same way as the one reported today; not sent again: %s", crashLine_.c_str());
+                return;
+            }
+            if (!cfg_.helpImprove) {
+                crashReportResolved_ = true;
+                HSM_LOG("report: the last session crashed (%s); help_improve is off, nothing sent", crashLine_.c_str());
+                if (report::Enabled())
+                    ReportOutcomeToPlayer("The game crashed last session. Turn on HELP IMPROVE THE MOD on the multiplayer page "
+                                          "(or the Esc menu in a match) to send crash reports automatically.", notices::Make(notices::Id::CrashHint));
+                return;
+            }
         }
-        if (!report::Submit(CrashReportText(line), ReportFactsNow(), ReportJob::Crash)) { HSM_LOG("report: the crash report could not be started"); return; }
-        if (FILE* f = _wfopen(sentPath.c_str(), L"wb")) { std::fprintf(f, "%lld\n%s\n", static_cast<long long>(now), sig.c_str()); std::fclose(f); }
-        HSM_LOG("report: the last session crashed; sending a crash report (help_improve is on): %s", line.c_str());
+        if (crashReportResolved_ || crashReportInFlight_ || crashLine_.empty()) return;
+        const uint32_t nowMs = NowMs();
+        if (!cfg_.helpImprove || !report::Enabled()) { crashReportResolved_ = true; return; }
+        if (!DueAt(nowMs, crashReportRetryAt_)) return;
+        if (crashReportAttempts_ >= kCrashReportMaxAttempts) { crashReportResolved_ = true; return; }
+        if (report::Busy()) { crashReportRetryAt_ = nowMs + kCrashReportRetryMs; return; }
+        if (!report::Submit(CrashReportText(crashLine_), crashFacts_, ReportJob::Crash)) {
+            ++crashReportAttempts_;
+            crashReportRetryAt_ = nowMs + kCrashReportRetryMs;
+            if (crashReportAttempts_ >= kCrashReportMaxAttempts) crashReportResolved_ = true;
+            HSM_LOG("report: the crash report could not be started (attempt %u/%u)", unsigned(crashReportAttempts_), kCrashReportMaxAttempts);
+            return;
+        }
+        ++crashReportAttempts_;
+        crashReportInFlight_ = true;
+        HSM_LOG("report: the last session crashed; sending a crash report (help_improve is on): %s", crashLine_.c_str());
     }
 
     // help_improve: this player's log joins the open offer without /sendlog.
@@ -3287,20 +3413,26 @@ public:
 
     ReportFacts ReportFactsNow() const {
         static constexpr const char* kPhases[] = {"idle", "countdown", "live", "sudden death", "results"};
-        ReportFacts f;
+        ReportFacts f = UnknownReportFacts();
         f.modBuild = game::ModBuild();
         char key[32]; std::snprintf(key, sizeof key, "%016llx", (unsigned long long)BuildKey()); f.gameBuild = key;
         f.protocol = kProtocolRevision;
         f.role = !net_ ? "solo" : IsHost() ? "host" : "client";
         f.transport = !net_ ? "none" : "steam";
         f.syncMode = HostPhysics() ? "host" : "owner";
-        f.level = currentLevel_ + (progressionHub_ ? " (progression hub)" : "");
+        f.level = currentLevel_.empty() ? "unknown" : currentLevel_ + (progressionHub_ ? " (progression hub)" : "");
         f.matchFormat = ModeName(info_.format, info_.gear, info_.teams);
-        f.matchPhase = info_.phase < std::size(kPhases) ? kPhases[info_.phase] : "?";
+        if (f.matchFormat.empty()) f.matchFormat = "unknown";
+        f.matchPhase = info_.phase < std::size(kPhases) ? kPhases[info_.phase] : "unknown";
         f.players = !net_ ? 1 : IsHost() ? int(ConnectedSlots().size()) : int(info_.fighters.size());   // a client knows the fighters
         f.os = report::OsName();
         f.ue4ss = ue4ss::ReportVersion();
         f.ue4ssMods = ue4ss::ReportMods();
+        if (f.modBuild.empty()) f.modBuild = "unknown";
+        if (f.gameBuild.empty()) f.gameBuild = "unknown";
+        if (f.os.empty()) f.os = "unknown";
+        if (f.ue4ss.empty()) f.ue4ss = "unknown";
+        if (f.ue4ssMods.empty()) f.ue4ssMods = "unknown";
         return f;
     }
 
@@ -3781,6 +3913,12 @@ private:
     // only the short fallback after it (LocalFighterGrace).
     void EnsureLocalFighter() {
         const bool layout = game::cryptslayout::Active();   // a shared Crypts map: nothing of the game's spawns a player there
+        const uint8_t me = IsHost() ? HostEntity() : world_.myEntity();
+        if ((IsHost() && ProgressionOneLifeEliminated(me)) ||
+            (!IsHost() && ProgressionOneLifeEnabled() && (progressionEliminated_ || HostCountsMeDown()))) {
+            noPawnSince_ = 0;                                // an eliminated player remains a spectator through this round travel
+            return;
+        }
         if (!localFighter_ || !(net_ || automated_ || layout) || !FighterLevel() || adapter_.PlayerWillie(0)) { noPawnSince_ = 0; return; }
         double graceMs = 0;
         if (!LocalFighterGrace(net_ && !IsHost(), levelGate_.Open(), layout, LayoutHolds(LayoutProbe(), double(NowMs() - levelLoadedAt_)), graceMs)) {
@@ -3915,7 +4053,7 @@ private:
         ownBlobId_.fill(0);
         picksValid_ = false; hostPending_ = false; travelSeq_ = 0; bench_.Clear(); benchedFrom_.clear();
         for (auto& [e, ref] : bots_) if (adapter_.StillValid(ref.obj, ref.index)) adapter_.DestroyActor(ref.obj);
-        bots_.clear(); botWatch_.Clear(); botKillAt_.clear(); botLoseLogged_ = 0; match_ = Match{}; kills_ = KillLog{}; info_ = MatchInfo{}; groundSeen_ = false; groundClearSeen_ = false; clearCount_ = 0; nextGroundClear_ = 0; feed_.clear(); banner_.Reset(); tints_.clear();
+        bots_.clear(); botWatch_.Clear(); botKillAt_.clear(); botLoseLogged_ = 0; match_ = Match{}; kills_ = KillLog{}; info_ = MatchInfo{}; vanillaGrabbing_ = false; groundSeen_ = false; groundClearSeen_ = false; clearCount_ = 0; nextGroundClear_ = 0; feed_.clear(); banner_.Reset(); tints_.clear();
         keptMatch_.reset(); reloadPending_ = false;
         ownDeadPending_ = false; ownRespawn_.Reset(); dropClearPending_ = false; mapGate_.Reset();
         mirrorBlob_.clear(); roleOf_.clear(); rolesDirty_ = false; ownBlob_ = 0;
@@ -3941,6 +4079,8 @@ private:
         progVote_.Cancel(); progState_ = ProgVoteMsg{}; progStateAt_ = 0; progHubSince_ = 0; progAutoDone_ = false;
         progHubListSeen_ = false;   // no hub visit any more: the fight list's one shot is back
         progressionPaidThisFight_ = false;   // no Progression fight is open any more: its purse is undecided again
+        progressionEliminations_.Clear();    // One life applies only through the rounds of one fight
+        progressionEliminated_ = false;
         SetMyWillie(nullptr);                    // the permanent input hooks must stop swallowing this pawn's look
         held_.fill(Held{});
         hostLoss_ = HostLossMonitor(NowMs());
@@ -3948,7 +4088,7 @@ private:
         standIns_.Clear(); grabs_.Clear(); chests_.Clear(); boxes_.Clear(); abyss_.Clear(adapter_); streams_.Clear(); lives_.clear(); respawnQueue_.clear();
         // host physics: back to owner sync until a host says otherwise (Welcome, MatchInfo)
         syncMode_ = nextSync_ = clientNextSync_ = SyncMode::Owner; standIns_.SetReplica(false);
-        capture_ = InputCapture{}; inputCadence_.Reset(); inputsTx_ = 0; inputSending_.reset();
+        capture_ = InputCapture{}; replicaLook_ = {}; inputCadence_.Reset(); inputsTx_ = 0; inputSending_.reset();
         ResetLeases(); ownLeased_ = false; nativeButtons_ = 0; ResetHostDelay();
         PhotoReset();   // #2624: photo mode ends with the session
         rouletteView_ = {}; rouletteBody_.clear(); rouletteShot_ = 0;
@@ -4121,6 +4261,7 @@ private:
         progressionHub_ = InFightLevel() && currentLevel_.find("Hub") != std::string::npos && !adapter_.FreeModeActive();
         if (progressionHub_) {
             HSM_LOG("session: %s is the Progression hub; no fighters, the game keeps its own input", currentLevel_.c_str());
+            progressionEliminated_ = false;              // a Tavern/new fight resets the client's carried spectator state
             progHubListSeen_ = false;   // a new hub visit: the fight list's diagnostics and refill get their one shot again (#621)
             // The multiplayer career is written as the last fight left it (its purse paid): a crash loses that fight at most.
             if (cfg_.progressionSave && (steamMode() ? lobby_.InLobby() : net_ != nullptr)) saveGuard_.CareerHubLoaded(adapter_);
@@ -4146,6 +4287,7 @@ private:
         CryptsCoopLevel();
         levelLoadedAt_ = NowMs();
         SetMyWillie(nullptr);                        // the old world's fighter is gone; the next tick names the new one
+        ResetSpectateForLevel();                    // never carry a camera actor or target pointer across a world
         peerSilence_.LevelLoaded(NowMs());   // the clients load too, and send nothing meanwhile
         ui::ChatDrop("level change");   // the new level's controller starts with the game's input
         agent::VmHookFlush();
@@ -4204,7 +4346,7 @@ private:
             HSM_LOG("reset: %s loaded instead of %s; the match is not kept", currentLevel_.c_str(), reloadLevel_.c_str());
         }
         reloadPending_ = false;
-        bots_.clear(); botWatch_.Clear(); botKillAt_.clear(); botLoseLogged_ = 0; match_ = Match{}; kills_ = KillLog{}; sidesValid_ = false; wave_ = 0; info_ = MatchInfo{}; groundSeen_ = false; groundClearSeen_ = false; clearCount_ = 0; nextGroundClear_ = 0; feed_.clear(); banner_.Reset();
+        bots_.clear(); botWatch_.Clear(); botKillAt_.clear(); botLoseLogged_ = 0; match_ = Match{}; kills_ = KillLog{}; sidesValid_ = false; wave_ = 0; info_ = MatchInfo{}; vanillaGrabbing_ = false; groundSeen_ = false; groundClearSeen_ = false; clearCount_ = 0; nextGroundClear_ = 0; feed_.clear(); banner_.Reset();
         tints_.clear();
         if (currentLevel_.find("Ambush") != std::string::npos)
             HSM_LOG("maps: the Forest arena (%s) loaded", currentLevel_.c_str());
@@ -5029,6 +5171,17 @@ private:
     // Hand-off (sync/hsm_handoff.h): under owner sync the machine whose fighter grabbed or stabbed another fighter holds
     // that one too while they are coupled. MySlot: this machine's roster slot (kNoSlot before the Welcome).
     uint8_t MySlot() const { return IsHost() ? kHostSlot : welcomed_ ? mySlot_ : kNoSlot; }
+    // Vanilla fighter grabs need both bodies in one simulation. Host physics already has that; owner sync opts into the
+    // existing owner-authoritative hand-off only when the host's lobby rule says so. Item grabs remain stock/local.
+    bool VanillaGrabbingRule() const { return vanillaGrabbing_; }
+    bool FighterGrabHandoff() const {
+        return sync::FighterGrabHandoffEnabled(VanillaGrabbingRule(), HostPhysics(), cfg_.handOff);
+    }
+    bool HandoffAllowedFor(uint8_t why) const {
+        if (HostPhysics()) return false;
+        if (cfg_.handOff) return true;
+        return VanillaGrabbingRule() && why == sync::kCoupleGrab;
+    }
     // Another machine holds my fighter: it is a replica here, as under host physics, and what I press is played there.
     bool MyFighterHanded() const { return !HostPhysics() && MyEntity() && leases_.Active(MyEntity()); }
     // This machine holds another's fighter: a live fighter here, played from its player's input.
@@ -5044,6 +5197,12 @@ private:
         return c.hostPhysics ? SyncMode::Host : SyncMode::Owner;
     }
     void SetSyncMode(SyncMode m) {
+        if (m != syncMode_) {
+            replicaLook_ = {};
+            lock_.Drop(); lockTarget_ = 0;
+            capture_.OnAction(Action::GuardLeft, false);
+            capture_.OnAction(Action::GuardRight, false);
+        }
         if (m != syncMode_) HSM_LOG("session: %s from this level on (was %s)", SyncName(m), SyncName(syncMode_));
         syncMode_ = m;
         standIns_.SetReplica(HostPhysics() && !IsHost());
@@ -5069,9 +5228,13 @@ private:
         if (!adapter_.BindInputs(w)) return;
         in.Target(w);
         InputApplier::Step s = in.Tick(dt * 1000.f);
+        if (in.TakeStaleNotice())
+            HSM_LOG("input: %s stream stale after %.0f ms (seq %u); host replay neutralised", ObjectName(w).c_str(), in.silenceMs(), in.lastSeq());
         // Not played on the host (sync audit item 15): the camera lock flips the host's own setting (Willie_BP.cpp:18062-18064).
         // Build 26568321's M / N / O debug keys (:17801-17824) are no Action at all, so they are never replayed.
-        auto played = [](Action a) { return a != Action::ToggleCameraLock; };
+        // Update aim before the game reads it. Guard edges are already replayed through the game's guard axes.
+        if (!in.stale()) adapter_.KeepRemoteFighter(w, in.latest().controlYaw, in.latest().controlPitch);
+        auto played = [](Action a) { return a != Action::ToggleCameraLock && a != Action::GuardLeft && a != Action::GuardRight; };
         for (Action a : s.released) if (played(a)) adapter_.FireAction(w, a, false);
         for (Action a : s.pressed) if (played(a)) adapter_.FireAction(w, a, true);
         // The client's mouse axes come scaled by its own look settings; the game multiplies by mine again (item 16).
@@ -5089,7 +5252,6 @@ private:
             ++driveFed_;
             adapter_.ApplyAxis(w, Axis(i), s.axes[i]);
         }
-        adapter_.KeepRemoteFighter(w, in.latest().controlYaw, in.latest().controlPitch);
     }
     // Host: a client's held buttons let go (it left; its body stays for a rejoin).
     void ReleaseInputs(uint8_t slot) {
@@ -5099,8 +5261,17 @@ private:
         const InputApplier& in = fighters_[slot].input;
         if (in.replayed() + in.maskFixes()) HSM_LOG("input: e%u left: %u button edge(s) played from the counts, %u from the held mask", unsigned(slot) + 1u, in.replayed(), in.maskFixes());
         const ActorRef& a = fighters_[slot].actor;
-        if (a.obj && adapter_.StillValid(a.obj, a.index))
-            for (Action act : s.released) adapter_.FireAction(a.obj, act, false);
+        if (a.obj && adapter_.StillValid(a.obj, a.index)) {
+            for (Action act : s.released)
+                if (act != Action::ToggleCameraLock && act != Action::GuardLeft && act != Action::GuardRight)
+                    adapter_.FireAction(a.obj, act, false);
+            // Axis guards have no native button release. Also clear an outstanding tap on a disconnect.
+            if (HostPhysics()) {
+                adapter_.ApplyAxis(a.obj, Axis::LeftGuard, 0.f);
+                adapter_.ApplyAxis(a.obj, Axis::RightGuard, 0.f);
+                leanFeed_.erase(&fighters_[slot].input);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ hand-off (rev 32, sync/hsm_handoff.h)
@@ -5185,7 +5356,7 @@ private:
             if (!b) { WriteLease(e, kNoSlot, 0, 0, "no grabber here"); continue; }
             if (!StillCoupled(b, v, now, e)) WriteLease(e, kNoSlot, 0, 0, "they parted");
         }
-        if (!cfg_.handOff) return;   // hand_off=0 (the default): ask for nothing; a lease held above is still given back
+        if (!FighterGrabHandoff()) return;   // default: custom owner-sync pull; vanilla fighter grabs opt into hand-off
         std::vector<std::pair<uint8_t, UObject*>> home;
         if (UObject* me = MyWillieLive(); me && !MyFighterHanded() && !adapter_.IsDead(me)) home.push_back({MyEntity(), me});
         if (IsHost())
@@ -5195,7 +5366,8 @@ private:
                 if (e == h || e == MyEntity() || HeldHere(e) || (IsHost() && e >= kFirstBotEntity)) continue;
                 UObject* ow = AnyActor(e);
                 if (!ow || standIns_.ActorOf(e) != ow || StandInDead(e)) continue;
-                const uint8_t why = CoupledWhy(hw, ow, false, false);
+                uint8_t why = CoupledWhy(hw, ow, false, false);
+                if (!cfg_.handOff) why &= sync::kCoupleGrab;   // vanilla_grabbing does not change stuck-blade hand-off
                 if (!why) { if (asking_[e] == h) asking_[e] = 0; continue; }
                 if (now - askedAt_[e] < sync::kAskEveryMs || now < reAskAt_[e] || now < reAskAt_[h]) continue;
                 if (e >= kFirstBotEntity) {
@@ -5218,7 +5390,7 @@ private:
         const bool askingBack = asking_[m.by] == m.victim && now - askedAt_[m.by] < 2 * sync::kAskEveryMs;
         sync::AskVerdict v = sync::JudgeAsk(leases_, m, askerSlot, MySlot(), askingBack);
         UObject* me = MyWillieLive();
-        if (v == sync::AskVerdict::Grant && (!cfg_.handOff || HostPhysics() || !FighterLevel() || !me || adapter_.IsDead(me) || m.victim != MyEntity()))
+        if (v == sync::AskVerdict::Grant && (!HandoffAllowedFor(m.why) || HostPhysics() || !FighterLevel() || !me || adapter_.IsDead(me) || m.victim != MyEntity()))
             v = sync::AskVerdict::Wrong;
         if (v != sync::AskVerdict::Grant) {
             if (++asksRefused_ <= 20 || asksRefused_ % 100 == 0)
@@ -5249,7 +5421,7 @@ private:
             const sync::Lease cur = leases_.Of(in.entity);
             bool good = sync::LeaseWriteOk(slot, in, cur) && FighterLevel();
             if (good && in.lease.Active())
-                good = cfg_.handOff && (in.lease.holder == kHostSlot || PeerOfSlot(in.lease.holder)) && !leases_.Active(Roster::EntityForSlot(in.lease.holder)) &&
+                good = HandoffAllowedFor(in.lease.why) && (in.lease.holder == kHostSlot || PeerOfSlot(in.lease.holder)) && !leases_.Active(Roster::EntityForSlot(in.lease.holder)) &&
                        !leases_.HoldsAny(slot);
             if (!good) { refused = true; continue; }
             sync::Lease was;
@@ -5421,16 +5593,23 @@ private:
                 if (replayingDelayed_) return false;   // the host's own delayed input, played again (HostInputDelayTick)
                 // ownLeased_ stays true while restoring a hand-off's native grip references, even after its wire
                 // lease ends. Keep capturing input without playing it on that still-neutralised stand-in.
-                const bool hostPlays = (HostPhysics() && !IsHost()) || MyFighterHanded() || ownLeased_;
+                const bool replica = HostPhysics() && !IsHost();
+                const bool hostPlays = replica || MyFighterHanded() || ownLeased_;
                 if (bind.isAxis) {
                     const Axis a = Axis(bind.index);
                     const float value = game::Adapter::ReadAxisParam(f, params);
+                    if (replica) {
+                        capture_.OnReplicaAxis(a, value);
+                        if (cfg_.hostInputRecovery) replicaLook_.OnAxis(a, value);
+                        return !ReplicaLocalAxis(a);
+                    }
                     capture_.OnAxis(a, value);
                     // Host input delay: not the look axes (they turn the host's own camera as well as aim, Willie_BP.cpp:18261-18431).
                     if (LocalDelays() && !IsLookAxis(a)) { delayedIn_.PushAxis(NowMs(), uint8_t(bind.index), value); return true; }
                     return hostPlays && !(a == Axis::TurnMouse || a == Axis::LookMouse || a == Axis::TurnGamepad || a == Axis::LookGamepad);
                 }
                 capture_.OnAction(Action(bind.index), bind.pressed);
+                if (replica) return !ReplicaLocalAction(Action(bind.index));
                 if (LocalDelays() && Action(bind.index) != Action::ToggleCameraLock && Action(bind.index) != Action::Talk) {
                     delayedIn_.PushAction(NowMs(), uint8_t(bind.index), bind.pressed);
                     return true;
@@ -5693,10 +5872,11 @@ private:
         if (!inputCadence_.Due(dt, cfg_.inputHz) || !hostPeer_) return;
         const InputFrame frame = TakeInputFrame();   // always drain mouse deltas, including while no input is sent
         SendInputBatch(ClientOwnEntity(), frame);   // rev 42: the other machines' timelines read it, sent or not
-        const bool sending = !cfg_.inputOnDemand || InputStreamNeeded(HostPhysics(), cfg_.handOff, MyFighterHanded());
+        const bool handOff = cfg_.handOff || VanillaGrabbingRule();
+        const bool sending = !cfg_.inputOnDemand || InputStreamNeeded(HostPhysics(), handOff, MyFighterHanded());
         if (!inputSending_ || *inputSending_ != sending) {
             HSM_LOG("input: stream %s (host_physics=%d hand_off=%d handed=%d input_on_demand=%d); capture drained",
-                    sending ? "active" : "suppressed", HostPhysics() ? 1 : 0, cfg_.handOff ? 1 : 0,
+                    sending ? "active" : "suppressed", HostPhysics() ? 1 : 0, handOff ? 1 : 0,
                     MyFighterHanded() ? 1 : 0, cfg_.inputOnDemand ? 1 : 0);
             inputSending_ = sending;
         }
@@ -5726,6 +5906,30 @@ private:
         return f;
     }
 
+    // Willie_BP normally refreshes Current Control Rotation in its tick. The replica skips that tick but the
+    // native look handlers still use the cached value to limit yaw relative to the pelvis (#4888).
+    void ReplicaCamera(UObject* me, float dt, float& yaw, float& pitch) {
+        if (cfg_.hostInputRecovery && replicaLook_.NeedsInput() && !lockTarget_ && !spectating_ && !ownDeadPending_
+            && !seekerHeld_.load() && !photoOn_.load() && !ui::MenuTyping() && !ui::PanelOpen() && !modPanel_
+            && !settingsVisit_ && !loadoutVisit_ && GameWindowInput()) {
+            float sens = 1.f; bool invert = false;
+            adapter_.MouseLook(sens, invert);
+            float y = yaw, p = pitch;
+            if (replicaLook_.Step(y, p, sens, invert, dt)) {
+                if (adapter_.GameScreenOpen() || adapter_.IsDead(me) || !adapter_.SetControlRotation(0, y, p)) {
+                    replicaLook_ = {};
+                } else {
+                    yaw = y; pitch = p;
+                    if (!lookRecoveryLogged_) {
+                        HSM_LOG("client: recovered stalled host-physics camera input");
+                        lookRecoveryLogged_ = true;
+                    }
+                }
+            }
+        } else replicaLook_ = {};
+        if (FRotator* current = Field<FRotator>(me, "Current Control Rotation")) *current = FRotator{pitch, yaw, 0};
+    }
+
     // Host physics, client side: the game's lock-on (sync/hsm_lockon.h) for my replica, whose own tick, where the game
     // runs it, is blocked; the host's copy of my fighter has none (Adapter::KeepRemoteFighter). Guarding with the camera
     // lock on, the camera turns towards the fighter in front; the host gets my yaw as always, so my fighter turns with it
@@ -5741,6 +5945,8 @@ private:
         const bool active = cfg_.hostLockOn && lockon::Active(camera, (capture_.buttons() & guards) != 0, fallen, strength ? *strength : 0.0);
         float yaw = 0, pitch = 0;
         const bool haveRot = adapter_.ControlRotation(0, yaw, pitch);
+        if (haveRot) ReplicaCamera(me, dt, yaw, pitch);
+        else replicaLook_ = {};
         if (lock_.Due(active && haveRot, double(dt) * 1000.0)) {
             uint8_t found = 0;
             FVector body{}, eye{};
@@ -5783,13 +5989,16 @@ private:
         const double now = game::SteadyNowMs();
         const uint8_t mine = world_.myEntity();
         if (me && mine && !ownDeadPending_ && standIns_.ActorOf(mine) != me) {
+            replicaLook_ = {}; lookRecoveryLogged_ = false;
             standIns_.Detach(mine);
             standIns_.Attach(mine, me);
+            // A new replica can inherit UI-only input on the initial spawn as well as on a respawn.
+            if (cfg_.hostInputRecovery && !respawnInput_.Watching(NowMs())) respawnInput_.Arm(NowMs());
             HSM_LOG("client: my fighter is a replica of the host's (host physics)");
         }
         if (me && !hooksBound_ && adapter_.BindInputs(me)) BindClientInputHooks();
         if (me) adapter_.TickLookSensitivity(me, dt);   // its tick is blocked: the look axes would stay at 0 (#137)
-        if (me) ClientLockOn(me, dt); else { lock_.Drop(); lockTarget_ = 0; }
+        if (me) ClientLockOn(me, dt); else { replicaLook_ = {}; lock_.Drop(); lockTarget_ = 0; }
         SendInputs(dt);
         const std::vector<std::pair<uint8_t, UObject*>> none;
         Timed(kPumpServo, [&] { standIns_.Tick(adapter_, now, dt, {}); });
@@ -6616,9 +6825,10 @@ private:
         if (due.empty()) return;
         if (LayoutHolds(LayoutProbe(), double(NowMs() - levelLoadedAt_))) return;   // a shared Crypts map: no floor yet
         UObject* host = adapter_.PlayerWillie(0);
-        if (localFighter_ && !host) return;             // the stock spawner has not placed the host yet
+        if (localFighter_ && !host && !ProgressionOneLifeEliminated(HostEntity())) return; // an eliminated host has no body by design
         if (!localFighter_) { FVector ap; AnchorKind ak; if (!HostAnchor(ap, ak)) return; }   // role=server: wait for the anchor
         for (uint8_t slot : due) {
+            if (ProgressionOneLifeEliminated(Roster::EntityForSlot(slot))) continue;  // One life: no body in later rounds
             if (slot != 0 && ModHeld(slot)) continue;   // mod rules: its ModList has not passed yet
             if (slot != 0 && CryptsHeld(slot)) continue;   // the shared Crypts: its rooms are not built yet (#3846)
             if (!BodyAllowed(bench_, Roster::EntityForSlot(slot), travelSeq_)) continue;   // back in the lobby: no body until the next travel
@@ -6948,6 +7158,7 @@ private:
             if (!MayStream(peer.slot, r.victim, held) || !match_.Alive(r.victim) || RespawnQueued(r.victim)) return;
             const uint32_t now = NowMs();
             const bool named = ValidEntity(r.killer) && r.killer != r.victim && match_.Has(r.killer);
+            if (UObject* victim = EntityActor(r.victim)) adapter_.SilenceDeathAudio(victim, true);
             HandleDeath(r.victim, named ? r.killer : kills_.KillerOf(r.victim, now), now);
         } else if (t == MsgType::GiveUp) {
             GiveUpMsg g;
@@ -7336,6 +7547,40 @@ private:
 
     // ------------------------------------------------------------------ match (host)
     int8_t TeamOfSlot(uint8_t slot) const { auto it = slotTeam_.find(slot); return it == slotTeam_.end() ? kNoTeam : it->second; }
+
+    // Progression's optional One life row is only active for the current career fight. The lobby keeps its hidden row
+    // while a normal Free Mode Players-vs-Bots/Zombies match is selected, so idle-level checks use the lobby context too.
+    bool ProgressionOneLifeEnabled() {
+        if (adapter_.FreeModeActive()) return false;
+        if (progression_ && match_.config().progressionOneLife) return true;
+        return steamMode() && lobby_.InLobby() && lobby_.Progression() && lobby_.config().progressionOneLife;
+    }
+    bool ProgressionOneLifeEliminated(uint8_t entity) {
+        if (!ProgressionOneLifeEnabled() || entity < 1 || entity > kMaxFighters) return false;
+        return match_.OneLifeEliminated(entity) || progressionEliminations_.Contains(ScoreId(entity), entity);
+    }
+    void RecordProgressionElimination(uint8_t entity, const char* why) {
+        if (!ProgressionOneLifeEnabled() || !match_.Has(entity) || match_.TeamOf(entity) != kHumanTeam) return;
+        if (!match_.MarkOneLifeEliminated(entity)) return;   // only a living human death can enter the tracker
+        const uint64_t id = ScoreId(entity);
+        if (progressionEliminations_.Mark(id, entity))
+            HSM_LOG("progression: one-life: entity %u (%s) is out for later rounds (%s; %s)", unsigned(entity),
+                    NameOfSlot(uint8_t(entity - 1)).c_str(), why && *why ? why : "death", id ? "stable identity" : "entity fallback");
+    }
+    void ApplyProgressionEliminations() {
+        if (!ProgressionOneLifeEnabled()) return;
+        for (const RosterMember& m : roster_.members()) {
+            if (!progressionEliminations_.Contains(ScoreId(m.entity), m.entity)) continue;
+            if (match_.MarkOneLifeEliminated(m.entity))
+                HSM_LOG("progression: one-life: entity %u starts this round spectating", unsigned(m.entity));
+        }
+    }
+    bool ProgressionOneLifeHasLivingHuman() {
+        if (!ProgressionOneLifeEnabled()) return true;
+        for (const RosterMember& m : roster_.members())
+            if (match_.Has(m.entity) && !ProgressionOneLifeEliminated(m.entity)) return true;
+        return false;
+    }
 
     uint8_t EntityOf(UObject* willie) {
         if (!willie) return 0;
@@ -7732,12 +7977,13 @@ private:
         return IsHost() ? kDamageStock : info_.damagePct;
     }
 
-    // The Dead weight and Weapon weight rows as the game's Dead Weight Scale and Weapon Weight Scale, for everyone and the
-    // host too: the host's lobby (a server and a direct connection: the 50% default). Gore Rate and Bone Snapping stay
-    // the host's own (-1: not pinned on the host; the clients get its own values in MatchInfo).
+    // The lobby's physics overrides apply to host and clients alike. At 100% the host keeps its own
+    // Bone Snapping rate and clients still receive that rate through MatchInfo.
     std::array<float, kPinnedPhysics> HostWeights() const {
         const MatchConfig c = IsServer() ? ServerMatchConfig() : steamMode() && lobby_.InLobby() ? lobby_.config() : MatchConfig{};
         std::array<float, kPinnedPhysics> p = kUnpinnedPhysics;
+        if (c.boneFragilityPct != 100)
+            p[kPinnedBoneSnapping] = BoneSnappingRate(game::OwnPhysics()[kPinnedBoneSnapping], c.boneFragilityPct);
         p[kPinnedDeadWeight] = WeightScale(c.deadWeightPct);
         p[kPinnedWeaponWeight] = WeightScale(c.weaponWeightPct);
         if (ChaosHost()) {                                // Chaos: the round's own draw, not the lobby's rows
@@ -7756,6 +8002,7 @@ private:
         MatchConfig cfg = IsServer() ? ServerMatchConfig() : steamMode() ? lobby_.config() : MatchConfig{};
         if (steamMode() && !IsServer()) cfg.format = FormatForPlayers(cfg.format, int(roster_.size()));   // the Duel card: Duel with exactly two players, else Last Man Standing (hsm_mode_merge.h)
         if (!adapter_.FreeModeActive()) cfg = ProgressionConfig(cfg);   // co-op against the event's opponents, no clock, everyone in their own career kit
+        else cfg.progressionOneLife = false;                             // the lobby row is retained while hidden; it must not affect a normal PvB/Zombies match
         if (TogetherRun() && IsCrypts(cfg)) cfg = TogetherRunConfig(cfg);   // Together: the gather is fought on the shared Crypts as Players vs Bots
         if (ScenarioBlossfechten(cfg)) cfg = BlossfechtenKit(cfg);   // swords only, no armour: the game hands out no sword in Free Mode, so the host deals them
         if (IsRoundFormat(cfg.format) && !HasTeams(cfg.format)) cfg.friendlyFire = true;   // no teams: every hit counts
@@ -7771,6 +8018,9 @@ private:
     void StartMatch() {
         PickMatchDelay();   // rev 42
         MatchConfig cfg = StartConfig();
+        vanillaGrabbing_ = cfg.vanillaGrabbing;
+        HSM_LOG("grabs: vanilla fighter rule %s (owner-sync native hand-off %s; item grabs remain stock/local)",
+                vanillaGrabbing_ ? "on" : "off", vanillaGrabbing_ && !HostPhysics() ? "enabled" : "not needed");
         bool progression = !adapter_.FreeModeActive();
         std::vector<TeamRequest> req;
         for (const RosterMember& m : roster_.members()) {
@@ -7831,6 +8081,11 @@ private:
         if (match_.config().gear == Gear::HostKit && ownLoadout_[0].empty()) {   // a role=server host, or no loadout read yet
             HSM_LOG("host: Host's loadout: the host has none to hand out; everyone keeps their own");
             RestoreOwnLoadouts("match start");
+        }
+        ApplyProgressionEliminations();
+        if (progression && match_.config().progressionOneLife && !ProgressionOneLifeHasLivingHuman()) {
+            HSM_LOG("progression: one-life: every player is already out; the bots win this round");
+            match_.Finish(kBotTeam, NowMs());
         }
         LogPairing("match start");
         BroadcastInfo(NowMs());                          // the clients know the match's gear before their Spawns arrive
@@ -7899,6 +8154,7 @@ private:
     void ProgressionAdvance(const char* why) {
         if (progressionPaidThisFight_) return;
         const bool next = ProgressionFightEnd();
+        if (!next) progressionEliminations_.Clear();  // a Tavern/new fight starts with fresh lives
         const std::string level = next && lastTravel_ ? lastTravel_->level : std::string(kHubLevel);
         HSM_LOG("host: Progression fight over (%s); %s", why, next ? "the next round, same arena" : "returning everyone to the hub");
         HostTravel(level);
@@ -8022,15 +8278,19 @@ private:
             // Start once every member's fighter is in (the director's ready/loadout timeouts bound the wait).
             bool allIn = true;
             std::string notLive;
-            for (const RosterMember& m : roster_.members()) if (!director_.Live(m.entity) && BodyAllowed(bench_, m.entity, travelSeq_)) { allIn = false; notLive += " e" + std::to_string(m.entity); }
+            for (const RosterMember& m : roster_.members()) {
+                if (ProgressionOneLifeEliminated(m.entity)) continue;  // an earlier-round spectator need not be in the arena
+                if (!director_.Live(m.entity) && BodyAllowed(bench_, m.entity, travelSeq_)) { allIn = false; notLive += " e" + std::to_string(m.entity); }
+            }
+            const bool hostReady = hostWillie_ || !localFighter_ || ProgressionOneLifeEliminated(HostEntity());
             if (!adapter_.FreeModeActive() && DueAt(now, nextIdleLog_)) {   // #37: a Progression match that never starts (nothing else says why)
                 nextIdleLog_ = now + 5000;
                 HSM_LOG("host: Progression match idle: roster %zu, wanted %d, host fighter %s, fighters not live:%s, builds %s", roster_.size(),
                         int(wanted), hostWillie_ ? "yes" : localFighter_ ? "MISSING" : "none", notLive.empty() ? " none" : notLive.c_str(),
                         BuildsAllowStart() ? "ok" : "BLOCK");
             }
-            if (keptMatch_ && (hostWillie_ || !localFighter_) && allIn) { RestoreKeptMatch(now); return; }
-            if (!(wanted && (hostWillie_ || !localFighter_) && allIn)) { if (wanted) MakeStartGearAhead(now); return; }
+            if (keptMatch_ && hostReady && allIn) { RestoreKeptMatch(now); return; }
+            if (!(wanted && hostReady && allIn)) { if (wanted) MakeStartGearAhead(now); return; }
             if (!BuildsAllowStart()) return;
             StartMatch();
         }
@@ -8189,12 +8449,14 @@ private:
                 auto it = lives_.find(e);
                 if (it != lives_.end() && it->second.deadSince && now - it->second.deadSince >= kVitalsDeathMs) {
                     HSM_LOG("host: entity %u reported dead by its vitals only", e);
+                    if (UObject* victim = EntityActor(e)) adapter_.SilenceDeathAudio(victim, true);
                     HandleDeath(e, kills_.KillerOf(e, now), now);
                 }
                 continue;
             }
             UObject* w = EntityActor(e);
             if (!w || !adapter_.IsDead(w)) continue;
+            adapter_.SilenceDeathAudio(w, true);
             HandleDeath(e, kills_.KillerOf(e, now), now);
         }
     }
@@ -8206,6 +8468,7 @@ private:
             if (gaveUp && (killer == e || IsBotFormat(match_.config().format))) killer = 0;   // a give-up never scores -1: the attacker's kill, or nobody's (a bot's never)
             const int8_t teamBefore = match_.TeamOf(e);
             match_.OnDeath(e, killer, now);
+            if (progression_ && match_.config().progressionOneLife) RecordProgressionElimination(e, gaveUp ? "give up" : "death");
             if (IsInfection(match_.config().format) && teamBefore != kInfectedTeam && match_.TeamOf(e) == kInfectedTeam) {   // killed by an infected fighter
                 slotTeam_[uint8_t(e - 1)] = kInfectedTeam;    // it respawns infected (RespawnEntity reads the match's team)
                 HSM_LOG("host: infection: entity %u infected by entity %u", unsigned(e), unsigned(killer));
@@ -8564,6 +8827,7 @@ private:
             return;
         }
         if (progression_ && !InWaveBreak(info_) && match_.GiveUpFight(e, now)) {
+            RecordProgressionElimination(e, "give up");
             HSM_LOG("match: #%u gave up the Progression fight", e);
             Kill k; k.victim = e; k.flags = 8;
             net_->Broadcast(kChanReliable, Encode(k), true);
@@ -8610,6 +8874,7 @@ private:
             uint8_t killer = kills_.KillerOf(e, now);
             if (killer == e || IsBotFormat(match_.config().format)) killer = 0;
             match_.OnDeath(e, killer, now);
+            if (progression_ && match_.config().progressionOneLife) RecordProgressionElimination(e, "give up fallback");
             Kill k; k.killer = killer; k.victim = e; k.flags = 8;
             net_->Broadcast(kChanReliable, Encode(k), true);
             PushFeed(k);
@@ -9058,6 +9323,7 @@ private:
 
     void RespawnEntity(uint8_t e) {
         if (e < 1 || e > kMaxFighters) return;            // bots come back as waves, not respawns
+        if (ProgressionOneLifeEliminated(e)) { BenchEntity(e, "Progression One life"); return; }
         uint8_t slot = uint8_t(e - 1);
         if (!roster_.BySlot(slot)) { match_.MarkRespawned(e); return; }
         if (slot != 0 && cryptReady_.Armed() && !cryptReady_.IsReady(slot)) {
@@ -9172,7 +9438,8 @@ private:
         DrawCrossbows(match_.phase() == MatchPhase::Countdown || match_.phase() == MatchPhase::Idle ? "match start" : "rematch");
         respawnBatch_ = true; batchPlaced_.clear();
         for (const RosterMember& m : roster_.members()) {
-            if (IsQueueFormat(match_.config().format) && match_.Benched(m.entity)) BenchEntity(m.entity, "match start / rematch");
+            if (ProgressionOneLifeEliminated(m.entity)) BenchEntity(m.entity, "Progression One life");
+            else if (IsQueueFormat(match_.config().format) && match_.Benched(m.entity)) BenchEntity(m.entity, "match start / rematch");
             else { RespawnEntity(m.entity); batchPlaced_.push_back(m.entity); }
         }
         respawnBatch_ = false;
@@ -9245,18 +9512,33 @@ private:
 
     // Scale fights (the Progression lobby's row, on by default; session/hsm_coop_foes.h): once the stock spawn of a career fight
     // has settled (its foes adopted as bots and steady for kScaleSettleMs), the host asks the level's own foe spawner for the
-    // rest, one at a time through the spawn gap (crash family J), each confirmed by the stock scan adopting it.
+    // rest, one at a time through the spawn gap (crash family J), each confirmed by a new actor identity in the stock scan.
     static constexpr uint32_t kScaleSettleMs = 2000, kScaleConfirmMs = 4000;
-    int FoeBots() const {
-        int n = 0;
-        for (const auto& [e, ref] : bots_) n += BotSide(e) != StockSide::Ally;
-        return n;
+    std::vector<ScaleFoeEntry> FoeEntries() const {
+        std::vector<ScaleFoeEntry> out;
+        out.reserve(bots_.size());
+        for (const auto& [e, ref] : bots_)
+            if (BotSide(e) != StockSide::Ally && adapter_.StillValid(ref.obj, ref.index)) out.push_back({e, ref});
+        return out;
+    }
+    void ScaleFightsNotice(NoticeKind kind, int confirmed, int live, int players, const std::string& detail = std::string()) {
+        const auto count = [](int n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); };
+        std::string text;
+        if (confirmed == live) text = count(confirmed, "opponent", "opponents") + " confirmed";
+        else text = count(confirmed, "opponent entry", "opponent entries") + " confirmed; " + count(live, "opponent", "opponents") + " in the fight";
+        text += " for " + std::to_string(players) + (players == 1 ? " player" : " players");
+        if (!detail.empty()) text += ". " + detail;
+        ui::Notify(notices::Plain(kind, "SCALE FIGHTS", text, "scale-fights"));
     }
     void ScaleFightsTick(uint32_t now) {
         if (scale_.done || !IsHost() || adapter_.FreeModeActive()) return;
-        const int foes = FoeBots();
-        if (!scale_.steadySince) {                              // counting the stock spawn
-            if (foes != scale_.seen) { scale_.seen = foes; scale_.pendingAt = now; return; }   // pendingAt: when the count last moved
+        const std::vector<ScaleFoeEntry> foeEntries = FoeEntries();
+        const int foes = int(foeEntries.size());
+        if (!scale_.steadySince) {                              // count the stock spawn by identity, not just count
+            if (foeEntries != scale_.seenEntries) {
+                scale_.seenEntries = foeEntries; scale_.pendingAt = now;
+                return;                                         // pendingAt: when the entries last moved
+            }
             if (foes == 0 || now - scale_.pendingAt < kScaleSettleMs) return;
             scale_.steadySince = now; scale_.pendingAt = 0;
             const int players = int(roster_.size()), mode = adapter_.CareerCombatMode();
@@ -9265,44 +9547,103 @@ private:
             int64_t won = -1, toWin = -1;
             const bool rounds = adapter_.GetCareerInt("Rounds Won", won) && adapter_.GetCareerInt("Rounds to WIn", toWin);
             const int left = adapter_.CareerArrayNum("Available Combatants");
-            scale_.stock = foes;
-            scale_.extra = CoopExtrasAffordable(want - foes, left, rounds ? int(won) : -1, rounds ? int(toWin) : -1, foes);
-            if (!on) HSM_LOG("host: Scale fights off: the stock %d foe(s) for %d player(s)", foes, players);
-            else if (want == foes) HSM_LOG("host: Scale fights: the stock %d foe(s) for %d player(s) (combat mode %d): nothing to add", foes, players, mode);
-            else HSM_LOG("host: Scale fights: %d foe(s) on top of the stock %d for %d player(s) (combat mode %d; %d wanted, %d left to draw%s)", scale_.extra, foes,
-                         players, mode, want - foes, left, scale_.extra < want - foes ? ", the rest kept for the contest's later rounds" : "");
-            if (scale_.extra > 0)
-                ui::Notify(notices::Plain(NoticeKind::Info, "SCALE FIGHTS", std::to_string(foes + scale_.extra) + " opponents for " + std::to_string(players) + " players", "scale-fights"));
-            else scale_.done = true;
+            const int roundsWon = rounds ? int(won) : -1, roundsToWin = rounds ? int(toWin) : -1;
+            const int requested = want - foes;
+            const CoopExtrasStatus budget = CoopExtrasStatusOf(requested, left, roundsWon, roundsToWin, foes);
+            scale_.stock = foes; scale_.players = players;
+            scale_.extra = CoopExtrasAffordable(requested, left, roundsWon, roundsToWin, foes);
+            if (!on) {
+                HSM_LOG("host: Scale fights off: the stock %d foe(s) for %d player(s)", foes, players);
+                ScaleFightsNotice(NoticeKind::Info, foes, foes, players, "Scale fights is off.");
+                scale_.done = true;
+            } else if (want == foes) {
+                HSM_LOG("host: Scale fights: the stock %d foe(s) for %d player(s) (combat mode %d): nothing to add", foes, players, mode);
+                ScaleFightsNotice(NoticeKind::Info, foes, foes, players, "No extra opponent is needed.");
+                scale_.done = true;
+            } else if (budget == CoopExtrasStatus::Unreadable) {
+                HSM_LOG("host: Scale fights: the career reserve could not be read; wanted %d foe(s), stock %d; no extra foe requested", want, foes);
+                ScaleFightsNotice(NoticeKind::Warn, foes, foes, players, "The career reserve could not be read; no extra opponent was requested.");
+                scale_.done = true;
+            } else if (budget == CoopExtrasStatus::NoReserve) {
+                HSM_LOG("host: Scale fights: no career reserve remains; wanted %d foe(s), stock %d; none added", want, foes);
+                ScaleFightsNotice(NoticeKind::Warn, foes, foes, players, "No career reserve remains for another opponent.");
+                scale_.done = true;
+            } else if (budget == CoopExtrasStatus::ReservedForLaterRounds) {
+                HSM_LOG("host: Scale fights: the career reserve is kept for later rounds; wanted %d foe(s), stock %d; none added", want, foes);
+                ScaleFightsNotice(NoticeKind::Warn, foes, foes, players, "The remaining opponents are reserved for later rounds.");
+                scale_.done = true;
+            } else {
+                HSM_LOG("host: Scale fights: will try up to %d extra foe(s) on top of the stock %d for %d player(s) (combat mode %d; %d wanted, %d left to draw%s)",
+                        scale_.extra, foes, players, mode, requested, left, scale_.extra < requested ? ", the rest kept for the contest's later rounds" : "");
+                ScaleFightsNotice(NoticeKind::Info, foes, foes, players, "Looking for " + std::to_string(scale_.extra) + " more.");
+            }
             return;
         }
-        if (scale_.pendingAt) {                                 // the last spawn: adopted yet?
-            if (foes > scale_.before) {
-                ++scale_.spawned; scale_.pendingAt = 0;
-                HSM_LOG("host: Scale fights: extra foe %d of %d is in (%d foe(s))", scale_.spawned, scale_.extra, foes);
-                if (scale_.spawned >= scale_.extra) scale_.done = true;
+        if (scale_.pendingAt) {                                 // the last spawn: a new entry adopted yet?
+            const std::vector<ScaleFoeEntry> added = AddedScaleEntries(scale_.pendingEntries, foeEntries);
+            if (!added.empty()) {
+                const int room = std::max(scale_.extra - scale_.spawned, 0);
+                const int confirmed = std::min(int(added.size()), room);
+                scale_.spawned += confirmed; scale_.pendingAt = 0; scale_.pendingEntries.clear();
+                HSM_LOG("host: Scale fights: %d new foe entr%s confirmed for request %d of %d (%d foe(s) in the fight; first entity e%u)",
+                        confirmed, confirmed == 1 ? "y" : "ies", scale_.spawned, scale_.extra, foes, unsigned(added.front().entity));
+                if (confirmed >= room || scale_.spawned >= scale_.extra) {
+                    scale_.done = true;
+                    ScaleFightsNotice(NoticeKind::Done, std::max(scale_.stock + scale_.spawned, foes), foes, scale_.players);
+                } else {
+                    ScaleFightsNotice(NoticeKind::Info, scale_.stock + scale_.spawned, foes, scale_.players,
+                                      "Looking for " + std::to_string(scale_.extra - scale_.spawned) + " more.");
+                }
             } else if (now - scale_.pendingAt > kScaleConfirmMs) {
-                HSM_LOG("host: Scale fights: extra foe %d of %d never came (%d left to draw); no more this fight", scale_.spawned + 1, scale_.extra,
-                        adapter_.CareerArrayNum("Available Combatants"));
-                scale_.done = true;
+                const int left = adapter_.CareerArrayNum("Available Combatants");
+                const char* reason = left == 0 ? "the career reserve ran out" : left < 0 ? "the career reserve could not be read" : "the spawner produced no new opponent identity";
+                HSM_LOG("host: Scale fights: extra foe %d of %d was not confirmed: %s (%d foe(s) in the fight); no more this fight", scale_.spawned + 1, scale_.extra,
+                        reason, foes);
+                ScaleFightsNotice(NoticeKind::Warn, scale_.stock + scale_.spawned, foes, scale_.players,
+                                  "No new opponent arrived; scaling stopped.");
+                scale_.pendingEntries.clear(); scale_.done = true;
             }
             return;
         }
         if (!spawnPace_.Ready(now)) return;
-        if (adapter_.CareerArrayNum("Available Combatants") <= 0) {
-            HSM_LOG("host: Scale fights: the career has nobody left to draw; %d of %d extra foe(s) in", scale_.spawned, scale_.extra);
+        if (foes >= kMaxCoopFoes) {
+            HSM_LOG("host: Scale fights: %d foe(s) already in the fight; the opponent cap is reached, no more added", foes);
+            ScaleFightsNotice(NoticeKind::Done, foes, foes, scale_.players, "The opponent cap is reached.");
+            scale_.done = true;
+            return;
+        }
+        if (foes >= scale_.stock + scale_.extra) {
+            HSM_LOG("host: Scale fights: the confirmed target is reached with %d foe(s); no more added", foes);
+            ScaleFightsNotice(NoticeKind::Done, foes, foes, scale_.players, "The confirmed target is reached.");
+            scale_.done = true;
+            return;
+        }
+        const int left = adapter_.CareerArrayNum("Available Combatants");
+        if (left == 0) {
+            HSM_LOG("host: Scale fights: the career has nobody left to draw; %d of %d extra foe(s) confirmed", scale_.spawned, scale_.extra);
+            ScaleFightsNotice(NoticeKind::Warn, scale_.stock + scale_.spawned, foes, scale_.players, "No career reserve remains for another opponent.");
+            scale_.done = true;
+            return;
+        }
+        if (left < 0) {
+            HSM_LOG("host: Scale fights: the career reserve could not be read before extra foe %d of %d; no more this fight", scale_.spawned + 1, scale_.extra);
+            ScaleFightsNotice(NoticeKind::Warn, scale_.stock + scale_.spawned, foes, scale_.players, "The career reserve could not be read; scaling stopped.");
             scale_.done = true;
             return;
         }
         UObject* own = localFighter_ ? adapter_.PlayerWillie(0) : nullptr;
         const FVector away = own ? adapter_.ActorLocation(own) : coopStart_ ? coopStart_->at : FVector{};
+        scale_.pendingEntries = foeEntries;
         if (!adapter_.SpawnCareerFoe(away)) {
-            HSM_LOG("host: Scale fights: no foe spawner in this level to bring extra foe %d of %d; none added", scale_.spawned + 1, scale_.extra);
+            HSM_LOG("host: Scale fights: no usable foe spawner accepted extra foe %d of %d; %d foe(s) confirmed, none added", scale_.spawned + 1, scale_.extra,
+                    scale_.stock + scale_.spawned);
+            scale_.pendingEntries.clear();
+            ScaleFightsNotice(NoticeKind::Warn, scale_.stock + scale_.spawned, foes, scale_.players, "The level could not bring another opponent.");
             scale_.done = true;
             return;
         }
         spawnPace_.Note(now);
-        scale_.before = foes; scale_.pendingAt = now;
+        scale_.pendingAt = now;
     }
 
     // Stock NPCs: adopted as synced bots in players-vs-bots / Progression, removed otherwise.
@@ -9657,6 +9998,7 @@ private:
         m.physics = game::OwnPhysics();   // rev 31: the host's Gore Rate, Bone Snapping and Dead Weight Scale; rev 44: and Weapon Weight Scale
         {   // the two weights are the lobby's rows, not the host's own sliders
             const std::array<float, kPinnedPhysics> w = HostWeights();
+            if (w[kPinnedBoneSnapping] >= 0.f) m.physics[kPinnedBoneSnapping] = w[kPinnedBoneSnapping];
             m.physics[kPinnedDeadWeight] = w[kPinnedDeadWeight];
             m.physics[kPinnedWeaponWeight] = w[kPinnedWeaponWeight];
         }
@@ -9874,6 +10216,12 @@ private:
         VoiceState& s = voiceState_[v.entity];
         s.vitalsAt = std::max(NowMs(), 1u);
         s.dead = (v.flags & 1) != 0;
+        if (s.dead) {
+            // Vitals are authoritative for an owner-sync replica; the stand-in may not have copied DED yet, so pass the
+            // confirmed network edge explicitly. The adapter filters this to the two stock looping breath/gurgle cues.
+            UObject* const actor = IsHost() ? EntityActor(v.entity) : ClientActor(v.entity);
+            if (actor) adapter_.SilenceDeathAudio(actor, true);
+        }
         const bool was = s.gate.ok();
         s.gate.Update(v.consciousness, (v.flags & 5) != 0, cfg_.voiceCutoff);   // dead or knocked out: cut off
         if (s.gate.ok() != was && voiceCutLogs_ < 200) {
@@ -10228,27 +10576,64 @@ private:
         }
     }
 
+    // A camera handoff is complete only after the current live pawn accepted the view target. During a respawn the
+    // controller can still report the old dead body for a frame, so keep the spectator state until the new pawn is
+    // valid instead of clearing it on the first failed reset.
+    void EndSpectate(UObject* own, bool levelEnded) {
+        const bool hadState = spectateEngaged_ || spectating_ || spectateHandoff_.active() || spectateActor_;
+        const bool ownLive = own && !ownDeadPending_ && !adapter_.IsDead(own) && adapter_.StillValid(own, ObjectIndex(own));
+        if (!hadState) {
+            // A camera may have been spawned before its first SetViewTarget call succeeded. Always retire that orphan
+            // once a live pawn (or a level transition) makes it safe to do so.
+            if (ownLive || levelEnded) game::EndFollowCamera(adapter_);
+            return;
+        }
+        if (!levelEnded && !ownLive) return;
+        const bool restored = ownLive ? game::ResetViewToPawn(adapter_, own) : levelEnded;
+        if (!restored) {
+            if (++spectateRestoreFailures_ <= 3)
+                HSM_LOG("spectate: live pawn is not ready for camera restore; retrying");
+            return;
+        }
+        if (ownLive) {
+            HSM_LOG("spectate: camera restored to live pawn after respawn");
+            adapter_.KeepAudioListener(own);
+        } else {
+            HSM_LOG("spectate: camera handoff ended with the level");
+        }
+        if (camState_.free()) HSM_LOG("spectate: free camera off (the view returns to the pawn)");
+        spectating_ = 0; spectateEngaged_ = false; spectateActor_ = nullptr; spectateIndex_ = -1; spectateBody_.store(nullptr);
+        spectateHandoff_.Reset();
+        camState_.Reset();   // the next death starts with a fresh orbit and a fresh body for swallowed look input
+        spectateLookX_ = spectateLookY_ = 0;
+        spectateKeyDown_ = false; spectateFDown_ = false;
+        spectateWaitTarget_ = 0; spectateRestoreFailures_ = 0; spectateHandoffFailures_ = 0;
+        game::EndFollowCamera(adapter_);
+        game::RestoreDeathOverlays(adapter_);
+    }
+
+    void ResetSpectateForLevel() {
+        spectating_ = 0; spectateEngaged_ = false; spectateActor_ = nullptr; spectateIndex_ = -1; spectateBody_.store(nullptr);
+        spectateHandoff_.Reset();
+        camState_.Reset();
+        spectateKeyDown_ = false; spectateFDown_ = false;
+        spectateWaitTarget_ = 0; spectateRestoreFailures_ = 0; spectateHandoffFailures_ = 0;
+        game::EndFollowCamera(adapter_);
+        game::RestoreDeathOverlays(adapter_);
+    }
+
     // Dead and waiting: watch living fighters (teammates first); Left/Right arrows cycle.
     void SpectateTick() {
         UObject* own = adapter_.PlayerWillie(0);
         // ownDeadPending_ also marks "my fighter has not arrived yet" at a level start: only a death counts (V3).
-        bool watching = MatchLevel() && info_.phase != uint8_t(MatchPhase::Idle) && info_.phase != uint8_t(MatchPhase::Results)
+        const bool inFight = MatchLevel() && info_.phase != uint8_t(MatchPhase::Idle) && info_.phase != uint8_t(MatchPhase::Results);
+        bool watching = inFight
                         && (!own || adapter_.IsDead(own) || (ownDeadPending_ && (ownDiedAt_ != 0 || HostCountsMeDown())));
         if (!watching) {
-            if (spectating_) {
-                // A failed reset keeps the state so the next tick tries again (V4).
-                if (game::ResetViewToPawn(adapter_) || !own) {
-                    if (camState_.free()) HSM_LOG("spectate: free camera off (the view returns to the pawn)");
-                    spectating_ = 0; spectateActor_ = nullptr; spectateIndex_ = -1; spectateBody_.store(nullptr);
-                    camState_.Reset();   // the orbit angle starts afresh on the next death; the game's look input is ours again (the hook checks spectating_)
-                    spectateLookX_ = spectateLookY_ = 0;
-                    game::EndFollowCamera(adapter_);
-                    if (own) adapter_.KeepAudioListener(own);   // the audio listener back on my own fighter's head (#190)
-                    game::RestoreDeathOverlays(adapter_);
-                }
-            }
+            EndSpectate(own, !inFight);
             return;
         }
+        spectateEngaged_ = true;
         uint8_t me = IsHost() ? HostEntity() : world_.myEntity();
         int8_t myTeam = kNoTeam;
         std::vector<SpectateCycler::Candidate> cands;
@@ -10268,9 +10653,25 @@ private:
         if (right && !spectateKeyDown_) spectate_.Next();
         if (left && !spectateKeyDown_) spectate_.Prev();
         spectateKeyDown_ = right || left;
-        if (spectateActor_ && !adapter_.StillValid(spectateActor_, spectateIndex_)) { spectateActor_ = nullptr; spectateIndex_ = -1; }   // V2
+        if (spectateActor_ && !adapter_.StillValid(spectateActor_, spectateIndex_)) {
+            HSM_LOG("spectate: target actor became invalid; waiting for a fresh actor");
+            spectateActor_ = nullptr; spectateIndex_ = -1; spectateHandoff_.Invalidate();
+        }
         std::optional<uint8_t> target = spectate_.Target();
-        UObject* actor = target ? (IsHost() ? EntityActor(*target) : ClientActor(*target)) : nullptr;
+        spectateHandoff_.Want(target ? *target : 0);
+        UObject* actor = target && EntityAlive(*target) ? (IsHost() ? EntityActor(*target) : ClientActor(*target)) : nullptr;
+        if (actor && !adapter_.StillValid(actor, ObjectIndex(actor))) actor = nullptr;
+        if (!actor && spectateActor_) {
+            // A lookup can miss while the fighter is being replaced even though the old UObject still looks valid.
+            // Forget it so the first fresh actor gets a snapped orbit and a new SetViewTarget handoff.
+            spectateActor_ = nullptr;
+            spectateIndex_ = -1;
+            spectateHandoff_.Invalidate();
+        }
+        if (target && !actor && spectateWaitTarget_ != *target) {
+            spectateWaitTarget_ = *target;
+            HSM_LOG("spectate: waiting for live target entity %u before camera handoff", unsigned(*target));
+        }
         const uint32_t now = NowMs();
         const float dt = float(uint32_t(now - spectateMovedAt_)) / 1000.0f;
         const bool modeChanged = SpectateCameraInput(actor, dt);
@@ -10279,12 +10680,15 @@ private:
         // the game resets the camera on its own events (V2). Following orbits the fighter by the mouse; flying keeps
         // the view target and sets the pose (a fighter that dies meanwhile does not end the flight).
         const bool fresh = actor != spectateActor_;
+        if (fresh) spectateHandoff_.Invalidate();
         if (fresh && actor && !flying) camState_.OrientOnce(adapter_.ActorYaw(actor));   // the first fighter watched after a death: from behind it; later ones keep the angle
         UObject* cam = flying ? game::FreeCamera(adapter_, camState_.pose())
                      : actor ? game::FollowCamera(adapter_, actor, own, fresh || modeChanged, dt, camState_.orbit()) : nullptr;
         spectateMovedAt_ = now;
         const int viewTarget = flying ? int(spectating_) : target ? int(*target) : 0;
-        if (cam && ShouldApplyView(fresh && !flying ? -1 : viewTarget, int(spectating_), spectateApplyAt_, now)
+        const bool apply = !flying && target ? spectateHandoff_.NeedsApply(*target, now) : flying && spectating_ &&
+                           ShouldApplyView(viewTarget, int(spectating_), spectateApplyAt_, now);
+        if (cam && apply
             && game::SetViewTarget(adapter_, cam, 0.0f)) {
             const bool started = !spectating_;
             if (started) {
@@ -10296,7 +10700,11 @@ private:
                     adapter_.RestoreGameInput(); HSM_LOG("spectate: game input restored");
                 }
             }
-            if (!flying) { spectating_ = *target; spectateActor_ = actor; spectateIndex_ = ObjectIndex(actor); }
+            if (!flying) {
+                spectating_ = *target; spectateActor_ = actor; spectateIndex_ = ObjectIndex(actor);
+                spectateHandoff_.Applied(*target, now);
+                spectateWaitTarget_ = 0; spectateHandoffFailures_ = 0; spectateRestoreFailures_ = 0;
+            }
             spectateApplyAt_ = now;
             game::ClearCameraFade(adapter_);   // with the view target: the game's death fade would black it out (#8, #10)
             const bool logScreens = started && spectateScreensLogged_ < 10;
@@ -10308,6 +10716,8 @@ private:
                 spectateOverlaysAt_ = now;
                 game::HideDeathOverlays(own, logScreens);
             }
+        } else if (cam && apply && ++spectateHandoffFailures_ <= 3) {
+            HSM_LOG("spectate: camera handoff to entity %u did not apply; retrying", target ? unsigned(*target) : 0u);
         }
     }
 
@@ -10329,6 +10739,10 @@ private:
     // ------------------------------------------------------------------ client
     void OnOwnSpawn(const Spawn& sp) {
         if (!levelGate_.Open()) return;   // the level would wipe it; ClientGateOpen applies it later
+        if (progressionEliminated_ && ProgressionOneLifeEnabled()) {
+            ownDeadPending_ = true;        // a stale/reordered Spawn cannot revive a One life spectator
+            return;
+        }
         if (!ownDeadPending_) { if (UObject* me = adapter_.PlayerWillie(0)) QueueTint(me, sp.team); return; }
         const bool retry = ownRespawn_.Active();       // a later attempt: the first one did the one-time work
         ownRespawn_.Begin();
@@ -10699,6 +11113,9 @@ private:
     // Once per life: my fighter died here, natively; the host referees the match and credits the last blow I took.
     void ReportOwnDeath(UObject* me, double now) {
         if (!me || !adapter_.IsDead(me)) { if (me) ownDeathReported_ = false; return; }   // alive: a new life
+        // DED is the local confirmation even before the first Vitals packet/report. This is deliberately after the DED
+        // check so a living/knocked-out fighter keeps every stock voice sound.
+        adapter_.SilenceDeathAudio(me, true);
         if (ownDeathReported_ || !hostPeer_) return;
         ownDeathReported_ = true;
         DeathReport r; r.victim = world_.myEntity(); r.killer = LastAttacker(r.victim, now); r.victimLife = LifeOf(r.victim);
@@ -11310,9 +11727,20 @@ private:
             case MsgType::MatchInfo: {
                 MatchInfo m; if (!Decode(d, n, m)) break;
                 clientNextSync_ = SyncMode(m.syncMode);   // rev 29: taken at the next level change
+                const bool inFightBefore = MatchLevel() && (MatchPhase(info_.phase) == MatchPhase::Countdown || CombatPhase(MatchPhase(info_.phase)));
+                const bool inFightNow = MatchLevel() && (MatchPhase(m.phase) == MatchPhase::Countdown || CombatPhase(MatchPhase(m.phase)));
                 const bool groundClear = groundSeen_ && m.clearCount != info_.clearCount && CombatPhase(MatchPhase(m.phase));   // the host cleared its ground
                 groundSeen_ = true;
                 info_ = std::move(m); infoAt_ = NowMs();
+                if (!IsHost() && ProgressionOneLifeEnabled() && Format(info_.format) == Format::PlayersVsBots && MatchPhase(info_.phase) != MatchPhase::Idle)
+                    for (const FighterEntry& f : info_.fighters)
+                        if (f.entity == world_.myEntity() && !f.alive) progressionEliminated_ = true;
+                if (!inFightNow) vanillaGrabbing_ = false;
+                else if (!inFightBefore) {
+                    vanillaGrabbing_ = steamMode() && lobby_.InLobby() && lobby_.config().vanillaGrabbing;
+                    HSM_LOG("grabs: vanilla fighter rule %s (client lobby metadata; owner-sync native hand-off %s; item grabs remain stock/local)",
+                            vanillaGrabbing_ ? "on" : "off", vanillaGrabbing_ && !HostPhysics() ? "enabled" : "not needed");
+                }
                 if (groundClear) GroundCleared();
                 if (MatchLevel()) {
                     adapter_.SetBuild(ForcedWeight(Format(info_.format), Gear(info_.gear), info_.tier), info_.forceStrength != 0 && !lobby_.Progression(), int(info_.tier));
@@ -11507,14 +11935,16 @@ private:
     std::map<uint8_t, ActorRef> bots_;
     std::map<uint8_t, StockSide> botSide_;            // host: each bot's stock side in a career fight (session/hsm_career.h)
     OutLatch outLatch_;                               // host: the opponents out of this Progression fight (gave up, downed)
+    ProgressionEliminations progressionEliminations_; // host: players out for every later round of the current Progression fight
+    bool progressionEliminated_ = false;               // client: the host's One life state for this machine across round travels
     struct CoopStart { FVector at; double yaw = 0; };
     // Scale fights (the Progression row, session/hsm_coop_foes.h): this fight's extra opponents.
     struct ScaleState {
         bool done = false;            // decided (and spawned, or nothing to add) for this fight
-        int seen = -1;                // the stock foes adopted at the last count
         uint32_t steadySince = 0;     // when that count last changed
-        int stock = 0, extra = 0, spawned = 0;
-        int before = 0;               // the foes counted when the pending spawn was asked for
+        int stock = 0, extra = 0, spawned = 0, players = 0;
+        std::vector<ScaleFoeEntry> seenEntries;    // identities used to settle the stock spawn
+        std::vector<ScaleFoeEntry> pendingEntries; // identities present when the last extra spawn was asked for
         uint32_t pendingAt = 0;       // a spawn asked for and not seen yet (0: none)
     } scale_;
     std::optional<CoopStart> coopStart_;              // host: a Progression fight's start, where the stock spawner put the player
@@ -11542,6 +11972,7 @@ private:
     std::string cryptsStartLogged_;           // the level CryptsStartSides last logged for
     // match (both)
     MatchInfo info_;
+    bool vanillaGrabbing_ = false;   // latched once per fight from the host match/lobby setting; hot grab paths do not read the lobby
     uint32_t infoAt_ = 0;     // when info_ was made (host) or arrived (client), for Extrapolate
     std::deque<FeedItem> feed_;
     BannerTracker banner_;    // the centre banner the match's changes raise
@@ -11553,6 +11984,8 @@ private:
     // (client); the client's input uplink.
     SyncMode syncMode_ = SyncMode::Owner, nextSync_ = SyncMode::Owner, clientNextSync_ = SyncMode::Owner;
     InputCapture capture_;
+    ReplicaLook replicaLook_;
+    bool lookRecoveryLogged_ = false;
     util::SendCadence inputCadence_;   // Input / RelayInput at input_hz, remainder carried (util/hsm_cadence.h)
     uint32_t inputsTx_ = 0;
     std::optional<bool> inputSending_;   // log the input gate once and on mode/lease changes
@@ -11753,7 +12186,14 @@ private:
     std::string notice_;   // why the host turned this player away, for the multiplayer page (TakeNotice)        // client: the host's Reject, acted on after the poll loop
     PendingShare pendingShare_;                   // a crash report filed before any session: shared with the next one
     static constexpr size_t kCrashTailBytes = 256u << 10;   // how much of HSMMod.prev.log is read for a crash line
+    static constexpr uint32_t kCrashFactsSnapshotMs = 1000;
     bool crashChecked_ = false, autoAttachDue_ = false;
+    bool crashFactsLoaded_ = false, crashReportInFlight_ = false, crashReportResolved_ = false;
+    uint32_t crashFactsSnapshotAt_ = 0, crashReportRetryAt_ = 0;
+    unsigned crashReportAttempts_ = 0;
+    int64_t crashLastAt_ = 0;
+    std::string crashLine_, crashSignature_, crashLastSig_, crashFactsSnapshotJson_;
+    ReportFacts crashFacts_ = UnknownReportFacts();
     std::deque<std::pair<std::string, notices::Msg>> reportHeld_;   // outcomes waiting for the chat or the multiplayer page: the full line, and its notice (ReportOutcomeToPlayer)
     std::string reportStatus_; uint32_t reportStatusSeq_ = 0;   // the last outcome told, for the menu's note
     uint32_t lastReportAt_ = 0; bool reportedOnce_ = false;
@@ -11876,11 +12316,15 @@ private:
     uint32_t lastRespawnAt_ = 0, respawnWatchAt_ = 0, respawnWatchFixes_ = 0, respawnRestores_ = 0, respawnStateLogs_ = 0;
     SpectateCycler spectate_;
     uint8_t spectating_ = 0;
+    bool spectateEngaged_ = false;                   // a death entered the spectator path, even before an actor handoff succeeds
     std::atomic<UObject*> spectateBody_{nullptr};   // the dead body of the player while spectating_ (the input hook's swallow, freecam::SwallowLook)
     UObject* spectateActor_ = nullptr;
     int32_t spectateIndex_ = -1;
     uint32_t spectateApplyAt_ = 0, spectateMovedAt_ = 0;
     bool spectateKeyDown_ = false;
+    SpectateHandoff spectateHandoff_;                // roster target vs. the actor whose camera handoff succeeded
+    uint8_t spectateWaitTarget_ = 0;                 // target currently waiting for a valid actor (log once per target)
+    int spectateRestoreFailures_ = 0, spectateHandoffFailures_ = 0;
     freecam::SpectateCam camState_;     // follow / free, the orbit angle and distance (kept across targets, reset on respawn)
     freecam::Bounds freeBounds_;        // where the free camera may fly (ToggleFreeCam)
     std::string freeBoundsLevel_;       // the level the bounds were last logged for

@@ -23,6 +23,7 @@
 #include "ue/hook.h"
 #include "ue/script_hook.h"
 #include "util/hsm_names.h"
+#include "session/hsm_death_feedback.h"
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -106,6 +107,43 @@ int TrailingNumber(const std::string& s) {
     return i < s.size() ? std::atoi(s.c_str() + i) : -1;
 }
 double Clamp(double v, double lim) { return v > lim ? lim : v < -lim ? -lim : v; }
+
+// The slow-motion fields are Blueprint scalars whose reflected type is allowed to move between game lines. Keep the
+// write guarded by both the reflected type and size: a missing/new field leaves the stock value alone instead of writing
+// through a guessed layout.
+bool SetRealField(UObject* owner, const char* name, double wanted, bool& changed) {
+    FProperty* p = owner ? FindProperty(ClassOf(owner), name) : nullptr;
+    if (!p || PropertyArrayDim(p) != 1) return false;
+    uint8_t* const at = reinterpret_cast<uint8_t*>(owner) + PropertyOffset(p);
+    const std::string type = PropertyType(p);
+    if (SameNameAscii(type, "DoubleProperty") && PropertySize(p) == int32_t(sizeof(double))) {
+        double old = 0;
+        std::memcpy(&old, at, sizeof old);
+        if (!std::isfinite(old) || std::fabs(old - wanted) > 1e-6) {
+            std::memcpy(at, &wanted, sizeof wanted);
+            changed = true;
+        }
+        return true;
+    }
+    if (SameNameAscii(type, "FloatProperty") && PropertySize(p) == int32_t(sizeof(float))) {
+        const float value = float(wanted);
+        float old = 0;
+        std::memcpy(&old, at, sizeof old);
+        if (!std::isfinite(old) || std::fabs(double(old) - wanted) > 1e-5) {
+            std::memcpy(at, &value, sizeof value);
+            changed = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+UObject* ObjectFieldValue(UObject* owner, const char* name) {
+    FProperty* p = owner ? FindProperty(ClassOf(owner), name) : nullptr;
+    if (!p || PropertyArrayDim(p) != 1 || PropertySize(p) != int32_t(sizeof(UObject*))) return nullptr;
+    UObject** const at = Field<UObject*>(owner, name);
+    return at ? *at : nullptr;
+}
 
 FQuat Mul(const FQuat& a, const FQuat& b) {
     return { a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
@@ -1391,27 +1429,33 @@ void Adapter::DestroySettledHair(UObject* willie) {
 
 namespace {
 double NowMsLocal() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+constexpr int kPaintQuarantinePollTicks = 30; // retry an unknown queue twice a second after it enters quarantine
 }
 
 // HasAnyTasksQueuedUp on the fighter's VertexPaintDetectionComponent (REVERSE_ENGINEERING.md: check it before changing
-// a painted mesh). False when the component or the call is missing.
-bool Adapter::PaintTasksQueued(UObject* willie) {
+// a painted mesh). Absent means GetComponentByClass succeeded and returned no component, so there is no queue on this
+// fighter. Unknown is a failed call. Unavailable is missing reflection and cannot be treated as idle.
+hsm::PaintQueueState Adapter::PaintTasksQueued(UObject* willie) {
     if (!paintClassLooked_) {
         paintClassLooked_ = true;
         paintClass_ = FindClass("VertexPaintDetectionComponent");
         HSM_LOG("adapter: paint component class %s (fighters %s for paint tasks before they are destroyed)", paintClass_ ? "ok" : "MISSING",
-                paintClass_ ? "wait" : "do not wait");
+                paintClass_ ? "wait" : "quarantine");
     }
-    if (!paintClass_) return false;
+    if (!paintClass_) return hsm::PaintQueueState::Unavailable;
     Call get(willie, "GetComponentByClass");
     get.set<UClass*>("ComponentClass", paintClass_);
-    UObject* comp = get.valid() && get.invoke() ? get.get<UObject*>("ReturnValue") : nullptr;
-    if (!comp) return false;
+    if (!get.valid() || !get.paramPtr("ReturnValue")) return hsm::PaintQueueState::Unavailable;
+    if (!get.invoke()) return hsm::PaintQueueState::Unknown;
+    UObject* comp = get.get<UObject*>("ReturnValue");
+    if (!comp) return hsm::PaintQueueState::Absent;
     Call busy(comp, "HasAnyTasksQueuedUp");
-    return busy.valid() && busy.invoke() && busy.get<bool>("ReturnValue");
+    if (!busy.valid() || !busy.paramPtr("ReturnValue")) return hsm::PaintQueueState::Unavailable;
+    if (!busy.invoke()) return hsm::PaintQueueState::Unknown;
+    return busy.get<bool>("ReturnValue") ? hsm::PaintQueueState::Busy : hsm::PaintQueueState::Idle;
 }
 
-void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms) {
+void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms, hsm::PaintQueueState paintState) {
     int destroyed = 0;
     for (auto& [a, i] : pk.carried) {
         if (!StillValid(a, i)) continue;
@@ -1423,7 +1467,8 @@ void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms) {
         if (pk.hair) DestroySettledHair(pk.willie);   // the order the game uses: the groom, then the fighter
         DestroyActor(pk.willie);
     }
-    HSM_LOG("adapter: destroyed %s and %d carried actor(s) in %.1f ms (%s)", name.c_str(), destroyed, NowMsLocal() - t0Ms, why);
+    HSM_LOG("adapter: destroyed %s and %d carried actor(s) in %.1f ms (%s; paint queue %s)", name.c_str(), destroyed,
+            NowMsLocal() - t0Ms, why, hsm::PaintQueueStateName(paintState));
 }
 
 void Adapter::DestroyFighter(UObject* willie, int32_t index) {
@@ -1452,8 +1497,9 @@ void Adapter::DestroyFighter(UObject* willie, int32_t index) {
         pk.hair = StopHair(willie, !hairSettle_) && hairSettle_;
         pk.simOff = true;
     }
-    const bool paint = PaintTasksQueued(willie);
-    if (!hsm::ParkOnDestroy(hairSettle_, pk.hair, paint)) { FinishDestroy(pk, "now", t0); return; }
+    const hsm::PaintQueueState paint = PaintTasksQueued(willie);
+    pk.paintState = paint;
+    if (!hsm::ParkOnDestroy(hairSettle_, pk.hair, paint)) { FinishDestroy(pk, "now", t0, paint); return; }
     // The plugin's queued task would run on the freed mesh (#72), the hair's tick on the freed groom: out of sight until
     // both are done (TickDeferredDestroys).
     Call(willie, "SetActorHiddenInGame").set<bool>("bNewHidden", true).invoke();
@@ -1463,9 +1509,15 @@ void Adapter::DestroyFighter(UObject* willie, int32_t index) {
         Call(a, "SetActorHiddenInGame").set<bool>("bNewHidden", true).invoke();
         Call(a, "SetActorEnableCollision").set<bool>("bNewActorEnableCollision", false).invoke();
     }
-    pk.paintWaited = paint;
-    if (paint)   // the hair-only park is a few frames on every destroy: its line is the destroy's own ("hair settled")
+    pk.paintWaited = paint == hsm::PaintQueueState::Busy;
+    if (paint == hsm::PaintQueueState::Busy)   // the hair-only park is a few frames on every destroy: its line is the destroy's own ("hair settled")
         HSM_LOG("adapter: %s has paint tasks queued; parked out of sight until they are done (%zu carried actor(s))",
+                ObjectName(willie).c_str(), pk.carried.size());
+    else if (paint == hsm::PaintQueueState::Unknown)
+        HSM_LOG("adapter: %s paint queue is unknown; parked out of sight until an idle reading is confirmed (%zu carried actor(s))",
+                ObjectName(willie).c_str(), pk.carried.size());
+    else if (paint == hsm::PaintQueueState::Unavailable)
+        HSM_LOG("adapter: %s paint queue reflection is unavailable; parked out of sight in quarantine (%zu carried actor(s))",
                 ObjectName(willie).c_str(), pk.carried.size());
     parked_.push_back(std::move(pk));
 }
@@ -1475,7 +1527,11 @@ void Adapter::TickDeferredDestroys() {
     for (auto it = parked_.begin(); it != parked_.end();) {
         Parked& pk = *it;
         if (!StillValid(pk.willie, pk.index)) { it = parked_.erase(it); continue; }   // gone with the level
+        // Missing paint reflection cannot become a safe queue read by polling it every frame. The fighter stays hidden in
+        // quarantine, while a transient unknown result continues through ParkTick and may recover on a later read.
+        if (pk.paintQuarantined && pk.paintState == hsm::PaintQueueState::Unavailable) { ++it; continue; }
         ++pk.ticks;
+        if (pk.paintQuarantined && pk.ticks % kPaintQuarantinePollTicks != 0) { ++it; continue; }
         if (pk.hair && hsm::HairSimOffDue(pk.hideTicks, pk.simOff, pk.ticks)) {
             pk.simOff = true;
             if (!StopHair(pk.willie, false)) pk.hair = false;   // no live groom any more: nothing to wait for
@@ -1485,15 +1541,24 @@ void Adapter::TickDeferredDestroys() {
             else HSM_LOG("adapter: hair_hide_first: %s was hidden %d frames before its hair simulation went off", ObjectName(pk.willie).c_str(), pk.ticks);
         }
         const hsm::ParkStep step = hsm::ParkTick(hairSettle_, pk.hair, pk.ticks, now - pk.sinceMs, pk.hideTicks, [&] {
-            const bool queued = PaintTasksQueued(pk.willie);
-            pk.paintWaited = pk.paintWaited || queued;
-            return queued;
+            pk.paintState = PaintTasksQueued(pk.willie);
+            pk.paintWaited = pk.paintWaited || pk.paintState == hsm::PaintQueueState::Busy;
+            return pk.paintState;
         });
         if (step == hsm::ParkStep::Wait) { ++it; continue; }
+        if (step == hsm::ParkStep::Quarantine) {
+            if (!pk.paintQuarantined) {
+                pk.paintQuarantined = true;
+                HSM_LOG("adapter: %s reached a paint cleanup bound; keeping it quarantined (terminal paint queue %s)",
+                        ObjectName(pk.willie).c_str(), hsm::PaintQueueStateName(pk.paintState));
+            }
+            ++it;
+            continue;
+        }
         const char* why = step == hsm::ParkStep::TimedOut
-                              ? (pk.paintWaited ? "parked; paint tasks still queued after the wait" : "parked; destroyed after the wait")
+                              ? "parked; paint queue safe after the wait bound"
                               : pk.paintWaited ? "parked until its paint tasks were done" : "hair settled";
-        FinishDestroy(pk, why, pk.sinceMs);
+        FinishDestroy(pk, why, pk.sinceMs, pk.paintState);
         it = parked_.erase(it);
     }
 }
@@ -2369,10 +2434,44 @@ void Adapter::SetGamePaused(bool paused) {
 }
 
 bool Adapter::ResetTimeDilation() {
+    bool changed = false;
     Call g(statics_, "GetGlobalTimeDilation");
     g.set<UObject*>("WorldContextObject", worldctx::For(world_));
-    if (!g.invoke() || g.get<float>("ReturnValue") == 1.f) return false;
-    Call(statics_, "SetGlobalTimeDilation").set<UObject*>("WorldContextObject", worldctx::For(world_)).set<float>("TimeDilation", 1.f).invoke();
+    if (g.invoke() && std::isfinite(g.get<float>("ReturnValue")) && std::fabs(g.get<float>("ReturnValue") - 1.f) > 1e-5f) {
+        if (Call(statics_, "SetGlobalTimeDilation").set<UObject*>("WorldContextObject", worldctx::For(world_)).set<float>("TimeDilation", 1.f).invoke())
+            changed = true;
+    }
+
+    // UI_DED/UI_DeathDoor/UI_Lose write GI_Settings.Time Dilation as well as the global value. Their Construct hooks are
+    // normally swallowed, but a widget already in flight can still leave this field behind. Reset it only through this
+    // session-match guard (the caller does not invoke ResetTimeDilation for solo play).
+    SetRealField(GameInstance(), "Time Dilation", 1.0, changed);
+
+    // Willie_BP's own R slow-motion timeline has a second local state. A reverse lets the stock camera post-process unwind;
+    // the scalar writes keep its global/GI values from becoming visible while that unwind runs.
+    if (UObject* willie = PlayerWillie(0)) {
+        bool slomo = false;
+        if (GetBool(willie, "Slomo Active", slomo) && slomo) {
+            SetBool(willie, "Slomo Active", false);
+            if (UObject* timeline = ObjectFieldValue(willie, "Slomo Timeline")) Call(timeline, "Reverse").invoke();
+            changed = true;
+        }
+        SetRealField(willie, "Arrow Time", 1.0, changed);
+    }
+    return changed;
+}
+
+bool Adapter::SilenceDeathAudio(UObject* willie, bool confirmedDeath) {
+    if (!willie || (!confirmedDeath && !IsDead(willie))) return false;
+    UObject* const voice = ObjectFieldValue(willie, "Voice Audio");
+    UObject* const sound = ObjectFieldValue(voice, "Sound");
+    if (!voice || !sound || !hsm::death::IsStockLoop(ObjectName(sound))) return false;
+
+    // Avoid touching a one-shot scream/death cue and avoid repeating Stop/log work on every replicated Vitals packet.
+    Call playing(voice, "IsPlaying");
+    if (!playing.invoke() || !playing.get<bool>("ReturnValue")) return false;
+    if (!Call(voice, "Stop").invoke()) return false;
+    HSM_LOG("adapter: silenced dead fighter %s stock %s loop", ObjectName(willie).c_str(), ObjectName(sound).c_str());
     return true;
 }
 

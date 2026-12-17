@@ -97,7 +97,9 @@ static void TestTail() {
 static void TestJson() {
     CHECK(JsonEscape("a\"b\\c\nd\te\x01") == "a\\\"b\\\\c\\nd\\te\\u0001");
     CHECK(ValidUtf8("ok \xC3\xA9 \xFF end") == "ok \xC3\xA9 ? end");
-    ReportFacts f; f.modBuild = "0.6.6 (abc)"; f.protocol = 18; f.players = 2; f.role = "host"; f.level = "/Game/Maps/Arena\"x";
+    ReportFacts f; f.modBuild = "0.6.6 (abc)"; f.gameBuild = "123"; f.protocol = 18; f.players = 2; f.role = "host"; f.transport = "steam";
+    f.syncMode = "owner"; f.level = "/Game/Maps/Arena\"x"; f.matchFormat = "Duel"; f.matchPhase = "live"; f.os = "Windows";
+    f.ue4ss = "none"; f.ue4ssMods = "unknown";
     const std::string j = ReportJson("grab \x01" "broke", f, {{"HSMMod.log", "a\nb"}});
     CHECK(j.find("\"description\":\"grab broke\"") != std::string::npos);            // control characters dropped
     CHECK(j.find("\"protocol\":18") != std::string::npos && j.find("\"players\":2") != std::string::npos);
@@ -109,6 +111,17 @@ static void TestJson() {
     CHECK(JsonStringField(ans, "id") == "r7Kq2" && JsonStringField(ans, "token") == "Ab3_x-9QwertyUiop12");
     CHECK(JsonStringField(ans, "note") == "a \"q\"" && JsonStringField(ans, "missing").empty());
     CHECK(JsonStringField(R"({"id": 5})", "id").empty() && JsonStringField(R"({"id":"unterminated)", "id").empty());
+
+    ReportFacts unknown = UnknownReportFacts();
+    CHECK(unknown.role == "unknown" && unknown.level == "unknown" && unknown.protocol == 0 && unknown.players == 0);
+    ReportFacts restored;
+    const std::string factsJson = ReportFactsJson(f);
+    CHECK(ReportFactsFromJson(factsJson, restored));
+    CHECK(restored.modBuild == f.modBuild && restored.gameBuild == f.gameBuild && restored.level == f.level &&
+          restored.protocol == f.protocol && restored.players == f.players);
+    CHECK(ReportFactsFromJson(ReportFactsJson(UnknownReportFacts()), restored) && restored.role == "unknown" && restored.level == "unknown");
+    CHECK(!ReportFactsFromJson(factsJson.substr(0, factsJson.size() - 1), restored));
+    CHECK(!ReportFactsFromJson("{\"modBuild\":\"x\"}", restored));
 }
 
 static void TestIdsAndShare() {
@@ -163,6 +176,11 @@ static void TestCrashResend() {
     CHECK(CrashReportDue(CrashSignature(a), 1000, CrashSignature(a), 1000 + kCrashResendSec));   // a day later
     CHECK(CrashReportDue(CrashSignature(a), 1000, "crash: fault 0xC0000005 at dwmapi.dll+0x10 reading 0x0", 1100));   // a new crash
     CHECK(CrashReportDue(CrashSignature(a), 5000, CrashSignature(a), 100));        // the clock went back
+    CHECK(CrashReportAttemptConsumed(ReportOutcome::Done, true));
+    CHECK(CrashReportAttemptConsumed(ReportOutcome::MaybeDone, true));
+    CHECK(CrashReportAttemptConsumed(ReportOutcome::Refused, true));
+    CHECK(!CrashReportAttemptConsumed(ReportOutcome::NotSent, true));              // definite pre-send failure retries
+    CHECK(!CrashReportAttemptConsumed(ReportOutcome::Done, false));
 }
 
 static void TestCrashLine() {

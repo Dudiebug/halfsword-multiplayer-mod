@@ -240,6 +240,56 @@ struct ReportFacts {
     int protocol = 0, players = 0;
 };
 
+// A crash can be observed before the new process has loaded a level or joined a session. Keep absent fields explicit in
+// the saved facts, so the automatic report never fills them with the relaunch's state.
+inline ReportFacts UnknownReportFacts() {
+    ReportFacts f;
+    f.modBuild = f.gameBuild = f.role = f.transport = f.syncMode = f.level = f.matchFormat = f.matchPhase = f.os = "unknown";
+    f.ue4ss = f.ue4ssMods = "unknown";
+    return f;
+}
+
+inline std::string JsonStringField(const std::string& body, const std::string& key);
+
+// Reads the small JSON object written beside the mod log for the next launch. Missing strings remain "unknown" and a
+// malformed object is rejected, so a partial write can never turn into a report that looks like a known session.
+inline bool ReportFactsFromJson(const std::string& json, ReportFacts& out) {
+    const size_t end = json.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos || json[end] != '}') return false;
+    static constexpr const char* kFields[] = {"modBuild", "gameBuild", "protocol", "role", "transport", "syncMode", "level",
+                                               "matchFormat", "matchPhase", "players", "os", "ue4ss", "ue4ssMods"};
+    for (const char* key : kFields)
+        if (json.find(std::string("\"") + key + "\"") == std::string::npos) return false;
+    out = UnknownReportFacts();
+    auto text = [&](const char* key, std::string& value) {
+        const std::string got = JsonStringField(json, key);
+        if (!got.empty()) value = got;
+        return !got.empty();
+    };
+    if (!text("modBuild", out.modBuild) || !text("gameBuild", out.gameBuild) || !text("role", out.role) || !text("transport", out.transport) ||
+        !text("syncMode", out.syncMode) || !text("level", out.level) || !text("matchFormat", out.matchFormat) || !text("matchPhase", out.matchPhase) ||
+        !text("os", out.os) || !text("ue4ss", out.ue4ss) || !text("ue4ssMods", out.ue4ssMods)) return false;
+    auto number = [&](const char* key, int& value) {
+        const std::string mark = std::string("\"") + key + "\"";
+        size_t p = json.find(mark);
+        if (p == std::string::npos) return false;
+        p += mark.size();
+        while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == ':')) ++p;
+        bool neg = false;
+        if (p < json.size() && json[p] == '-') { neg = true; ++p; }
+        if (p >= json.size() || json[p] < '0' || json[p] > '9') return false;
+        int n = 0;
+        while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+            if (n > 100000000) return false;
+            n = n * 10 + (json[p++] - '0');
+        }
+        if (p < json.size() && json[p] != ',' && json[p] != '}' && json[p] != ' ' && json[p] != '\t' && json[p] != '\r' && json[p] != '\n') return false;
+        value = neg ? -n : n;
+        return true;
+    };
+    return number("protocol", out.protocol) && number("players", out.players);
+}
+
 inline std::string ReportFactsJson(const ReportFacts& f) {
     auto s = [](const char* k, const std::string& v) { return std::string("\"") + k + "\":\"" + JsonEscape(ValidUtf8(v)) + "\""; };
     return "{" + s("modBuild", f.modBuild) + "," + s("gameBuild", f.gameBuild) + ",\"protocol\":" + std::to_string(f.protocol) + "," +
@@ -312,6 +362,13 @@ struct ReportVerdict {
     std::string reason;              // why, for every outcome but Done; lower case, no full stop
     std::string id, token, issue;    // a filed report (Done, Report/Crash)
 };
+
+// The once-per-day crash signature is safe to remember after the request body left the client and the relay either
+// answered or became ambiguous. A definite pre-send failure may be retried; this also covers certificate/name failures
+// that WinHTTP reports after it started constructing a request but before the relay could receive it.
+inline bool CrashReportAttemptConsumed(ReportOutcome outcome, bool requestSent) {
+    return requestSent && outcome != ReportOutcome::NotSent;
+}
 
 // `sent`: the request (with its body) left the machine, so the relay may have acted on it. `status` and `body` only
 // count when transport is Ok.
@@ -447,6 +504,11 @@ inline std::string CrashSignature(const std::string& line) {
 inline bool CrashReportDue(const std::string& lastSig, int64_t lastAt, const std::string& sig, int64_t now) {
     return sig.empty() || sig != lastSig || now < lastAt || now - lastAt >= kCrashResendSec;
 }
+
+// Definite pre-send failures are retried in this process, with a pause between attempts. A later launch can try again
+// because no signature was persisted for those failures.
+constexpr unsigned kCrashReportMaxAttempts = 3;
+constexpr uint32_t kCrashReportRetryMs = 1000;
 
 // A report filed while no session was up (the crash report at start): its id and token wait for the next session, so
 // the players there who turned on help_improve add their logs. Taken once; gone after kPendingShareMs.

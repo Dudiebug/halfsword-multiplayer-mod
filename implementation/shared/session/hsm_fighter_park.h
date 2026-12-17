@@ -5,7 +5,8 @@
 //   simulation off and destroys the groom later, but the mod turned it off and destroyed the groom and the fighter in the
 //   same call, so a tick already under way read the freed groom. With hair_settle the simulation goes off at once and
 //   the fighter (hidden, no collision) is destroyed kHairSettleTicks frames later.
-// The hair is waited for up to kParkMaxMs; a fighter whose mesh still has paint tasks queued waits up to kPaintParkMaxMs.
+// The ordered hair-off and settle stages always complete. kParkMaxMs is a soft bound after those stages; a paint queue without
+// a confirmed safe result enters quarantine at kPaintParkMaxMs.
 // paint_park_long (crash family E1, exe+0x4A872B7, reading 0x18): through 0.9.3-beta1 a fighter was destroyed at kParkMaxMs even
 // with paint tasks still queued on its mesh, and the plugin then ran a queued task on the freed mesh (#72 again). A hidden,
 // collision-free fighter costs little, so it now waits for the plugin far longer, and is destroyed at once when it is idle.
@@ -25,12 +26,34 @@ namespace hsm {
 constexpr int kHairSettleTicks = 4;     // frames between the hair simulation going off and the destroy
 constexpr int kHairHideTicks = 3;       // hair_hide_first: frames the fighter is hidden before its hair simulation goes off
 constexpr int kHairPauseTicks = 4;      // hair_pause_first: frames the hair simulation is paused before it goes off
-constexpr double kParkMaxMs = 3000;     // the hair is waited for up to this; a fighter with no paint queued is gone by then
-constexpr double kPaintParkMaxMs = 20000;   // crash family E1: a parked fighter is destroyed by then whatever the paint plugin says
+constexpr double kParkMaxMs = 3000;     // after hair settles, an idle/absent queue may finish at this bound
+constexpr double kPaintParkMaxMs = 20000;   // crash family E1: busy/unknown queues enter quarantine at this bound
+
+// A queue read can be unknown after a failed call, unavailable when reflection is missing, absent when a successful component
+// lookup finds none, idle, or busy. Treat unknown and unavailable differently from an idle queue: destroying a mesh before a
+// successful idle or absent result has the same lifetime risk as destroying it while the queue is busy.
+enum class PaintQueueState : uint8_t { Unknown, Unavailable, Absent, Idle, Busy };
+
+inline const char* PaintQueueStateName(PaintQueueState state) {
+    switch (state) {
+        case PaintQueueState::Unavailable: return "unavailable";
+        case PaintQueueState::Absent: return "absent";
+        case PaintQueueState::Idle: return "idle";
+        case PaintQueueState::Busy: return "busy";
+        case PaintQueueState::Unknown: return "unknown";
+    }
+    return "unknown";
+}
 
 // At DestroyFighter: park the fighter (true) or destroy it now (false). hasHair: it has a live groom component.
 inline bool ParkOnDestroy(bool hairSettle, bool hasHair, bool paintQueued) {
     return paintQueued || (hairSettle && hasHair);
+}
+
+// A queue is safe to release after a successful idle read or a successful component lookup that proves this fighter has no
+// paint component. Unknown is deliberately conservative and keeps the fighter parked until a later read proves it is safe.
+inline bool ParkOnDestroy(bool hairSettle, bool hasHair, PaintQueueState paint) {
+    return (paint != PaintQueueState::Idle && paint != PaintQueueState::Absent) || (hairSettle && hasHair);
 }
 
 // Frames to hold the simulation off after the park began: kHairHideTicks with hair_hide_first and a groom, else 0 (at once).
@@ -50,18 +73,34 @@ inline bool HairSimOffDue(int hideTicks, bool alreadyOff, int ticks) { return hi
 enum class ParkStep : uint8_t {
     Wait,        // keep it parked this frame
     Done,        // destroy it now: the paint plugin is idle and the hair has settled
-    TimedOut,    // destroy it now: kParkMaxMs passed (paint idle), or kPaintParkMaxMs passed with paint still queued
+    TimedOut,    // destroy it now: the paint plugin was read idle after a time bound and the hair has settled
+    Quarantine,  // cleanup cannot establish an idle queue: keep it hidden and poll until cleanup is safe
 };
 
 // Once a frame per parked fighter. ticks: frames since it was parked (1 on the first call); waitedMs: time since then;
 // hideTicks: HairHideTicks (the simulation goes off that many frames in, and the settle count starts there).
-// paintQueued is only asked for once the hair has settled or kParkMaxMs has passed (it is a call into the game).
+// paintQueued is only asked once the hair has settled (it is a call into the game). The callback may return PaintQueueState.
+// A bool remains accepted for old callers, where false means idle and true means busy.
+inline PaintQueueState PaintQueueStateOf(PaintQueueState state) { return state; }
+inline PaintQueueState PaintQueueStateOf(bool queued) { return queued ? PaintQueueState::Busy : PaintQueueState::Idle; }
+
 template <class PaintQueued>
 ParkStep ParkTick(bool hairSettle, bool hasHair, int ticks, double waitedMs, int hideTicks, PaintQueued&& paintQueued) {
-    if (waitedMs >= kPaintParkMaxMs) return ParkStep::TimedOut;
     const bool hairWait = hairSettle && hasHair && ticks < hideTicks + kHairSettleTicks;
-    if (hairWait && waitedMs < kParkMaxMs) return ParkStep::Wait;
-    if (paintQueued()) return ParkStep::Wait;   // crash family E1: never free a mesh a paint task still has queued on it
+    // The frame and hair bounds are secondary to the minimum ordered hair-off and settle stages. A long engine stall must not
+    // turn the first deferred tick into a destroy.
+    if (hairWait) return ParkStep::Wait;
+    const PaintQueueState state = PaintQueueStateOf(paintQueued());
+    if (state == PaintQueueState::Unavailable) {
+        // Missing reflection cannot be made safe by waiting. The adapter moves the hidden fighter to quarantine and stops
+        // retrying this unavailable path.
+        return ParkStep::Quarantine;
+    }
+    if (state == PaintQueueState::Unknown || state == PaintQueueState::Busy) {
+        // Crash family E1: an unknown or busy queue cannot time out into freeing its mesh. Quarantine is the bounded fallback;
+        // the adapter keeps the fighter hidden and polls again until a confirmed idle read arrives.
+        return waitedMs >= kPaintParkMaxMs ? ParkStep::Quarantine : ParkStep::Wait;
+    }
     return waitedMs >= kParkMaxMs ? ParkStep::TimedOut : ParkStep::Done;
 }
 

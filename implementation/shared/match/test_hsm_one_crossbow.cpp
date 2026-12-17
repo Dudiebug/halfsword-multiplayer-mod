@@ -84,7 +84,7 @@ static void TestLobby() {
     const Format f = Format::OneCrossbow;
     CHECK(FormatName(f) == "One crossbow" && std::string(FormatBlurb(f)) == "Peasants and one crossbow.");
     CHECK(SettingsFor(One()) == std::vector<LobbyRow>({LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::HeadStart, LobbyRow::Damage,
-                                                      LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync}));
+                                                      LobbyRow::BoneFragility, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync}));
     // Head start (#776): off by default, steps 0/3/5/8/10 s, a bad lobby value is off; the holder alone is held while it runs.
     MatchConfig h = One();
     CHECK(h.headStartS == 0 && SectionOf(LobbyRow::HeadStart) == LobbySection::Match);
