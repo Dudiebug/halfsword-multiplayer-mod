@@ -49,6 +49,30 @@ int main() {
     p = PlanAbyssFloor(std::nullopt, {{0, 0}}, level, {});
     CHECK(p.add.size() == 9);
 
+    // A career's souls (public #6029). The first at once, the next kSoulGapMs later, never more at once than the level allows.
+    CHECK(SoulDue(1, 0, false, 0) && SoulDue(12, 0, false, 0));
+    CHECK(!SoulDue(0, 0, false, 0) && !SoulDue(-1, 0, false, 0));          // nobody left; unreadable
+    CHECK(!SoulDue(5, 0, true, kSoulGapMs - 1) && SoulDue(5, 0, true, kSoulGapMs));
+    CHECK(!SoulDue(1, 1, true, 60000) && !SoulDue(3, 1, true, 60000));
+    CHECK(SoulDue(4, 1, true, 60000) && !SoulDue(4, 2, true, 60000));
+    CHECK(SoulDue(100, 5, true, 60000) && !SoulDue(100, 6, true, 60000));
+    // Won: the list empty and everyone who came out. Between two souls nothing is won.
+    CHECK(!AbyssWon(3, 0, false) && !AbyssWon(3, 2, true) && !AbyssWon(0, 2, false));
+    CHECK(AbyssWon(0, 2, true) && AbyssWon(0, 0, false));
+    CHECK(AbyssWon(-1, 2, true) && !AbyssWon(-1, 0, false) && !AbyssWon(-1, 2, false));
+    // A whole run: every soul comes exactly once, and the win waits for the last.
+    for (int souls : {1, 2, 7, 30}) {
+        int left = souls, alive = 0, came = 0, most = 0; uint32_t last = 0; bool won = false;
+        for (uint32_t t = 0; t < 600000 && !won; t += 500) {
+            if (SoulDue(left, alive, came > 0, t - last)) { --left; ++alive; ++came; last = t; }
+            most = std::max(most, alive);
+            if (alive && t % 4000 == 0) --alive;
+            won = AbyssWon(left, came, came > 0 && alive == 0);
+        }
+        CHECK(won && came == souls && left == 0 && alive == 0 && most <= 6);
+    }
+    CHECK(ClampSouls(-5) == 0 && ClampSouls(0) == 0 && ClampSouls(12) == 12 && ClampSouls(2000000000) == kMaxSouls);
+
     if (g_fail == 0) std::printf("test_hsm_abyss: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

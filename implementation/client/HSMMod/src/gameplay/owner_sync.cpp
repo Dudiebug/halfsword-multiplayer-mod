@@ -1,4 +1,5 @@
 #include "gameplay/owner_sync.h"
+#include "sync/hsm_gore.h"
 #include "log.h"
 #include "session/hsm_authority.h"
 #include "sync/hsm_grab.h"
@@ -19,7 +20,6 @@ constexpr double kVitalsEveryMs = 1000.0 / 15.0;
 constexpr double kBindGraceMs = 3000.0;             // a fresh stand-in's mesh registers within a few frames
 constexpr double kBindRetryMs = 500.0;              // after the grace: retry this often (a bind resolves names)
 constexpr double kStuckNoShiftUu = 300.0;           // no teleport of a stand-in my blade is stuck in unless it is this far off
-constexpr double kSnapClearUu = 90.0;               // never snap a stand-in's pelvis onto a local one (main.lua:2432)
 
 double Dist(const V3& a, const V3& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)); }
 }  // namespace
@@ -61,7 +61,7 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
         std::unique_ptr<Owned>& slot = owned_[e];
         if (!slot) slot = std::make_unique<Owned>();
         Owned& o = *slot;
-        if (o.willie != w) { o.willie = w; o.havePelvis = false; o.failLogged = false; o.diverge.Reset(); o.ids = sync::PoseIdentitySender{}; }
+        if (o.willie != w) { o.willie = w; o.havePelvis = false; o.failLogged = false; o.diverge.Reset(); o.mortal.Reset(); o.severed = 0; o.ids = sync::PoseIdentitySender{}; }
         if (nowMs >= o.nextPoseMs) {
             o.nextPoseMs = std::max(o.nextPoseMs + (e > kMaxFighters ? kBotPoseEveryMs : kPoseEveryMs), nowMs);
             sync::PoseFrame f;
@@ -73,6 +73,10 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
                 // turned such a pelvis into 0,0,0, so everyone saw the player jump to the map origin and back, and the body took no hits at
                 // all: an "immortal" zombie. Nothing is streamed from it; after sync::kDivergedHoldMs the game's own Death runs on it and the
                 // normal death and respawn flow takes over.
+                if (o.severed) if (const uint32_t lost = hsm::sync::FoldLostBones(f, o.severed)) {
+                    static int logged = 0;
+                    if (logged < 5) { ++logged; HSM_LOG("owner: entity %u: bones 0x%x of a cut-off part could not be read; laid on their parent", e, lost); }
+                }
                 bool bad = false;
                 for (const sync::BoneSample& b : f.bones) bad = bad || sync::BodyDiverged(b.pos);
                 if (o.diverge.Update(nowMs, bad)) {
@@ -103,6 +107,7 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
                         o.nextVitalsMs = std::max(o.nextVitalsMs + kVitalsEveryMs, nowMs);
                         v.epoch = m.epoch;
                         ++vitalsSent_;
+                        NoteVitals(adapter, e, w, o, v, nowMs);
                     }
                     send(Encode(m, withVitals ? &v : nullptr));
                     ++posesSent_;
@@ -121,9 +126,18 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
         if (nowMs >= o.nextVitalsMs + 2 * kBotPoseEveryMs) {
             o.nextVitalsMs = std::max(o.nextVitalsMs + kVitalsEveryMs, nowMs);
             VitalsMsg v;
-            if (adapter.ReadVitals(w, e, v)) { v.epoch = epochOf_ ? epochOf_(e) : 0; send(Encode(v)); ++vitalsSent_; }
+            if (adapter.ReadVitals(w, e, v)) { v.epoch = epochOf_ ? epochOf_(e) : 0; send(Encode(v)); ++vitalsSent_; NoteVitals(adapter, e, w, o, v, nowMs); }
         }
     }
+}
+
+// After each vitals read of an owned fighter. A player cut in half dies kMortalCutMs later; a halved zombie crawls on purpose.
+void OwnerStreams::NoteVitals(Adapter& adapter, uint8_t entity, UObject* willie, Owned& o, const VitalsMsg& v, double nowMs) {
+    o.severed = v.severed;
+    if (entity > kMaxFighters || !o.mortal.Update(nowMs, v.severed, adapter.IsDead(willie)) || adapter.IsZombieBody(willie)) return;
+    HSM_LOG("owner: entity %u was cut in half %.1f s ago and lives on; ending its life", entity, combat::kMortalCutMs / 1000.0);
+    if (double* hp = Field<double>(willie, "Health")) *hp = 0.0;
+    adapter.TriggerDeath(willie);
 }
 
 const combat::SelfPoseHistory* OwnerStreams::SelfHistory(uint8_t entity) const {
@@ -422,12 +436,20 @@ void StandIns::TickOne(Adapter& adapter, uint8_t entity, Slot& s, double nowMs, 
     a.rig.SetPinnedWeapons(heldWeapons_ ? heldWeapons_(entity) : 0u);
     bool snapBlocked = false;
     if (a.haveTarget)
-        for (const V3& p : avoid) snapBlocked = snapBlocked || Dist(a.lastTargetPelvis, p) < kSnapClearUu;
+        for (const V3& p : avoid) snapBlocked = snapBlocked || Dist(a.lastTargetPelvis, p) < sync::kSnapClearUu;
     const uint32_t grabbed = heldBones_ ? heldBones_(entity) : 0u;
     const bool grabHolds = grabNoSnap_ && !snapBlocked && sync::GrabBlocksSnap(grabbed, a.lastPelvisErrUu);
     snapBlocked = snapBlocked || grabHolds;
     sync::PoseFrame target;
-    const sync::DriverStep st = a.driver.Step(s.feed->player, nowMs, now, dt, snapBlocked, target);
+    sync::StepRules rules;
+    rules.avoid = &avoid;
+    rules.nearOwn = a.haveTarget && sync::PelvisNear(a.lastTargetPelvis, &avoid, sync::kNearOwnUu);
+    if ((stuckBones_ && stuckBones_(entity)) || (grabNoSnap_ && grabbed)) rules.keepUnderUu = kStuckNoShiftUu;
+    const sync::DriverStep st = a.driver.Step(s.feed->player, nowMs, now, dt, snapBlocked, target, rules);
+    if (st.heldBack) {
+        static int logged = 0;
+        if (logged < 10) { ++logged; HSM_LOG("standins: entity %u: placement held back (a fighter of mine is on the spot, or holds it); pulled there instead", entity); }
+    }
     if (st.have) a.lastPelvisErrUu = st.pelvisErrUu;
     if (a.diverge.Update(nowMs, st.divergedBones != 0)) {
         // #3906: bodies the physics threw out of the world cannot be placed back (a NaN shift wrote NaN into the mesh again);
@@ -472,6 +494,7 @@ void StandIns::TickOne(Adapter& adapter, uint8_t entity, Slot& s, double nowMs, 
             sync::FighterCommand cmd = st.cmd;
             for (int i = 0; i < sync::kPoseBones; ++i) if ((held >> i) & 1u) cmd.drive[i] = false;
             a.rig.Drive(cmd);
+            a.driver.Withhold(held);
         }
     }
     if (st.have) {
@@ -482,6 +505,9 @@ void StandIns::TickOne(Adapter& adapter, uint8_t entity, Slot& s, double nowMs, 
         if (!pauseGrip) a.rig.ApplyGrip(target.grip);
         const auto twoHand = a.rig.ApplyTwoHandPose(target, now, held, st.info.stale, nowMs);
         if (!pauseGrip) a.rig.ApplyHeld(target, now, nowMs);   // skips a grip currently owned by the pose path
+        // A full-body placement invalidates this tick's pre-shift readings. Observe the gap, but wait for a fresh read.
+        a.rig.RecoverArmsAfterPoseGap(target, now, st.info.cut, st.info.stale || st.place || st.struck || st.pelvisErrUu < 0.0,
+                                       st.info.extrapolatedMs, held, nowMs, dt);
         if (audit_) {
             if ((target.grip.offhand || a.rig.HasTwoHandPose()) && nowMs >= a.nextTwoHandLogMs &&
                 (!a.twoHandReason || std::strcmp(a.twoHandReason, twoHand.reason) != 0)) {

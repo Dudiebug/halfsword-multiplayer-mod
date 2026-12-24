@@ -15,19 +15,20 @@ contributed under this project's MIT license (see LICENSE). Thank you, CSLewin.
 ## HalfSword-MP (HSMP)
 
 Parts of the multiplayer sync code are ported from, or follow, HalfSword-MP (https://github.com/Cyrex0/HalfSword-MP),
-upstream commit `4f3018826bd2f12c105f2146986bb9052febb129`. HSMP is dual-licensed MIT OR Apache-2.0; this project
+upstream commit `4f3018826bd2f12c105f2146986bb9052febb129`; the parts marked beta.7 follow commit `f72e221647`. HSMP is dual-licensed MIT OR Apache-2.0; this project
 uses it under the MIT license below.
 
 | File in this repository | Upstream source |
 |---|---|
 | `implementation/shared/sync/hsm_pose.h` | bone list, parents and bodies of `crates/hsmp-pose/src/posecodec_v2.rs` |
 | `implementation/shared/sync/hsm_pose_codec.h` | `crates/hsmp-pose/src/posecodec_v2.rs` (without the control layer) |
-| `implementation/shared/sync/hsm_poseplay.h` | `crates/hsmp-pose/src/poseplay.rs` |
+| `implementation/shared/sync/hsm_poseplay.h` | `crates/hsmp-pose/src/poseplay.rs`; the late-frame rule and the fading correction (`push_pose`, `blend_step`) as in beta.7 |
 | `implementation/shared/sync/test_hsm_poseplay.cpp` | several tests adapted from the `poseplay.rs` test module |
 | `implementation/shared/sync/hsm_servo.h` | `crates/hsmp-native/src/servo.rs`, `mods/HSMPAvatars/Scripts/avatars_pure.lua` |
-| `implementation/shared/sync/hsm_standin.h` | aim and acceleration estimate of `mods/HSMPAvatars/Scripts/avatars_pure.lua` and `main.lua:4013-4040`; contact bodies and blow detection of `main.lua:3885`, `main.lua:4178-4196` |
+| `implementation/shared/sync/hsm_standin.h` | aim and acceleration estimate of `mods/HSMPAvatars/Scripts/avatars_pure.lua` and `main.lua:4013-4040`; contact bodies and blow detection of `main.lua:3885`, `main.lua:4178-4196`; contact bodies, distance and cooldown of a blow and the clear-spot test before every placement as in beta.7 |
+| `implementation/shared/sync/hsm_joint_limits.h` | `open_limits` of beta.7: the arm joints and the 25 degrees (re-implemented) |
 | `implementation/client/HSMMod/src/gameplay/standin_rig.{h,cpp}` | the stand-in policy of `mods/HSMPAvatars/Scripts/main.lua` (`neutralise_bp`, grip constraints, `snap_mesh`, `drive_root`, weapon-root gravity/collision), re-implemented on this project's native engine layer |
-| `implementation/shared/combat/hsm_claim.h` | claim fields, bone-frame rule and per-bone claim limit of `docs/development/subsystems/combat.md` (re-implemented) |
+| `implementation/shared/combat/hsm_claim.h` | claim fields, bone-frame rule and per-bone claim limit of `docs/development/subsystems/combat.md` (re-implemented); the attacker-clock test for repeated blows (`ReplayGate`) of the same document |
 | `implementation/client/HSMMod/src/gameplay/claims.{h,cpp}` | the replay's reset of `Last Complex Damage Impulse` of `docs/development/subsystems/combat.md` (re-implemented; the hooks are this project's) |
 | `implementation/client/HSMMod/src/gameplay/severs.{h,cpp}` | the vitals-driven sever design (the owner decides, stand-ins follow its vitals) of `docs/development/subsystems/vitals.md` (re-implemented; the capture and replay of the game's own dismember calls are this project's) |
 | `implementation/shared/sync/hsm_gore.h`, `implementation/client/HSMMod/src/gameplay/standin_gore.{h,cpp}` | the severed-subtree exclusion, the tagged-children hide and "a severed part never regrows" of `mods/HSMPAvatars/Scripts/body_injury.lua` (re-implemented) |

@@ -208,6 +208,8 @@ private:
         uint32_t classHash = 0;
         ue::FVector at;
         ue::FRotator rot;
+        std::string cls;                   // its class path and passport, once exported (host) or received (client): a new one needs them
+        std::vector<uint8_t> item;
     };
     struct ResetItem { ResetAction action = ResetAction::Leave; uint64_t id = 0; size_t weapon = 0; bool isWeapon = false; };
     struct Prop {

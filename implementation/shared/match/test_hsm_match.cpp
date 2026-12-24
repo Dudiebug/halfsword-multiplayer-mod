@@ -519,6 +519,39 @@ static void TestSurvivalWaves() {
     CHECK(m.phase() == MatchPhase::Results && m.winner() == kBotTeam);
 }
 
+// Progression's optional One life rule leaves a fallen human out of the later waves/round travel. A second death still
+// ends the run cleanly when every human is out, and a new Match can seed an earlier round's elimination before spawning.
+static void TestProgressionOneLife() {
+    MatchConfig c = Cfg(Format::PlayersVsBots, 100);
+    c.progressionOneLife = true;
+    Match m; m.Start(c, Two(), 0);
+    CHECK(m.Tick(Match::kCountdownMs).waveStarted);
+    const uint32_t live = Match::kCountdownMs;
+    const Wave w0 = WaveFor(Format::PlayersVsBots, 0, 2, c.tier);
+    for (int i = 0; i < w0.count; ++i) {
+        CHECK(m.Tick(live + 1).spawnBots == 1);
+        m.AddFighter({uint8_t(7 + i), kBotTeam, false});
+    }
+    CHECK(m.Tick(live + 2).spawnBots == 0);
+    m.OnDeath(1, 7, live + 1);
+    CHECK(m.OneLifeEliminated(1) && !m.Alive(1));
+    CHECK(m.Tick(live + 60000).respawn.empty());
+    m.OnDeath(7, 2, live + 2); m.OnDeath(8, 2, live + 2);                // the wave clears; the eliminated human stays out
+    const Match::Events wave = m.Tick(live + 3);
+    CHECK(wave.waveCleared && wave.respawn.empty());
+    m.OnDeath(2, 0, live + 4);
+    CHECK(m.phase() == MatchPhase::Results && m.winner() == kBotTeam);   // everyone dead: no stalled next round
+
+    Match next;
+    next.Start(c, Two(), 0);
+    CHECK(next.MarkOneLifeEliminated(1) && next.OneLifeEliminated(1) && !next.Alive(1));
+    CHECK(next.MarkOneLifeEliminated(1) && !next.Alive(1));              // idempotent state, still no revival
+    CHECK(!next.MarkOneLifeEliminated(7));                               // bots and unknown entities are not human lives
+    MatchConfig zombie = Cfg(Format::Zombies, 10); zombie.progressionOneLife = true;
+    Match z; z.Start(zombie, Two(), 0);
+    CHECK(!z.MarkOneLifeEliminated(1) && !z.OneLifeEliminated(1));        // One life is scoped to Progression's PvB format
+}
+
 // Zombies: one zombie alive per player (the host's own fighter too), at least one; a dead one makes room.
 static void TestSurvivalAliveCap() {
     uint32_t t = 0;
@@ -601,6 +634,18 @@ static void TestWavePacing() {
     CHECK(f.Tick(t + 3).spawnBots == 0 && f.botsLeft() == w0.count);            // the wave is all requested
     f.SpawnFailed(1);                                                           // one could not be spawned: back to the wave
     CHECK(f.Tick(t + 4).spawnBots == 1);
+
+    // Fighters that are not the wave's own (the Abyss's souls, #6029): the host gives every request back, so none of them uses
+    // the wave up and a moment with nobody standing clears nothing.
+    Match a = LiveSurvival(Format::PlayersVsBots, t);
+    for (uint32_t k = 1; k <= 40; ++k) {
+        const Match::Events ev = a.Tick(t + k);
+        CHECK(!ev.waveCleared && a.wave() == 0);
+        a.SpawnFailed(ev.spawnBots);
+        const uint8_t soul = uint8_t(20 + k);
+        a.AddFighter({soul, kBotTeam, false});
+        a.OnDeath(soul, 0, t + k);
+    }
 }
 
 static void TestWaves() {
@@ -1382,7 +1427,7 @@ int main() {
     TestHitAllowed();
     TestZeroScoreBeatsNegative(); TestEndedSurvivesLateTick();
     TestSanitize(); TestResolveTeams(); TestShuffleTeams(); TestColors(); TestKillLog(); TestTeamScoringAndLimit(); TestRespawnSchedule();
-    TestTimeLimitAndSuddenDeath(); TestFreeForAll(); TestCarnageBots(); TestSurvivalWaves(); TestSurvivalAliveCap(); TestDuelRounds(); TestFourTeams(); TestLastManStanding(); TestDuelBench(); TestHasAndFinish(); TestWavePacing(); TestWaves(); TestSides();
+    TestTimeLimitAndSuddenDeath(); TestFreeForAll(); TestCarnageBots(); TestSurvivalWaves(); TestProgressionOneLife(); TestSurvivalAliveCap(); TestDuelRounds(); TestFourTeams(); TestLastManStanding(); TestDuelBench(); TestHasAndFinish(); TestWavePacing(); TestWaves(); TestSides();
     TestForcedBuild(); TestBotFormatGear(); TestRegear(); TestRegearEvents(); TestSuddenDeathEnds(); TestDuelForfeit(); TestGiveUpFight(); TestDuelDraw(); TestGiveUpHold(); TestDropClearFor(); TestDropClearWatch(); TestWaveBreakSkip(); TestLootPicks(); TestLoadoutsAhead(); TestStartLoadoutsAhead(); TestHostKit(); TestBodiesOwn(); TestGearPool();
     std::printf(g_fail ? "%d FAILED\n" : "all match tests passed\n", g_fail);
     return g_fail ? 1 : 0;

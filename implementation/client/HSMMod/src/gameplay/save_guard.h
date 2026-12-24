@@ -1,6 +1,6 @@
 // Keeps a multiplayer session out of the player's own game save (session/hsm_save_guard.h has the rule).
 //
-// While the guard is on: GameProgress.sav is backed up (HSMMP_backup_<pid>_GameProgress.sav next to it), and the
+// While the guard is on: GameProgress.sav is backed up (a unique HSMMP_backup_*_GameProgress.sav next to it), and the
 // game instance's own Save Game, Reset Player Character, Override Player Character Equipment, Delete Save and Load
 // Game are blocked in the script VM. When it goes off: the backup is put back if the game wrote the save anyway, the game
 // instance is reloaded from it (Load Game) and the settings it had before the session (play mode, Free Mode, ...) are
@@ -16,10 +16,21 @@
 #include "hsm_protocol.h"
 #include "session/hsm_mp_career.h"
 #include "session/hsm_save_guard.h"
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace hsm::game {
+
+// Win32 file identity captured before a recovery attempt. It intentionally uses metadata available even when another
+// process has the save open; a retry must prove this is still the same target before replacing it.
+struct SaveFileIdentity {
+    bool known = false;
+    bool exists = false;
+    uint64_t bytes = 0;
+    uint64_t creation = 0;
+    uint64_t write = 0;
+};
 
 // Startup sweep (S1): backups left by sessions that did not end are restored, kept aside or ignored before anything
 // else, even with role=off. Win32 only (resolves %LOCALAPPDATA%\HalfSwordUE5\Saved\SaveGames itself).
@@ -34,6 +45,15 @@ void SweepAtStartup();
 void SaveSandboxEarly();
 void SaveSandboxAtExit();
 void SaveSandboxLog();
+
+#ifdef HSM_SAVE_GUARD_RESTORE_TEST
+// Test-only entry points for tests/test_restore.cpp; the normal DLL has no additional exports.
+enum class SaveRestoreTestResult : uint8_t { Restored, Pending, Conflict };
+SaveRestoreTestResult TestRestoreFiles(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected,
+                                      bool& captured);
+bool TestCleanupRestoreFiles(const std::wstring& dir, const std::wstring& backup);
+bool TestSweepRestoreFiles(const std::wstring& dir);
+#endif
 
 class SaveGuard {
 public:
@@ -64,7 +84,9 @@ private:
     void Backup(Adapter& adapter);
     void Restore(Adapter& adapter);
     void RestoreLeft(Adapter& adapter);   // once per process: backups of sessions whose process is gone
-    void RetryPutBack(Adapter& adapter);   // S2: a failed put-back keeps the backup; tried again every few seconds
+    void RetryPutBack(Adapter& adapter);   // a failed put-back keeps the backup; tried again every few seconds
+    void RetryCleanup(Adapter& adapter);   // a completed restore's marker makes backup deletion safe to retry
+    void FinishRestore(Adapter& adapter, const char* outcome);
     static void Reload(Adapter& adapter);
 
     session::SaveGuardPolicy policy_;
@@ -74,11 +96,15 @@ private:
     bool hooked_ = false, leftChecked_ = false, hookFailLogged_ = false;
     bool matchLevel_ = false;             // this tick's matchLevel (the fight-only blocks)
     bool holdLevel_ = false;              // this tick's holdLevel
-    std::wstring backup_;                 // this session's backup file (empty: none made)
+    std::wstring backup_;                 // this session's active backup file (empty: none made or recovery complete)
+    std::vector<std::wstring> cleanup_;   // backups already restored; their durable .done markers make deletion safe
+    SaveFileIdentity restoreTarget_{};    // target identity captured at the first failed recovery attempt
+    bool restoreTargetCaptured_ = false;
+    unsigned backupSequence_ = 0;         // makes every session in this process use a fresh backup name
     std::wstring careerDir_;              // the SaveGames folder of the career held (set by its load)
     std::vector<Setting> settings_;       // the game instance's settings before the session
     unsigned blocked_ = 0;                // calls blocked this session
-    unsigned hookRetryTicks_ = 0, putBackTicks_ = 0, putBackTries_ = 0;
+    unsigned hookRetryTicks_ = 0, putBackTicks_ = 0, putBackTries_ = 0, cleanupTicks_ = 0;
 };
 
 }  // namespace hsm::game

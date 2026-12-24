@@ -858,6 +858,21 @@ void LogRefused(const char* fn, const UObject* obj) {
 }
 }  // namespace
 
+UObject* ObjectIn(UObject** field) {
+    UObject* const o = field ? *field : nullptr;
+    const util::RefState state = util::StateOfRef(o, [](const void* p) { return LiveObject(static_cast<const UObject*>(p)); });
+    if (state != util::RefState::Junk) return o;
+    InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(field), nullptr, o);   // not over a newer value
+    static std::atomic<uint64_t> cleared{0};
+    if (const uint64_t n = ++cleared; util::ReportDue(n)) {
+        double number = 0;
+        std::memcpy(&number, &o, sizeof number);
+        HSM_LOG("engine: a game variable for an object held %p (as a number: %g): another mod wrote there. Cleared (%llu so far)",
+                static_cast<const void*>(o), number, static_cast<unsigned long long>(n));
+    }
+    return nullptr;
+}
+
 bool ProcessEvent(UObject* obj, UFunction* fn, void* params) {
     using Fn = void (*)(UObject*, UFunction*, void*);
     if (!LiveObject(obj)) {

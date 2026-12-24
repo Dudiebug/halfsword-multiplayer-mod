@@ -145,6 +145,10 @@ constexpr bool HandReachesSlot(int hand, int slot) {
     return false;
 }
 
+// Whether a weapon in a stand-in's slot is that stand-in's: it names it as its holder, or it hangs on the slot's live joint and
+// names nobody (0.7 empties the holder list when a hand lets go, also into a slot).
+constexpr bool SheathedOwn(bool heldByMe, bool jointLive, bool hasHolder) { return heldByMe || (jointLive && !hasHolder); }
+
 // A weapon that left a fighter's hand while one of its slot variables holds it went into that slot: a sheathe, not a
 // drop. Set Up Right/Left Hand Weapon takes the fighter off the weapon's "Parent Actors" either way (Willie_BP.cpp:8932,
 // before the slot branches), so that list cannot tell the two apart. In a 0.8.2-beta1 log a stand-in's sheathe was taken

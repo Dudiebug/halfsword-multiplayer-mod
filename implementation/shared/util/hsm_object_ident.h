@@ -23,6 +23,18 @@ constexpr uint64_t kObjectAddressMax = 0x800000000000ull;   // 47 bits, the top 
 constexpr bool PlausibleObjectAddress(uint64_t a) { return (a & 7) == 0 && a >= kObjectAddressMin && a < kObjectAddressMax; }
 inline bool PlausibleObjectAddress(const void* p) { return PlausibleObjectAddress(uint64_t(reinterpret_cast<uintptr_t>(p))); }
 
+// What a game variable that names an object holds. The engine keeps one at a live object or null, so anything else was
+// written from outside the game: a mod built for the other game version put its health value (100.0, 0x4059000000000000)
+// where 0.6.1.5 keeps a fighter's right-hand weapon, and the mod's next read of that "weapon" crashed (public #5504, #5651).
+// isLive reads the object's memory (the engine layer's vtable and object array check), so it is asked only about an address
+// an object could have.
+enum class RefState : uint8_t { Empty, Live, Junk };
+template <class IsLive>
+RefState StateOfRef(const void* value, IsLive&& isLive) {
+    if (!value) return RefState::Empty;
+    return PlausibleObjectAddress(value) && isLive(value) ? RefState::Live : RefState::Junk;
+}
+
 // What an object is in the engine apart from its address: its slot in the object array (UObjectBase::InternalIndex) and
 // its FName, as index | number << 32. A freed object's address comes back as another object with another slot or name.
 struct ObjectIdent {

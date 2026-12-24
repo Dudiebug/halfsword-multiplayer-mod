@@ -2,6 +2,7 @@
 #include "gameplay/crypts_layout.h"
 #include "gameplay/world_context.h"
 #include "log.h"
+#include "session/hsm_abyss.h"
 #include "session/hsm_travel_gate.h"
 #include "ue/hook.h"
 #include <cstring>
@@ -48,6 +49,9 @@ constexpr const char* kSettings[] = {
     "Current Lose Condition", "Day Time", "Current FreeMode Time",
     // rev 40: Progression co-op keeps one calendar, the host's (session/hsm_career.h): every client's career takes its day too.
     "Day Count",
+    // The Abyss of a career: each machine's level lists this many souls at its start, and with none listed it runs its own end
+    // on a client 3 s after the load (public #6029).
+    "Number of Souls in Hell",
 };
 bool PlainType(const std::string& t) {
     return t == "BoolProperty" || t == "ByteProperty" || t == "EnumProperty" || t == "IntProperty" || t == "FloatProperty" || t == "DoubleProperty";
@@ -130,6 +134,7 @@ size_t ApplyGameSettings(const std::vector<Setting>& settings) {
                                : type == "IntProperty" || s.value.size() != 1 ? SettingKind::Int : SettingKind::Byte;   // L8: no NaN/Inf, no wild enum bytes
         if (!SettingValueOk(kind, s.value.data(), s.value.size())) continue;
         std::memcpy(reinterpret_cast<uint8_t*>(gi) + PropertyOffset(p), s.value.data(), s.value.size());
+        if (s.name == "Number of Souls in Hell") if (int32_t* souls = Field<int32_t>(gi, "Number of Souls in Hell")) *souls = ClampSouls(*souls);
         ++applied;
     }
     return applied;

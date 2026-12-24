@@ -33,9 +33,12 @@ int main() {
     selected = 0;
     for (const ModeCard& m : on.modes) selected += m.selected;
     CHECK(selected == 1);                              // the formats are all unselected
-    CHECK(on.settings.size() == 6 && on.settings[0].id == LobbyRow::Players && on.settings[1].id == LobbyRow::Damage && on.settings[2].id == LobbyRow::DeadWeight &&
-          on.settings[3].id == LobbyRow::WeaponWeight && on.settings[4].id == LobbyRow::ScaleFights && on.settings[5].id == LobbyRow::Props && on.maps.empty());   // the player limit, player damage, the weights, Scale fights and Props (#4863)
-    CHECK(on.settings[4].label == "Scale fights" && on.settings[4].value == "On" && on.settings[4].enabled && !on.settings[4].hint.empty());   // on by default
+    CHECK(on.settings.size() == 9 && on.settings[0].id == LobbyRow::Players && on.settings[1].id == LobbyRow::Damage &&
+          on.settings[2].id == LobbyRow::BoneFragility && on.settings[3].id == LobbyRow::DeadWeight && on.settings[4].id == LobbyRow::WeaponWeight &&
+          on.settings[5].id == LobbyRow::VanillaGrabbing && on.settings[6].id == LobbyRow::ScaleFights && on.settings[7].id == LobbyRow::OneLife &&
+          on.settings[8].id == LobbyRow::Props && on.maps.empty());   // the player limit, combat controls, Scale fights, One life and Props (#4863)
+    CHECK(on.settings[6].label == "Scale fights" && on.settings[6].value == "On" && on.settings[6].enabled && !on.settings[6].hint.empty());   // on by default
+    CHECK(on.settings[7].label == "One life" && on.settings[7].value == "Off" && on.settings[7].enabled);
     CHECK(on.start);
 
     LobbyScene member = BuildLobbyScene(Lobby(false, true));

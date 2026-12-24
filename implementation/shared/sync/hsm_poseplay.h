@@ -288,8 +288,8 @@ struct BlendState {
     uint32_t cut = 0;
     bool prevInterp = false;
     std::array<bool, kTotalSlots> mask{};
-    std::array<V3, kTotalSlots> shownPos{}, rawVelLin{}, rawVelAng{}, offPos{};
-    std::array<Q4, kTotalSlots> shownRot{}, offRot{};
+    std::array<V3, kTotalSlots> rawPos{}, rawVelLin{}, rawVelAng{}, offPos{};
+    std::array<Q4, kTotalSlots> rawRot{}, offRot{};
 };
 
 // One bone/weapon's sender-velocity extrapolation. poseplay.rs:716-760 (per-slot body), minus the
@@ -437,7 +437,7 @@ public:
 
     // Buffers `f` (sender clock f.tsMs) as received at local time rxMs. Returns false for an exact
     // duplicate (a buffered frame with the same tsMs) or a frame at/before the already-sampled
-    // sender time -- poseplay.rs Push::Duplicate / Push::Late (poseplay.rs:224). Everything else,
+    // sender time and the newest buffered one -- poseplay.rs Push::Duplicate / Push::Late (poseplay.rs:224). Everything else,
     // including an out-of-order insert and a teleport/gap that resets the buffer (cut), is
     // accepted. A sender clock that steps far backwards restarts the whole stream first.
     bool Push(const PoseFrame& f, int64_t rxMs) {
@@ -455,11 +455,11 @@ public:
             if (frames_.At(i).tsMs == f.tsMs) return false;  // Duplicate, poseplay.rs:423-426
         }
         clock_.Observe(rx, ts);  // poseplay.rs:429-430 -- observed even if this push turns out Late
-        if (!frames_.Empty() && ts <= (havePt_ ? pt_ : -std::numeric_limits<double>::infinity())) {
-            return false;  // Late, poseplay.rs:431-434
-        }
-
         const double newest = frames_.Empty() ? -std::numeric_limits<double>::infinity() : static_cast<double>(frames_.Back().tsMs);
+        // Late: older than what is shown and than what is buffered. A frame newer than every buffered one is never late, though the
+        // player ran past it: after a lasting rise in ping every frame came in behind the shown time, all were refused, and the
+        // body stood still until the clock had crept back (beta.7 poseplay.rs).
+        if (havePt_ && ts <= pt_ && ts <= newest) return false;
         if (ts > newest) {
             if (!frames_.Empty()) {
                 const PoseFrame& p = frames_.Back();
@@ -668,15 +668,17 @@ private:
                 off[i] = V3{};
                 qoff[i] = Q4{ 0.0, 0.0, 0.0, 1.0 };
                 if (!(s.Present(i) && prev.mask[i])) continue;
-                if (jump) {
-                    const V3 d = ppdetail::Sub(ppdetail::Add(prev.shownPos[i], ppdetail::Scale(prev.rawVelLin[i], dt / 1000.0)), s.Pos(i));
-                    if (ppdetail::Len3(d) > kPlayBlendMaxUu) continue;
-                    off[i] = d;
-                    qoff[i] = ppdetail::QNorm(ppdetail::QMul(prev.shownRot[i], ppdetail::QConj(s.Rot(i))));
-                } else {
-                    off[i] = ppdetail::Scale(offWas, k);
-                    qoff[i] = ppdetail::Nlerp(Q4{ 0.0, 0.0, 0.0, 1.0 }, qoffWas, k);
-                }
+                off[i] = ppdetail::Scale(offWas, k);
+                qoff[i] = ppdetail::Nlerp(Q4{ 0.0, 0.0, 0.0, 1.0 }, qoffWas, k);
+                if (!jump) continue;
+                // Only this frame's own step is added: where the old frames alone would have the body now, against where the new one
+                // has it. Taking the whole shown offset over again at every frame never let it fade, and a stream that stayed behind
+                // the clock (a lasting rise in ping) was shown ever later (beta.7 poseplay.rs blend_step).
+                const V3 d = ppdetail::Add(off[i], ppdetail::Sub(ppdetail::Add(prev.rawPos[i], ppdetail::Scale(prev.rawVelLin[i], dt / 1000.0)), s.Pos(i)));
+                if (ppdetail::Len3(d) > kPlayBlendMaxUu) { off[i] = V3{}; qoff[i] = Q4{ 0.0, 0.0, 0.0, 1.0 }; continue; }
+                off[i] = d;
+                const Q4 carried = ppdetail::IntegrateAngVel(prev.rawRot[i], prev.rawVelAng[i], dt / 1000.0);
+                qoff[i] = ppdetail::QNorm(ppdetail::QMul(qoff[i], ppdetail::QMul(carried, ppdetail::QConj(s.Rot(i)))));
             }
         } else {
             off.fill(V3{});
@@ -684,6 +686,8 @@ private:
         }
 
         for (size_t i = 0; i < ppdetail::kTotalSlots; ++i) {
+            blend_.rawPos[i] = s.Pos(i);
+            blend_.rawRot[i] = s.Rot(i);
             blend_.rawVelLin[i] = s.Vel(i);
             blend_.rawVelAng[i] = s.AngVel(i);
             const bool present = s.Present(i);
@@ -695,8 +699,6 @@ private:
                 s.Vel(i) = ppdetail::Sub(s.Vel(i), ppdetail::Scale(off[i], 1000.0 / kPlayBlendTauMs));
                 if (qoff[i].w < 0.999999) rot = ppdetail::QNorm(ppdetail::QMul(qoff[i], rot));
             }
-            blend_.shownPos[i] = s.Pos(i);
-            blend_.shownRot[i] = s.Rot(i);
         }
 
         blend_.valid = true;

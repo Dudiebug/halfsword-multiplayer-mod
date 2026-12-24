@@ -489,14 +489,14 @@ void Recorder::Sample(Adapter& adapter, UObject* localWillie, float dt, double n
         }
         if (!f.rig.StillValid()) continue;   // going away: AllWillies drops it next sample
         for (int h = 0; h < 2; ++h) {        // the held weapon's class, worked out when the hand's actor changes
-            UObject* a = f.At<UObject*>(f.weapon[h]);
+            UObject* a = f.weapon[h] >= 0 ? ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(f.willie) + f.weapon[h])) : nullptr;
             if (a == f.weaponActor[h]) continue;
             f.weaponActor[h] = a;
             const std::string cls = a ? ObjectName(reinterpret_cast<UObject*>(ClassOf(a))) : "";
             f.weaponHash[h] = a ? sync::WeaponClassHash(cls.c_str()) : 0;
             f.weaponFists[h] = a && StartsWithNameAscii(cls, kFistsPrefix);
         }
-        for (size_t k = 0; k < rec::kSheathSlots; ++k) f.slotActor[k] = f.At<UObject*>(f.slot[k]);
+        for (size_t k = 0; k < rec::kSheathSlots; ++k) f.slotActor[k] = f.slot[k] >= 0 ? ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(f.willie) + f.slot[k])) : nullptr;
         ReadFrame(f, dt, nowMs);
         rec::FighterState s;
         ReadState(f, s);

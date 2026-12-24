@@ -236,7 +236,19 @@ static void TestRecreateLimiter() {
     CHECK(!r.Allow(4, 1601));
 }
 
+static void TestSpawnRetry() {
+    SpawnRetry r;
+    CHECK(!r.Waiting(3));
+    for (int i = 1; i < SpawnRetry::kTries; ++i) CHECK(!r.Failed(3) && r.Waiting(3));
+    CHECK(!r.Failed(4));                              // per entity
+    CHECK(r.Failed(3) && !r.Waiting(3));              // given up
+    CHECK(!r.Failed(3));                              // a later spawn of it starts over
+    r.Done(3); CHECK(!r.Waiting(3) && r.Waiting(4));
+    r.Clear(); CHECK(!r.Waiting(4));
+}
+
 int main() {
+    TestSpawnRetry();
     TestOpensAfterStockSpawn();
     TestStaleFlagIgnored();
     TestNeedsPawn();

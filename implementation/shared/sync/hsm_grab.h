@@ -115,6 +115,16 @@ constexpr double kGrabDownBreakUu = 250.0, kGrabDownBreakMs = 1000.0;
 // The grabber's stand-in shows its hand a playout delay late; the pull aims this far ahead along the hand's velocity.
 constexpr double kGrabAnchorLeadS = 0.08, kGrabAnchorLeadCapUu = 40.0;
 
+// A vanilla fighter grab needs one simulation for both bodies.  Host physics already provides that; owner sync can
+// obtain it through the existing owner-authoritative hand-off.  The lobby rule opts into that hand-off without changing
+// the default (custom owner-sync pull) or the separate hand_off setting's stuck-blade behavior.
+inline bool FighterGrabHandoffEnabled(bool vanillaGrabbing, bool hostPhysics, bool handOff) {
+    return !hostPhysics && (handOff || vanillaGrabbing);
+}
+inline bool NativeFighterGrabAvailable(bool vanillaGrabbing, bool hostPhysics, bool handOff) {
+    return hostPhysics || FighterGrabHandoffEnabled(vanillaGrabbing, hostPhysics, handOff);
+}
+
 // The same holds (the same grabs of the same bones); grips and seq may differ.
 inline bool SameHolds(const GrabStateMsg& a, const GrabStateMsg& b) {
     if (a.grabber != b.grabber) return false;

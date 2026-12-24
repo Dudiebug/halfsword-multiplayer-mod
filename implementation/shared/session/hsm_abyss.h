@@ -5,10 +5,15 @@
 // - its own enemies, whenever player 0 is at least 250 + 250 x (enemies) from "Last Spawn Location" (xy). In a session
 //   the host spawns every enemy, so each machine pins that location to its player 0 every frame and the level never
 //   spawns one.
+// - a career's souls (public #6029): BeginPlay lists "Number of Souls in Hell" of them in the level's "Current Opponents", and
+//   its spawner takes them off that list one by one. With the spawner shut nobody came, and the fight never ended. The host
+//   brings them in itself, through the level's own Spawn NPC, which takes each passport off the list: a soul comes once.
 // PlanAbyssFloor says which tiles of the mod's own to add and drop so every fighter but player 0 stands on floor.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <compare>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <vector>
@@ -19,6 +24,23 @@ constexpr double kAbyssTileCm = 2000;
 constexpr double kAbyssOwnTileCm = 3000;    // a level tile this far from player 0 gets one of ours under it too: the level
                                             // drops its own at 4000, and a fighter must never stand on a gap
 constexpr double kAbyssOwnTileDropCm = 2500;   // ours go again when a level tile is there and player 0 this close
+
+constexpr uint32_t kSoulGapMs = 3000;       // the level's own wait after a spawn is 3 to 7 s
+constexpr int32_t kMaxSouls = 1000;         // a travelled "Number of Souls in Hell" above this is no career's: the level loops over it
+
+// Does the host bring the next soul in? soulsLeft: the level's Current Opponents (-1 unreadable: Spawn NPC would then make a
+// blank one); alive: souls in the fight; any/sinceLastMs: the last one brought in. The level's own count at once
+// (ReceiveTick): Clamp(left / 2, 1, 6).
+inline bool SoulDue(int soulsLeft, int alive, bool any, uint32_t sinceLastMs) {
+    return soulsLeft > 0 && alive < std::clamp(soulsLeft / 2, 1, 6) && (!any || sinceLastMs >= kSoulGapMs);
+}
+// Is a career's Abyss won? Nobody left on the list and every soul that came is out (foesDown, CoopFoesDown). An empty list with
+// nobody ever in is won too, as the level ends it. Unreadable: the souls that came decide.
+inline bool AbyssWon(int soulsLeft, int came, bool foesDown) {
+    if (soulsLeft < 0) return foesDown;
+    return soulsLeft == 0 && (came == 0 || foesDown);
+}
+inline int32_t ClampSouls(int32_t n) { return std::clamp<int32_t>(n, 0, kMaxSouls); }
 
 struct TileCell {
     int x = 0, y = 0;

@@ -103,7 +103,7 @@ struct LobbyLocal {
 // under Gear (SettingRow::tierChips).
 enum class LobbyRow : uint8_t {
     Players, Battle, Gather, CryptsRun, CryptsTier, FightMap, Limit, Time, WinBy, Respawn, Fuse, TaggerSpeed, HeadStart, ClassPower,            // MATCH
-    Damage, DeadWeight, WeaponWeight, Bite, ScaleFights,                                                                 // COMBAT
+    Damage, BoneFragility, DeadWeight, WeaponWeight, VanillaGrabbing, Bite, ScaleFights, OneLife,                       // COMBAT
     Teams, FriendlyFire, MyTeam, TeamKit, Shuffle, Giants,                                                              // TEAMS
     Gear, Tier, Bodies, Weapons, Crossbows, Strip, KeepKit,                                                              // GEAR
     TimeOfDay, WaveBreak, ClearGround, Props, NameTags, Sync                                                                    // WORLD; Sync last: the menu builds rows up to it
@@ -175,8 +175,9 @@ inline LobbySection SectionOf(LobbyRow r) {
         case LobbyRow::Players: case LobbyRow::Battle: case LobbyRow::Gather: case LobbyRow::CryptsRun: case LobbyRow::CryptsTier:
         case LobbyRow::FightMap: case LobbyRow::Limit: case LobbyRow::Time: case LobbyRow::WinBy: case LobbyRow::Respawn:
         case LobbyRow::Fuse: case LobbyRow::TaggerSpeed: case LobbyRow::HeadStart: case LobbyRow::ClassPower: return LobbySection::Match;
-        case LobbyRow::ScaleFights: return LobbySection::Combat;
-        case LobbyRow::Damage: case LobbyRow::DeadWeight: case LobbyRow::WeaponWeight: case LobbyRow::Bite: return LobbySection::Combat;
+        case LobbyRow::ScaleFights: case LobbyRow::OneLife: return LobbySection::Combat;
+        case LobbyRow::Damage: case LobbyRow::BoneFragility: case LobbyRow::DeadWeight: case LobbyRow::WeaponWeight:
+        case LobbyRow::VanillaGrabbing: case LobbyRow::Bite: return LobbySection::Combat;
         case LobbyRow::Teams: case LobbyRow::FriendlyFire: case LobbyRow::MyTeam: case LobbyRow::TeamKit: case LobbyRow::Shuffle: return LobbySection::Teams;
         case LobbyRow::Giants: return LobbySection::Teams;
         case LobbyRow::Gear: case LobbyRow::Tier: case LobbyRow::Bodies: case LobbyRow::Weapons: case LobbyRow::Crossbows:
@@ -396,9 +397,10 @@ inline bool TierInUse(const MatchConfig& c) { return IsCrypts(c) || IsBotFormat(
 
 // The format and team pick go their own ways (SelectFormat, StepTeamPick); every other row steps here, by +1 or -1.
 // A value out of range steps from where Sanitize would put it. damage: the game's own slider (the Damage row's range).
-// The Dead weight or Weapon weight row's field (the menu's sliders); nullptr for another row.
+// The combat weight row's field (the menu's sliders); nullptr for another row.
 inline uint8_t* WeightField(MatchConfig& c, LobbyRow r) {
-    return r == LobbyRow::DeadWeight ? &c.deadWeightPct : r == LobbyRow::WeaponWeight ? &c.weaponWeightPct : nullptr;
+    return r == LobbyRow::BoneFragility ? &c.boneFragilityPct : r == LobbyRow::DeadWeight ? &c.deadWeightPct :
+           r == LobbyRow::WeaponWeight ? &c.weaponWeightPct : nullptr;
 }
 inline const uint8_t* WeightField(const MatchConfig& c, LobbyRow r) { return WeightField(const_cast<MatchConfig&>(c), r); }
 inline MatchConfig SelectFormat(MatchConfig c, Format f);
@@ -429,6 +431,7 @@ inline MatchConfig StepSetting(MatchConfig c, LobbyRow s, int dir, const DamageR
         case LobbyRow::Strip: c.stripOff = !c.stripOff; break;
         case LobbyRow::Bite: c.biteOff = !c.biteOff; break;
         case LobbyRow::ScaleFights: c.scaleFightsOff = !c.scaleFightsOff; break;
+        case LobbyRow::OneLife: c.progressionOneLife = !c.progressionOneLife; break;
         case LobbyRow::Giants: c.giants = !c.giants; break;
         case LobbyRow::Bodies: c.ownBodies = !c.ownBodies; break;
         case LobbyRow::KeepKit: c.keepKit = !c.keepKit; break;
@@ -448,8 +451,10 @@ inline MatchConfig StepSetting(MatchConfig c, LobbyRow s, int dir, const DamageR
         case LobbyRow::Teams: c.teams = uint8_t(StepOf({2, 3, 4}, c.teams, dir)); break;
         case LobbyRow::FriendlyFire: c.friendlyFire = !c.friendlyFire; break;
         case LobbyRow::Damage: c.damagePct = StepDamage(c.damagePct, dir, damage); break;
+        case LobbyRow::BoneFragility: c.boneFragilityPct = uint8_t(std::clamp<int>(int(c.boneFragilityPct) + (dir < 0 ? -5 : 5), 0, int(kBoneFragilityMaxPct))); break;
         case LobbyRow::DeadWeight: c.deadWeightPct = StepWeight(c.deadWeightPct, dir); break;
         case LobbyRow::WeaponWeight: c.weaponWeightPct = StepWeight(c.weaponWeightPct, dir); break;
+        case LobbyRow::VanillaGrabbing: c.vanillaGrabbing = !c.vanillaGrabbing; break;
         case LobbyRow::WaveBreak: {
             std::vector<int> o(std::begin(kWaveBreakOptions), std::end(kWaveBreakOptions));
             c.waveBreakS = uint16_t(StepOf(o, WaveBreakShown(c), dir)); break;
@@ -773,6 +778,11 @@ inline SettingRow Row(const LobbyLocal& l, LobbyRow s) {
             r.label = "Player damage";
             r.value = DamageLabel(c.damagePct, l.damage);
             break;
+        case LobbyRow::BoneFragility:
+            r.label = "Bone fragility";
+            r.value = WeightLabel(c.boneFragilityPct);
+            r.hint = "Relative to the host's usual bone snapping.";
+            break;
         case LobbyRow::DeadWeight:
             r.label = "Dead weight";
             r.value = WeightLabel(c.deadWeightPct);
@@ -780,6 +790,11 @@ inline SettingRow Row(const LobbyLocal& l, LobbyRow s) {
         case LobbyRow::WeaponWeight:
             r.label = "Weapon weight";
             r.value = WeightLabel(c.weaponWeightPct);
+            break;
+        case LobbyRow::VanillaGrabbing:
+            r.label = "Vanilla grabbing";
+            r.value = c.vanillaGrabbing ? "On" : "Off";
+            if (c.vanillaGrabbing) r.hint = "Use the game's own grabbing behavior.";
             break;
         case LobbyRow::WaveBreak: {
             const int s = WaveBreakShown(c);
@@ -876,6 +891,11 @@ inline SettingRow Row(const LobbyLocal& l, LobbyRow s) {
             r.value = c.scaleFightsOff ? "Off" : "On";
             r.hint = c.scaleFightsOff ? "Every fight brings its usual opponents." : "More players, more opponents: a Duel for two becomes Doubles.";
             break;
+        case LobbyRow::OneLife:
+            r.label = "One life";
+            r.value = c.progressionOneLife ? "On" : "Off";
+            r.hint = c.progressionOneLife ? "You sit out after falling until the Tavern." : "Everyone gets a new life each round.";
+            break;
         case LobbyRow::Bodies:
             r.label = "Bodies";
             r.value = BodiesName(c);
@@ -897,7 +917,7 @@ inline SettingRow Row(const LobbyLocal& l, LobbyRow s) {
 
 }  // namespace lobby_detail
 
-// The rows the format uses, in page order. Every format has Damage, Dead weight and Weapon weight, in a row
+// The rows the format uses, in page order. Fighting formats expose the combat controls in one row
 // (Progression co-op shows them alone).
 namespace lobby_detail {
 inline std::vector<LobbyRow> FormatRows(const MatchConfig& c) {
@@ -921,28 +941,36 @@ inline std::vector<LobbyRow> FormatRows(const MatchConfig& c) {
     if (IsBotFormat(f)) {                            // endless, back at a wave clear in the run's loadout
         std::vector<LobbyRow> b = {LobbyRow::Time, LobbyRow::Gear, LobbyRow::Tier};
         if (rolled) b.push_back(LobbyRow::Weapons);
-        for (LobbyRow r : {LobbyRow::WaveBreak, LobbyRow::FriendlyFire, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Crossbows, LobbyRow::Sync}) b.push_back(r);
+        for (LobbyRow r : {LobbyRow::WaveBreak, LobbyRow::FriendlyFire, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                           LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Crossbows, LobbyRow::Sync}) b.push_back(r);
         return b;
     }
-    if (IsBlossfechten(c)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};   // swords only, no armour: the kit is the mode's own, no gear rows
-    if (IsBrawl(c)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::ClearGround, LobbyRow::Sync};   // everyone bare at kBrawlTier's strength
-    if (IsRoulette(f)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};   // the same rows as One Crossbow
+    if (IsBlossfechten(c)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                                  LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync};   // swords only, no armour: the kit is the mode's own, no gear rows
+    if (IsBrawl(c)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                            LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::ClearGround, LobbyRow::Sync};   // everyone bare at kBrawlTier's strength
+    if (IsRoulette(f)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                              LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync};   // the same rows as One Crossbow
     if (IsOneCrossbow(f))                            // unarmed peasants and one crossbow: no gear rows, no Crossbows row; the holder's Head start (#776)
-        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::HeadStart, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};
+        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::HeadStart, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync};
     if (IsTag(f)) {                                  // rounds with a fuse: no clock, no teams
-        return {LobbyRow::Limit, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};   // bare fists: no gear rows
+        return {LobbyRow::Limit, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync};   // bare fists: no gear rows
     }
     if (IsInfection(f)) {                            // two fixed sides: the infection decides the teams, the colours and the crossbows
         std::vector<LobbyRow> t = {LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Gear, LobbyRow::Tier};
         if (rolled) t.push_back(LobbyRow::Weapons);
-        for (LobbyRow r : {LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync}) t.push_back(r);
+        for (LobbyRow r : {LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync}) t.push_back(r);
         return t;
     }
-    if (IsHideSeek(f)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Fuse, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Sync};   // the Seek and the Hide time; the roles set the gear
+    if (IsHideSeek(f)) return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Fuse, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                              LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync};   // the Seek and the Hide time; the roles set the gear
     if (IsChaos(f))                                  // the rounds draw the gear, the builds, the damage and the weights: the match's own rules only
-        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Crossbows, LobbyRow::Sync};
+        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::BoneFragility, LobbyRow::VanillaGrabbing, LobbyRow::Crossbows, LobbyRow::Sync};
     if (HasRoles(f))                                 // the roles set the gear, tier, build and team: only the match's own rules are left
-        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::FriendlyFire, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::TeamKit, LobbyRow::Crossbows, LobbyRow::Sync};
+        return {LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::FriendlyFire, LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight,
+                LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::TeamKit, LobbyRow::Crossbows, LobbyRow::Sync};
     std::vector<LobbyRow> v;
     if (f != Format::Tournament) { v.push_back(LobbyRow::Limit); v.push_back(LobbyRow::Time); }   // a bracket: one round a fight, no clock
     for (LobbyRow r : {LobbyRow::Respawn, LobbyRow::Gear}) v.push_back(r);
@@ -950,7 +978,7 @@ inline std::vector<LobbyRow> FormatRows(const MatchConfig& c) {
     if (rolled) v.push_back(LobbyRow::Weapons);
     if (HasTeams(f)) v.push_back(LobbyRow::Teams);
     if (HasTeams(f)) v.push_back(LobbyRow::FriendlyFire);
-    for (LobbyRow r : {LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight}) v.push_back(r);
+    for (LobbyRow r : {LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing}) v.push_back(r);
     if (!IsRoundFormat(f)) v.push_back(LobbyRow::ClearGround);
     if (HasTeams(f)) { v.push_back(LobbyRow::MyTeam); v.push_back(LobbyRow::TeamKit); }
     if (PicksTeams(f)) v.push_back(LobbyRow::Shuffle);
@@ -974,12 +1002,13 @@ inline std::vector<LobbyRow> SettingsFor(const MatchConfig& c) {
 
 // Every row the lobby's RULES tab lists, in LobbyRow order: the format's own rows (SettingsFor) and the ones that depend on more
 // than the format: the player limit, the map's day cycle, Win by, Props, Stripping, Biting, Keep kit and the class budget's Class
-// power. Progression co-op keeps the three combat rows (and the player limit) alone. `mapPath`: lobby_detail::MapPathOf.
+// power. Progression co-op keeps its combat controls (and the player limit) alone. `mapPath`: lobby_detail::MapPathOf.
 inline std::vector<LobbyRow> SceneRows(const LobbyLocal& l, const std::string& mapPath) {
     const MatchConfig& c = l.config;
     std::vector<LobbyRow> v;
-    if (l.progression) v = {LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight};   // co-op fights take them too
+    if (l.progression) v = {LobbyRow::Damage, LobbyRow::BoneFragility, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing};   // co-op fights take them too
     if (l.progression) v.push_back(LobbyRow::ScaleFights);                                      // more opponents for more players
+    if (l.progression) v.push_back(LobbyRow::OneLife);                                          // sit out later rounds until the Tavern
     if (l.progression) v.push_back(LobbyRow::Props);                                            // #4863: Off takes the fight level's loose props away (the alley's lag)
     else if (IsGraveRobbers(c)) v = SettingsFor(c);                                            // no fight: Run time and Dungeon tier alone
     else {
@@ -1035,8 +1064,9 @@ inline RowKind RowKindOf(LobbyRow s) {
         case LobbyRow::TeamKit: case LobbyRow::Sync: case LobbyRow::MyTeam: return RowKind::Choice;
         case LobbyRow::FriendlyFire: case LobbyRow::Props: case LobbyRow::Strip: return RowKind::Toggle;
         case LobbyRow::NameTags: return RowKind::Toggle;
-        case LobbyRow::Bite: return RowKind::Toggle;
+        case LobbyRow::Bite: case LobbyRow::VanillaGrabbing: return RowKind::Toggle;
         case LobbyRow::ScaleFights: return RowKind::Toggle;
+        case LobbyRow::OneLife: return RowKind::Toggle;
         case LobbyRow::Giants: return RowKind::Toggle;
         case LobbyRow::Weapons: case LobbyRow::Tier: return RowKind::Chips;
         default: break;

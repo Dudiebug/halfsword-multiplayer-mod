@@ -62,6 +62,10 @@ util::ObjectIdent IdentityOf(const UObject* o);
 // then its slot read back. For a pointer read out of engine memory where the full check (a vtable lookup) costs too much,
 // such as a hit event's OtherActor. An unmapped address that passes the first test is still read.
 bool InObjectArray(const UObject* o);
+// The object a game variable holds (a fighter's hands and sheaths), null when it is empty. A value that is no live object was
+// written by another mod (util::StateOfRef; Half Sword Enhancer built for 0.7 on 0.6.1.5, public #5504, #5651): it is logged and
+// cleared in place, because the game reads the same variable every tick and faults on it as well. field may be null.
+UObject* ObjectIn(UObject** field);
 UObject* FindObject(const std::string& name, const char* className = nullptr);   // by object name
 std::vector<UObject*> FindInstances(const char* className);                      // non-CDO instances
 UObject* DefaultObject(const UClass* c);

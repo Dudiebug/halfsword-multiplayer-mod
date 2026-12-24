@@ -30,7 +30,7 @@ using hsm::sync::Q4;
 using hsm::sync::V3;
 
 constexpr size_t kMaxClaimString = 64;          // hitBone / strikeComponent / strikeBone
-constexpr int kClaimLimiterMaxPerBoneTick = 4;  // BF.MAX_PER_BONE_TICK
+constexpr int kClaimLimiterMaxPerBoneTick = 16; // it keeps the first, the weakest of a rising swing: only a flood guard
 constexpr int64_t kClaimMaxAgeMs = 1000;        // claims older than this (receiver estimate) are dropped
 constexpr int32_t kParryBeforeMs = 150;         // clash window: this far before the claim's attacker ts
 constexpr int32_t kParryAfterMs = 17;           // clash window: this far after the claim's attacker ts
@@ -313,30 +313,49 @@ private:
 // kClaimDedupeWindow ids relative to it (bit 0 = the high-water id itself). Memory is bounded by
 // the number of distinct attackers (uint8_t, so at most 256 entries) regardless of how many claim
 // ids are ever seen.
-// Stuck-blade damage (StrikerKind::Stuck) is sent at most once per kStuckClaimEveryMs per (attacker, victim): the game
-// calls Get Damage every physics tick, and the victim's own Get Damage only counts a stronger hit than the last one for
-// 0.2 s anyway (Last Damage Taken). A refused call sends nothing and starts no interval.
+// Stuck-blade damage (StrikerKind::Stuck): the game calls Get Damage every physics tick. Per lodged blade and bone one call is sent
+// every kStuckClaimEveryMs, and inside that time only one clearly stronger than the last sent (at most kStuckExtras): the one-time
+// "skull reached" call (raw 1000, cut 1000) comes after the ordinary one in the same tick, and one slot for the whole pair lost
+// it, and starved a second blade or bolt. A refused call sends nothing and starts no interval.
 constexpr double kStuckClaimEveryMs = 100;
+constexpr double kStuckRise = 1.5;
+constexpr int kStuckExtras = 3;
+struct StuckKey {
+    uint8_t attacker = 0, victim = 0;
+    int32_t blade = 0;          // the lodged component on the attacker's machine
+    std::string bone;
+    bool operator<(const StuckKey& o) const {
+        if (attacker != o.attacker) return attacker < o.attacker;
+        if (victim != o.victim) return victim < o.victim;
+        if (blade != o.blade) return blade < o.blade;
+        return bone < o.bone;
+    }
+};
 class StuckDamageLimiter {
 public:
-    bool Allow(uint8_t attacker, uint8_t victim, double nowMs) {
-        auto [it, fresh] = last_.try_emplace(Pair{attacker, victim}, nowMs);
+    bool Allow(const StuckKey& key, double raw, double cut, double nowMs) {
+        if (last_.size() > kPruneAbove)
+            std::erase_if(last_, [&](const auto& e) { return nowMs - e.second.atMs >= kStuckClaimEveryMs || nowMs < e.second.atMs; });
+        auto [it, fresh] = last_.try_emplace(key, Sent{nowMs, raw, cut, 0});
         if (fresh) return true;
-        if (nowMs - it->second < kStuckClaimEveryMs && nowMs >= it->second) return false;   // a clock that went back is a new start
-        it->second = nowMs;
+        Sent& s = it->second;
+        if (nowMs - s.atMs < kStuckClaimEveryMs && nowMs >= s.atMs) {   // a clock that went back is a new start
+            if (s.extras >= kStuckExtras || raw < s.raw || !(Rises(raw, s.raw) || Rises(cut, s.cut))) return false;
+            s.raw = raw; s.cut = cut; ++s.extras;
+            return true;
+        }
+        s = Sent{nowMs, raw, cut, 0};
         return true;
     }
     void Forget(uint8_t entity) {   // left, respawned or rejoined
-        for (auto it = last_.begin(); it != last_.end();)
-            it = it->first.attacker == entity || it->first.victim == entity ? last_.erase(it) : std::next(it);
+        std::erase_if(last_, [&](const auto& e) { return e.first.attacker == entity || e.first.victim == entity; });
     }
 
 private:
-    struct Pair {
-        uint8_t attacker, victim;
-        bool operator<(const Pair& o) const { return attacker != o.attacker ? attacker < o.attacker : victim < o.victim; }
-    };
-    std::map<Pair, double> last_;
+    static bool Rises(double now, double was) { return now > was && now >= kStuckRise * was; }   // 0 after 0 is no rise
+    struct Sent { double atMs, raw, cut; int extras; };
+    static constexpr size_t kPruneAbove = 256;
+    std::map<StuckKey, Sent> last_;
 };
 
 class ClaimDedupe {
@@ -391,7 +410,7 @@ inline bool ReplayBoneOk(const std::string& bone, int32_t boneIndex) {
 // Rev 42 (combat_copies): a blow sent both reliably and unreliably reaches the host twice. The second copy of the same
 // (attacker, claimId) within kCopyWindowMs is a copy; ids restart with a new body, which only ever comes later than that.
 constexpr double kCopyWindowMs = 2000.0;
-constexpr size_t kCopyKeep = 64;   // per attacker: far more than kClaimsPerSecond blows in the window
+constexpr size_t kCopyKeep = 128;   // per attacker: far more than kClaimsPerSecond blows in the window
 class ClaimCopyFilter {
 public:
     // True the first time (attacker, claimId) is seen within the window; false for a copy.
@@ -410,6 +429,33 @@ private:
 
 // Age rule: claims older than kClaimMaxAgeMs (receiver-estimated) are dropped.
 inline bool ClaimFresh(int64_t ageMs) { return ageMs < kClaimMaxAgeMs; }
+
+// The victim's Get Damage refuses a weaker blow on the same bone for kReplayGateMs after the last (Last Damage Taken), by the
+// victim's clock. Two swings of one attacker that far apart can arrive together (a resend, a long frame here), and the second was
+// swallowed. This says when the attacker's own clock had them apart, so the replay may clear Last Damage Taken.
+constexpr uint32_t kReplayGateMs = 200;
+class ReplayGate {
+public:
+    bool Opens(const HitClaim& c) const {
+        const auto it = last_.find(c.victim);
+        if (it == last_.end() || it->second.attacker != c.attacker || !SameNameAscii(it->second.bone, c.hitBone)) return false;
+        const int32_t d = int32_t(c.attackerTsMs - it->second.tsMs);
+        return d >= int32_t(kReplayGateMs) || d <= -int32_t(kReplayGateMs);
+    }
+    void Passed(const HitClaim& c) { last_[c.victim] = Last{c.attacker, c.hitBone, c.attackerTsMs}; }   // the blow counted
+    void Forget(uint8_t entity) { std::erase_if(last_, [&](const auto& e) { return e.first == entity || e.second.attacker == entity; }); }
+
+private:
+    struct Last { uint8_t attacker = 0; std::string bone; uint32_t tsMs = 0; };
+    std::map<uint8_t, Last> last_;
+};
+
+// All Body Tonus for the defender of a clash, on 0.6.1.5: the game's own parry roll needs Consciousness + tonus of at least 150,
+// and a stand-in's is held at 0. This is where the game's tick takes a standing human's (Willie_BP.cpp:19032), from the vitals.
+inline double ParryTonus(double health, double consciousness, bool dead) {
+    if (dead || !std::isfinite(health) || !std::isfinite(consciousness)) return 0;
+    return std::clamp(std::min(2 * consciousness, 4 * health), 0.0, 100.0);
+}
 
 // Parry rule, decided on the victim: a clash between my weapon and one weapon of that attacker's stand-in cancels a
 // claim struck with that same weapon if the clash's attacker-clock timestamp falls within
@@ -507,8 +553,9 @@ inline uint8_t BodyPartOfBone(std::string_view bone) {
 }
 
 constexpr double kBlowWindowMs = 250;         // contacts of one key this close to its first one are one blow
-constexpr int kClaimsPerSecond = 12;          // per (attacker, victim), sliding
+constexpr int kClaimsPerSecond = 20;          // per (attacker, victim), sliding
 constexpr double kClaimCapWindowMs = 1000;
+constexpr double kBlowRise = 1.25;            // a third contact and on: this much stronger than the last one sent
 
 struct BlowKey {
     uint8_t attacker = 0, victim = 0;
@@ -527,8 +574,8 @@ struct BlowKey {
 //   - A contact of strength 0 (a blade sliding, a graze the game turned into nothing) is never sent (ZeroImpulse) and
 //     opens no window.
 //   - The first contact of a key opens a kBlowWindowMs window and is sent.
-//   - Inside the window one more contact is sent, only when strictly stronger than every one sent in it (Coalesced
-//     otherwise).
+//   - Inside the window a stronger contact is sent too: the first one at any rise, later ones at kBlowRise times the last sent
+//     (Coalesced otherwise). A swing's contacts rise and the hardest comes last; solo counts them all.
 //   - At most kClaimsPerSecond are sent per (attacker, victim) in any kClaimCapWindowMs (Capped); a capped contact
 //     sends nothing and opens nothing.
 class BlowCoalescer {
@@ -538,13 +585,13 @@ public:
         if (!(strength > 0)) return Verdict::ZeroImpulse;        // NaN, negatives and 0: no damage, no claim
         Window& w = windows_[key];
         const bool open = w.open && nowMs - w.startMs < kBlowWindowMs;
-        if (open && (w.extraSent || !(strength > w.strongest))) return Verdict::Coalesced;
+        if (open && !(strength > w.strongest * (w.extras == 0 ? 1.0 : kBlowRise))) return Verdict::Coalesced;
         std::deque<double>& sent = sent_[Pair{key.attacker, key.victim}];
         while (!sent.empty() && nowMs - sent.front() >= kClaimCapWindowMs) sent.pop_front();
         if (sent.size() >= size_t(kClaimsPerSecond)) return Verdict::Capped;
         sent.push_back(nowMs);
-        if (open) w.extraSent = true;
-        else w = Window{true, nowMs, 0, false};
+        if (open) ++w.extras;
+        else w = Window{true, nowMs, 0, 0};
         w.strongest = strength;
         if (windows_.size() > kPruneAbove) Prune(nowMs);
         return Verdict::Send;
@@ -562,7 +609,7 @@ private:
         bool open = false;
         double startMs = 0;
         double strongest = 0;       // the strongest contact sent in this window
-        bool extraSent = false;     // the one more has been sent
+        int extras = 0;             // stronger ones sent after the first
     };
     struct Pair {
         uint8_t attacker, victim;

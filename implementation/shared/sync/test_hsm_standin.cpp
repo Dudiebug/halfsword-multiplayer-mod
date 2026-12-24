@@ -882,17 +882,17 @@ static void TestDriverImpactDetection() {
     };
     {
         Run r(p);
-        CHECK(r.At(1000, tg0, kBoneHandR, 0).place);           // placed: the ramp runs to 1300
-        CHECK(!r.At(1100, tg0, kBoneHandR, 0).struck);
-        CHECK(!r.At(1116, tg0, kBoneHandR, 900).struck);        // a jump (+900) during the ramp
-        CHECK(!r.At(1310, tg0, kBoneHandR, 900).struck);        // steady 900 off: no step
-        CHECK(!r.At(1326, tg0, kBoneHandR, 900).struck);
-        const DriverStep hit = r.At(1342, tg0, kBoneHandR, 1300);   // +400 in one frame, 1300 off: struck
+        CHECK(r.At(1000, tg0, kBoneHead, 0).place);           // placed: the ramp runs to 1300
+        CHECK(!r.At(1100, tg0, kBoneHead, 0).struck);
+        CHECK(!r.At(1116, tg0, kBoneHead, 900).struck);        // a jump (+900) during the ramp
+        CHECK(!r.At(1310, tg0, kBoneHead, 900).struck);        // steady 900 off: no step
+        CHECK(!r.At(1326, tg0, kBoneHead, 900).struck);
+        const DriverStep hit = r.At(1342, tg0, kBoneHead, 1300);   // +400 in one frame, 1300 off: struck
         CHECK(hit.struck && !hit.place);
         CHECK(MaxCmd(hit.cmd) <= p.impactCapUu + 1e-9);         // yielding from this very frame
-        CHECK(!r.At(1358, tg0, kBoneHandR, 1300).struck);       // holding there is no new blow
-        CHECK(MaxCmd(r.At(1400, tg0, kBoneHandR, 0).cmd) <= p.impactCapUu + 1e-9);   // still inside impactMs of 1342
-        CHECK(MaxCmd(r.At(1560, tg0, kBoneHandR, 0).cmd) > p.impactCapUu);           // 218 ms later: full strength
+        CHECK(!r.At(1358, tg0, kBoneHead, 1300).struck);       // holding there is no new blow
+        CHECK(MaxCmd(r.At(1400, tg0, kBoneHead, 0).cmd) <= p.impactCapUu + 1e-9);   // still inside impactMs of 1342
+        CHECK(MaxCmd(r.At(1560, tg0, kBoneHead, 0).cmd) > p.impactCapUu);           // 218 ms later: full strength
     }
     for (int b : kContactBones) {                                // every contact body counts
         Run r(p);
@@ -943,30 +943,91 @@ static void TestDriverImpactDetection() {
         ServoParams off = p;                                     // detection off
         off.impactDvUu = 0.0;
         Run r(off);
-        r.At(1000, tg0, kBoneHandL, 0);
-        r.At(1310, tg0, kBoneHandL, 0);
-        CHECK(!r.At(1326, tg0, kBoneHandL, 5000).struck);
+        r.At(1000, tg0, kBoneHead, 0);
+        r.At(1310, tg0, kBoneHead, 0);
+        CHECK(!r.At(1326, tg0, kBoneHead, 5000).struck);
     }
     {
         Run r(p);                                                // Reset forgets the last command and offsets:
-        r.At(1000, tg0, kBoneHandL, 0);                          // a respawned stand-in was never given them
-        r.At(1310, tg0, kBoneHandL, 0);
+        r.At(1000, tg0, kBoneHead, 0);                          // a respawned stand-in was never given them
+        r.At(1310, tg0, kBoneHead, 0);
         r.d.Reset();
-        const DriverStep again = r.At(1326, tg0, kBoneHandL, 900);
+        const DriverStep again = r.At(1326, tg0, kBoneHead, 900);
         CHECK(again.place && !again.struck);
     }
     {
         ServoParams quick = p;                                   // the same with a 1 ms ramp, so the second frame
         quick.rampMs = 1.0;                                      // after a Reset is no longer masked by it: that
         Run r(quick);                                            // frame has no step history either
-        r.At(1000, tg0, kBoneHandL, 0);
-        r.At(1016, tg0, kBoneHandL, 0);
-        r.At(1032, tg0, kBoneHandL, 0);
+        r.At(1000, tg0, kBoneHead, 0);
+        r.At(1016, tg0, kBoneHead, 0);
+        r.At(1032, tg0, kBoneHead, 0);
         r.d.Reset();
-        CHECK(r.At(1048, tg0, kBoneHandL, 0).place);
-        CHECK(!r.At(1064, tg0, kBoneHandL, 900).struck);
-        CHECK(r.At(1080, tg0, kBoneHandL, 1300).struck);        // +400: detection is live
+        CHECK(r.At(1048, tg0, kBoneHead, 0).place);
+        CHECK(!r.At(1064, tg0, kBoneHead, 900).struck);
+        CHECK(r.At(1080, tg0, kBoneHead, 1300).struck);        // +400: detection is live
     }
+}
+
+// What does not count as a blow, and a placement that would land on a local fighter.
+static void TestStepRules() {
+    const PoseFrame a = StaticTarget(V3{ 0, 0, 95 }), b = StaticTarget(V3{ 500, 0, 95 });
+    const double dt = 1.0 / 60.0;
+    const auto run = [&](int bone, const StepRules& rules, uint32_t withhold, bool twice) {
+        Feeder feed; StandInDriver d; PoseFrame tg; DriverStep last; int struck = 0;
+        const auto at = [&](double t, double off) {
+            feed.To(t, a);
+            FighterNow n = NowAtOffset(a, V3{ 0, 0, 30 });
+            for (int i = 0; i < kPoseBones; ++i) { n.vel[i] = last.cmd.bones[i].vel; n.velValid[i] = true; }
+            n.vel[bone].x += off;
+            last = d.Step(feed.player, t, n, dt, false, tg, rules);
+            d.Withhold(withhold);
+            struck += last.struck;
+        };
+        at(1000, 0); at(1310, 0); at(1326, 1300);
+        if (twice) { at(1342, 0); at(1825, 0); at(1825.9, 1300); at(1842, 0); at(1858, 1300); }
+        return struck;
+    };
+    StepRules far; far.nearOwn = false;
+    CHECK(run(kBoneHead, {}, 0, false) == 1);
+    CHECK(run(kBoneHandR, {}, 0, false) == 0 && run(kBoneHandL, {}, 0, false) == 0);
+    CHECK(run(kBoneHead, far, 0, false) == 0);
+    CHECK(run(kBoneHead, {}, 1u << kBoneHead, false) == 0 && run(kBoneHead, {}, 1u << kBoneHandL, false) == 1);
+    CHECK(run(kBoneHead, {}, 0, true) == 2);                     // 1326, not 1826, 1858
+
+    // A cut that would land on my fighter: pulled, then placed once it is clear.
+    std::vector<V3> own = { V3{ 450, 0, 95 } };
+    StepRules r; r.avoid = &own;
+    Feeder feed; StandInDriver d; PoseFrame tg;
+    const FighterNow here = NowAtOffset(a, V3{});
+    feed.To(1000, a);
+    CHECK(d.Step(feed.player, 1000, here, dt, false, tg, r).place);   // far from it: placed as ever
+    feed.To(1032, b);
+    DriverStep s = d.Step(feed.player, 1032, here, dt, false, tg, r);
+    CHECK(s.info.cut && !s.place && s.heldBack && MaxCmd(s.cmd) > 0 && MaxCmd(s.cmd) <= kOwnerSpeedFloorLinUu + 1e-6);
+    for (double t = 1048; t < 1400; t += 16) { feed.To(t, b); CHECK(!d.Step(feed.player, t, here, dt, false, tg, r).place); }
+    own[0].x = 409; feed.To(1400, b);                             // 91 uu: clear
+    s = d.Step(feed.player, 1400, here, dt, false, tg, r);
+    CHECK(s.place && s.snap && !s.heldBack);
+    // A body never placed yet is held back too.
+    own[0].x = 0;
+    StandInDriver fresh; Feeder f2; f2.To(1000, a);
+    CHECK(fresh.Step(f2.player, 1000, NowAtOffset(a, V3{ 0, 0, 400 }), dt, false, tg, r).heldBack);
+    // My blade is in it: no snap of a body 200 uu off, one of 301.
+    StepRules k; k.keepUnderUu = 300;
+    StandInDriver g; Feeder f3; f3.To(1000, a);
+    CHECK(g.Step(f3.player, 1000, NowAtOffset(a, V3{ 0, 0, 200 }), dt, false, tg, k).place);
+    for (double t = 1016; t < 2000; t += 16) { f3.To(t, a); CHECK(!g.Step(f3.player, t, NowAtOffset(a, V3{ 0, 0, 200 }), dt, false, tg, k).place); }
+    f3.To(2000, a);
+    CHECK(g.Step(f3.player, 2000, NowAtOffset(a, V3{ 0, 0, 301 }), dt, false, tg, k).place);
+    // Far from my fighters the floor comes on top of the owner's speed.
+    PoseFrame walk = a;
+    for (auto& bone : walk.bones) bone.vel = V3{ 250, 0, 0 };
+    AimBuilder aim;
+    EffectiveParams e{ 0.3, 0.5, 900, 900 };
+    const double slow = MaxCmd(ServoFighter(NowAtOffset(a, V3{ -100, 0, 0 }), walk, aim, false, dt, e));
+    e.addFloor = true;
+    CHECK(slow <= 300 + 1e-6 && MaxCmd(ServoFighter(NowAtOffset(a, V3{ -100, 0, 0 }), walk, aim, false, dt, e)) > 500);
 }
 
 // 22. Item 7c: every driven body, weapons and flail heads too, is held to its owner's speed (+20%, floors at rest):
@@ -993,6 +1054,7 @@ static void TestServoFighterOwnerSpeed() {
 }
 
 int main() {
+    TestStepRules();
     TestAimBody();
     TestAccGapRules();
     TestAccClamp();

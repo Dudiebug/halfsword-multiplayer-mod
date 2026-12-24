@@ -7,6 +7,7 @@
 #include "match/hsm_scenarios.h"
 #include "match/hsm_team_kit.h"
 #include "session/hsm_career.h"
+#include "session/hsm_fighter_park.h"
 #include "ue/engine.h"
 #include <array>
 #include <functional>
@@ -154,6 +155,8 @@ public:
     // A navmesh point within `tolerance` of `aim` that the navmesh connects to `from`; false: none found.
     bool ReachablePointNear(const ue::FVector& from, const ue::FVector& aim, double tolerance, ue::FVector& out);
     void DestroyActor(ue::UObject* actor);
+    // The fighter's vertex-paint queue now (session/hsm_fighter_park.h): only Idle and Absent are safe to change its meshes under.
+    hsm::PaintQueueState PaintTasksQueued(ue::UObject* willie);
     // Destroys a fighter (when it is still the object spawned at index) with what it carries: its weapons ("Weapon R",
     // "Weapon L") and quiver are actors of their own and its armour pieces are attached actors, none of which the
     // engine or Willie_BP removes with it. Attached fighters are never destroyed.
@@ -161,7 +164,8 @@ public:
     // 0.8.0-pre7: a fighter destroyed while the vertex-paint plugin still had a task queued on its mesh (a splash of blood
     // just applied) left that task's worker reading a freed mesh (#72, a crash at a kill on the host). DestroyFighter
     // parks such a fighter out of sight (hidden, no collision) and this destroys it once the plugin is idle, or after
-    // kParkMaxMs, or kPaintParkMaxMs while paint tasks are queued on it (crash family E1). Called once a frame.
+    // kParkMaxMs after a confirmed idle read, or a hidden quarantine after kPaintParkMaxMs while paint tasks are queued or
+    // cannot be read (crash family E1). Called once a frame.
     void TickDeferredDestroys();
     // The game turns a Willie's hair simulation off before it destroys the groom (Willie_BP.cpp:16487-16488); destroying a
     // live, simulating one left Niagara's hair-strands data interface reading freed buffers on a worker thread (public
@@ -327,8 +331,14 @@ public:
     void QuitGame();
     bool GamePaused();
     void SetGamePaused(bool paused);
-    // World time back to normal speed (slow motion and photo mode change it on one machine only). True if it was not 1.
+    // World time back to normal speed (slow motion and photo mode change it on one machine only). In a session match this
+    // also clears the stock local slow-motion state and GI setting; solo callers are not expected to use it. True if any
+    // global or local value was changed.
     bool ResetTimeDilation();
+    // Stop only the stock looping gurgle/breath currently attached to a confirmed-dead Willie. The one-shot death cue and
+    // every other voice/effect remain untouched. confirmedDeath is supplied by an authoritative death/vitals edge; false
+    // falls back to the Willie's DED flag.
+    bool SilenceDeathAudio(ue::UObject* willie, bool confirmedDeath = false);
     // The game's photo mode on a fighter (its BPC_PhotoMode component; UI/PhotoMode/Blueprints in the game). PhotoMode
     // reads whether its screen or its gallery is up and whether its free camera flies. SetPhotoUnpaused(willie, true)
     // turns the component's two "pause the game" switches off, keeping what they were, and says whether both now read
@@ -408,7 +418,7 @@ public:
     // Survival loot: a fallen fighter lets go of what its hands hold and sheds the worn pieces LootPicks(seed) picks
     // through its own Remove Armor (a loose piece each, reported to the other machines like a strip). Returns how many
     // pieces it shed; weapons: how many hands let go.
-    int DropLoot(ue::UObject* willie, uint32_t seed, int& weapons);
+    bool ShedArmour(ue::UObject* willie, uint32_t seed);   // one worn piece picked by seed; false: nothing came off
     std::vector<ue::UObject*> BodiesAndGear();             // every Willie, what is attached to it (armor, weapons) and every weapon
     // Re-tints the fabric of every armor piece attached to the Willie; returns how many pieces changed.
     int TintArmor(ue::UObject* willie, float r, float g, float b);
@@ -491,6 +501,7 @@ public:
     // Crash family E1 (exe+0x4A872B7, KNOWN_ISSUES): the vertex-paint plugin's task queue as " | paint queue: <map> N, ...,
     // id counter C" for the census line; "" when the queue is not there. Read only. The first call logs the queue's members.
     std::string PaintQueueCensus();
+    static int ArrayNum(ue::UObject* obj, const char* field);   // the length of an object's array, -1 unreadable
     int CareerArrayNum(const char* field);                    // the length of a GI array (e.g. "Available Combatants"), -1 unreadable
     // A Tourney's final round: the level's game manager generates the champion into Available Combatants (UI_NextFIght NF:97).
     bool GenerateTourneyChampion(int tier);
@@ -511,7 +522,9 @@ private:
         bool simOff = false;        // hair_hide_first: the simulation has been turned off
         int hideTicks = 0;          // hair_hide_first: frames hidden before the simulation goes off (0: it went off in DestroyFighter)
         int pausedSims = 0;         // hair_pause_first: the groom's Niagara simulations paused at the park
-        bool paintWaited = false;   // the paint plugin had a task queued on it
+        bool paintWaited = false;   // the paint plugin had a task queued on it at some point (history for diagnostics)
+        hsm::PaintQueueState paintState = hsm::PaintQueueState::Unknown; // most recent queue reading, including the terminal one
+        bool paintQuarantined = false; // a cleanup bound or unavailable reflection entered quarantine
     };
     std::vector<Parked> parked_;
     bool hairSettle_ = true;
@@ -526,8 +539,7 @@ private:
     void DestroySettledHair(ue::UObject* willie);
     ue::UClass* paintClass_ = nullptr;
     bool paintClassLooked_ = false;
-    bool PaintTasksQueued(ue::UObject* willie);
-    void FinishDestroy(Parked& pk, const char* why, double t0Ms);
+    void FinishDestroy(Parked& pk, const char* why, double t0Ms, hsm::PaintQueueState paintState);
     double buildWeight_ = 0.5;
     bool buildOn_ = false;
     int buildTier_ = 0;

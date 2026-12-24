@@ -130,6 +130,7 @@ inline CareerChange CareerAfterFight(const CareerRank& c, bool won, int64_t purs
 // one in the same arena, a time step every third (UI_NextFIght NF:204-210), and the next-to-last round of a Tourney brings its
 // champion in (NF:85-98). The last round pays the purse; a round lost loses the contest. Errands and training are one fight.
 constexpr int kArenaGameMode = 1;               // Enum_GameMode: Arena, the only mode with rounds
+constexpr int kHellGameMode = 5;                // Enum_GameMode: the Abyss. No contest: a leftover round count, bet or Tourney is not touched by it
 constexpr int kMaxContestRounds = 16;           // a stock contest has at most 7; more is a misread
 enum class ContestStep : uint8_t { Lost, NextRound, Won };
 struct ContestAfter {
@@ -142,6 +143,7 @@ struct ContestAfter {
 inline ContestAfter ContestAfterFight(bool won, int roundsWon, int roundsToWin, int gameMode, int combatMode, int availableLeft) {
     ContestAfter a;
     a.roundsWonAfter = roundsWon;
+    if (gameMode == kHellGameMode) { a.step = won ? ContestStep::Won : ContestStep::Lost; a.timeStep = true; return a; }
     if (!won) { a.timeStep = true; return a; }
     const bool sane = roundsWon >= 0 && roundsToWin > 0 && roundsToWin <= kMaxContestRounds && roundsWon < roundsToWin;
     if (sane) a.roundsWonAfter = roundsWon + 1;
@@ -171,6 +173,28 @@ public:
     void Clear() { out_.clear(); }
 private:
     std::set<uint8_t> out_;
+};
+
+// A player's One life elimination follows its Steam identity between the level travel that starts the next contest round
+// and a reconnect. Direct-IP peers have no stable identity, so their current entity is the best available fallback. A
+// nonzero identity deliberately does not consult the entity fallback: a replacement player on a reused slot must still
+// get a life.
+class ProgressionEliminations {
+public:
+    bool Mark(uint64_t id, uint8_t entity) {
+        if (id) return eliminatedIds_.insert(id).second;
+        return entity && eliminatedEntities_.insert(entity).second;
+    }
+    bool Contains(uint64_t id, uint8_t entity) const {
+        if (id) return eliminatedIds_.count(id) != 0;
+        return entity && eliminatedEntities_.count(entity) != 0;
+    }
+    void Clear() { eliminatedIds_.clear(); eliminatedEntities_.clear(); }
+    size_t size() const { return eliminatedIds_.size() + eliminatedEntities_.size(); }
+
+private:
+    std::set<uint64_t> eliminatedIds_;
+    std::set<uint8_t> eliminatedEntities_;
 };
 
 // How long a co-op fight's results stay up. Won: until a player holds G (the stock Talk key after a win), at most the

@@ -65,6 +65,7 @@ struct ServoParams {
     double impactGain = 0.08;   // gain while yielding to a detected contact; main.lua:174 IMPACT_GAIN
     double impactCapUu = 200.0; // lin+ang cap (uu/s, deg/s) while yielding to a contact; main.lua:175 IMPACT_CAP
     double impactMs = 200.0;    // duration of the impact-yield window; main.lua:173 IMPACT_MS
+    double impactCooldownMs = 500.0;   // one yield per blow: the next contact this long after the last counts again
     double impactDvUu = 300.0;  // a contact body this far (uu/s) off its last command, a step this large from the frame
                                 // before, is struck; main.lua:172 IMPACT_DV (0 = detection off)
     double snapErrUu = 150.0;   // pelvis error (uu) that starts the snap timer; main.lua:138 SNAP_BODY_ERR
@@ -183,17 +184,22 @@ inline V3 FeedForwardCom(const BodyNow& cur, const BodyTarget& tg) {
     return V3{ tg.vel.x + ay * c.z - az * c.y, tg.vel.y + az * c.x - ax * c.z, tg.vel.z + ax * c.y - ay * c.x };
 }
 
-inline ServoCommand ClampToOwnerSpeed(const ServoCommand& c, const BodyNow& cur, const BodyTarget& tg) {
+// addFloor: the floors come on top of the owner's own speed instead of in its place. Without it a body that fell behind an owner
+// walking at 250 uu/s had only 50 left to catch up with, and stayed behind for a second.
+inline ServoCommand ClampToOwnerSpeed(const ServoCommand& c, const BodyNow& cur, const BodyTarget& tg, bool addFloor = false) {
     using namespace detail;
     ServoCommand out = c;
     const V3 f = FeedForwardCom(cur, tg);
-    const double limLin = std::max(kOwnerSpeedShare * Len3(f.x, f.y, f.z), kOwnerSpeedFloorLinUu);
+    const auto limit = [addFloor](double owner, double floor) {
+        return addFloor ? owner + std::max((kOwnerSpeedShare - 1.0) * owner, floor) : std::max(kOwnerSpeedShare * owner, floor);
+    };
+    const double limLin = limit(Len3(f.x, f.y, f.z), kOwnerSpeedFloorLinUu);
     const double lin = Len3(c.vel.x, c.vel.y, c.vel.z);
     if (lin > limLin) {
         const double k = limLin / lin;
         out.vel = V3{ c.vel.x * k, c.vel.y * k, c.vel.z * k };
     }
-    const double limAng = std::max(kOwnerSpeedShare * Len3(tg.angVelDeg.x, tg.angVelDeg.y, tg.angVelDeg.z), kOwnerSpeedFloorAngDeg);
+    const double limAng = limit(Len3(tg.angVelDeg.x, tg.angVelDeg.y, tg.angVelDeg.z), kOwnerSpeedFloorAngDeg);
     const double ang = Len3(c.angVelDeg.x, c.angVelDeg.y, c.angVelDeg.z);
     if (ang > limAng) {
         const double k = limAng / ang;
@@ -228,6 +234,7 @@ struct EffectiveParams {
     double legGain;
     double capLinUu;
     double capAngDeg;
+    bool addFloor = false;      // ClampToOwnerSpeed
 };
 
 // Per-stand-in state for the three policies layered on top of the pure servo law: the soft-start

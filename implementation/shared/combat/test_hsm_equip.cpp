@@ -493,6 +493,7 @@ static void TestLeftHandIntoSlot() {
 }
 
 int main() {
+    CHECK(SheathedOwn(true, false, true) && SheathedOwn(false, true, false) && !SheathedOwn(false, false, false) && !SheathedOwn(false, true, true));
     TestSheathHang();
     TestLeftHandIntoSlot();
     TestRoundTrip();

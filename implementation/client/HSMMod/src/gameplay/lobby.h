@@ -3,6 +3,7 @@
 #pragma once
 #include "match/hsm_online_rules.h"
 #include "match/hsm_match.h"
+#include "match/hsm_mode_vote.h"
 #include "session/hsm_mod_rules.h"
 #include "session/hsm_mod_switch.h"
 #include "session/hsm_lobby_strand.h"
@@ -20,7 +21,7 @@ constexpr int kMaxLobbyMembers = 20;  // players: == kMaxPlayers (session/hsm_ro
 #ifdef HSM_TESTBENCH
 constexpr const char* kModVersion = "0.8.0-test";
 #else
-constexpr const char* kModVersion = "0.9.3-beta2";   // bump with every release tag
+constexpr const char* kModVersion = "0.9.3";   // bump with every release tag
 #endif
 // This mod's build: kModVersion, the git describe build.sh passed and the DLL file's hash (session/hsm_build.h). Players
 // compare it.
@@ -153,6 +154,13 @@ public:
     void SetOfficial(Official o);
     bool Progression() const;                       // the host chose the Progression card (hsm_prog)
     void SetProgression(bool on);
+    bool ProposeMode(size_t card);
+    void PickMode(const ModeCard& mode);
+    const ModeBallot& Ballot() const { return vote_.view; }
+    void AnswerModeVote(uint64_t serial, bool yes);
+    void CancelModeVote();
+    bool AnsweredModeVote() const { return vote_.view.open() && answerSerial_ == vote_.view.serial; }
+    bool AnsweredYes() const { return answerYes_; }
     void SetTeamPick(int team);
     void SetOverride(steam::SteamId member, int team);
     void ClearOverrides();
@@ -174,6 +182,12 @@ public:
 private:
     void Enter(steam::SteamId lobby);
     void RefreshMembers();
+    void TickModeVote();
+    std::vector<ModeCard> CurrentModes() const;
+    ModeVote vote_;
+    uint64_t nextVotePoll_ = 0, clearVoteAt_ = 0, answerSerial_ = 0;
+    bool answerYes_ = false;
+    std::string sentBallot_;
     void SetStatus(const std::string& s);
     void StrandTick();                    // left out of the lobby by Steam (a lost connection): join it again (#4296)
     LobbyStrand strand_;

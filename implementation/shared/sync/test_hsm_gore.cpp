@@ -461,7 +461,24 @@ static void TestDeadBones() {
                   B(20) | B(21) | B(22)));
 }
 
+static void TestFoldLostBones() {
+    const auto body = [] { PoseFrame f; for (int i = 0; i < kPoseBones; ++i) { f.bones[i].pos = {500, 0, double(i) + 1}; f.bones[i].rot = {0, 0, 0, 1}; f.bones[i].vel = {9, 9, 9}; } return f; };
+    const int hand = kGoreFallbackRoot[5], arm = kPoseParent[kGoreFallbackRoot[5]];   // part 5: a hand
+    PoseFrame f = body(); f.bones[hand].pos.x = std::nan("");
+    CHECK(FoldLostBones(f, 0) == 0 && std::isnan(f.bones[hand].pos.x));                 // not cut off: left as read
+    CHECK(FoldLostBones(f, 1u << 5) == 1u << hand && f.bones[hand].pos.z == f.bones[arm].pos.z && f.bones[hand].vel.x == 0);
+    f = body(); CHECK(FoldLostBones(f, 1u << 5) == 0 && f.bones[hand].vel.x == 9);      // cut off but readable: untouched
+    f = body(); f.bones[hand].pos = {0, 0, 0}; CHECK(FoldLostBones(f, 1u << 5) == 1u << hand);
+    f = body(); f.bones[hand].rot = {0, 0, 0, 0}; CHECK(FoldLostBones(f, 1u << 5) == 1u << hand);
+    f = body(); f.bones[hand].pos.y = 2e6; CHECK(FoldLostBones(f, 1u << 5) == 1u << hand);
+    f = body(); f.bones[0].pos = {5, 0, 0}; f.bones[hand].pos = {0, 0, 0}; CHECK(FoldLostBones(f, 1u << 5) == 0);   // a fight at the origin
+    f = body(); f.bones[0].pos.x = std::nan(""); CHECK(FoldLostBones(f, 0x7FFF) == 0 && std::isnan(f.bones[0].pos.x));
+    f = body(); f.bones[kGoreFallbackRoot[3]].pos.x = std::nan("");                     // the arm from its root: everything below follows
+    CHECK(FoldLostBones(f, 1u << 3) == GoreDeadBones(1u << 3, 0));
+}
+
 int main() {
+    TestFoldLostBones();
     TestGracePeriodBoundaries();
     TestGraceTimerStartsWhenFirstReported();
     TestNativeAppliedSuppressesFallback();

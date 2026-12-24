@@ -1558,8 +1558,7 @@ UObject* ObjectSync::ObjectField(UObject* o, int which) {
     }
     const int32_t off = it->second;
     if (off < 0) return nullptr;
-    const uint8_t* at = reinterpret_cast<const uint8_t*>(o) + off;
-    return *reinterpret_cast<UObject* const*>(at);
+    return ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(o) + off));
 }
 
 // Every machine decides by itself (IdleDespawnDue): the FREE Grant came to all of them at once. Only in the bot formats

@@ -121,6 +121,9 @@ Protocol revision 37: 0.8.0-pre23 connects only to pre23. In-game test steps: do
   that ends up far from its socket is put back. `scabbard_fix=0` gives the 0.8.0-pre18 behaviour.
 - **No more invisible wall behind other players** (`standin_box_fix=0` under `[net]` turns it off): your arms and body no
   longer stop in mid-air behind another player.
+- **Arm reach of other players** (`standin_arm_limits` under `[net]`, 25 by default, 0-60 degrees): how far another player's arm
+  joints open past the game's own limits on your screen, so an overhead or behind-the-back guard is shown where it is. 0: the
+  game's own limits.
 - **Hidden body parts test** (`standin_parts_off=1` under `[net]`, off by default): turns off collision on hidden parts of
   the other players' bodies in your game. It is a test switch: use it when asked to help track down blows that stop in
   mid-air, then set it back to `0`.

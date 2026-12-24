@@ -80,6 +80,7 @@ struct Config {
     // aims at its target itself, as the game's lock-on does, and tells the host which fighter it holds. host_lock_on=0: no lock-on
     // for a client under host physics, as up to 0.8.0-pre18. Per machine (the client's).
     bool hostLockOn = true;
+    bool hostInputRecovery = true;   // client fallback for a stalled native camera under host physics
     // true (default from 0.8.0-pre19): the host plays other players' input on their fighters with fewer game calls
     // (sync/hsm_drivelean.h: a held guard is fed once, an unchanged aim is not set again, the game instance is found
     // once). drive_lean=0: fed as in 0.8.0-pre17. Host only.
@@ -118,6 +119,9 @@ struct Config {
     // long in the newest loadout this machine has for that player (or the default one), and is made again in its own
     // when that arrives. 0-60000; 0: waits for the loadout however long it takes, as before. Per machine.
     int standInBlobWaitMs = 2000;
+    // How far a stand-in's arm joints open past the game's own limits, degrees (sync/hsm_joint_limits.h): an owner's arm posed past
+    // one stopped short here. 0-60; 0: the game's own. Per machine; owner sync.
+    int standInArmLimits = 25;
     // A test switch, off by default: every stand-in here has Box1 stop blocking bodies, and its DriverSkeleton and
     // CharacterMesh_Head lose collision, all back when it becomes a live fighter (standin_rig.cpp). standin_parts_off=1.
     // Per machine; owner sync.
@@ -301,6 +305,8 @@ struct Config {
     std::string buildName;
     // true: armour swapped out while paint tasks still read it is destroyed later (the T5 crash); paint_defer=0 turns it off.
     bool paintDefer = true;
+    // true: a mesh the game merges at run time (loose armour) keeps its vertex copy (gameplay/mesh_merge.h, #855); armor_mesh_copy=0: stock.
+    bool armorMeshCopy = true;
     // The Juggernaut role's body scale (juggernaut_scale, 1.0..1.6, default 1.35), written as the passport Height the game
     // maps to it (match/hsm_roles.h HeightForScale). Every machine needs the same value: each builds its own copy.
     double juggernautScale = 1.35;

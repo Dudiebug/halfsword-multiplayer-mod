@@ -7,8 +7,8 @@ static int g_fail = 0;
 using namespace hsm::session;
 
 // exists, ownerAlive, own, bytes, backupMtime, saveExists, saveMtime
-static LeftBackup D(bool exists, bool alive, bool own, uint64_t bytes, int64_t bm, bool se, int64_t sm) {
-    return DecideLeftBackup(exists, alive, own, bytes, bm, se, sm);
+static LeftBackup D(bool exists, bool alive, bool own, uint64_t bytes, int64_t bm, bool se, int64_t sm, bool completed = false) {
+    return DecideLeftBackup(exists, alive, own, bytes, bm, se, sm, completed);
 }
 
 static void TestIgnore() {
@@ -36,8 +36,15 @@ static void TestEmptyBackupNeverDeletes() {
     CHECK(D(true, false, false, 0, 1000, false, 0) == LeftBackup::KeepAside);
 }
 
+static void TestCompletedBackupOnlyCleansUp() {
+    // A durable completion marker wins over owner/age checks: cleanup must never turn a completed restore back into a
+    // restore after a process restart.
+    CHECK(D(true, false, false, 100, 1000, true, 100000, true) == LeftBackup::Cleanup);
+    CHECK(D(true, true, true, 0, 1000, false, 0, true) == LeftBackup::Cleanup);
+}
+
 int main() {
-    TestIgnore(); TestRestore(); TestNewerSaveBoundary(); TestEmptyBackupNeverDeletes();
+    TestIgnore(); TestRestore(); TestNewerSaveBoundary(); TestEmptyBackupNeverDeletes(); TestCompletedBackupOnlyCleansUp();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::printf("test_hsm_save_guard_age: ok\n");
     return 0;

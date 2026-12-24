@@ -24,6 +24,7 @@
 #pragma once
 #include "session/hsm_game_line.h"   // a leaf header with no includes of its own
 #include "sync/hsm_pose.h"
+#include <cmath>
 #include <cstdint>
 
 namespace hsm::sync {
@@ -76,6 +77,28 @@ inline uint32_t GoreDeadBones(uint32_t fallbackParts, uint32_t nativeParts) {
     for (int bone = 0; bone < kPoseBones; ++bone)   // parents come first; the pelvis is its own parent, not dead yet when reached
         if (((roots >> bone) & 1u) || ((dead >> kPoseParent[bone]) & 1u)) dead |= 1u << bone;
     return dead;
+}
+
+// A cut-off part's bones can read as nothing (not a number, no rotation, the exact map origin, out of the world). Those, and only in
+// a part the owner's own severed mask names, are laid on their parent bone, still, so one of them neither freezes the stream nor
+// counts as the body having left the world. Returns the bones laid. Parents come first; the pelvis is never touched.
+inline uint32_t FoldLostBones(PoseFrame& f, uint32_t severedMask) {
+    const uint32_t gone = GoreDeadBones(severedMask, 0);
+    const V3& p = f.bones[0].pos;
+    const bool awayFromOrigin = std::fabs(p.x) > 20 || std::fabs(p.y) > 20 || std::fabs(p.z) > 20;
+    uint32_t folded = 0;
+    for (int i = 1; i < kPoseBones; ++i) {
+        if (!((gone >> i) & 1u)) continue;
+        BoneSample& b = f.bones[i];
+        const double q = double(b.rot.x) * b.rot.x + double(b.rot.y) * b.rot.y + double(b.rot.z) * b.rot.z + double(b.rot.w) * b.rot.w;
+        const bool placed = std::fabs(b.pos.x) <= 1e6 && std::fabs(b.pos.y) <= 1e6 && std::fabs(b.pos.z) <= 1e6;   // not a number fails too
+        const bool origin = b.pos.x == 0 && b.pos.y == 0 && b.pos.z == 0 && awayFromOrigin;
+        if (placed && q > 1e-6 && std::isfinite(q) && !origin && !((folded >> kPoseParent[i]) & 1u)) continue;
+        b.pos = f.bones[kPoseParent[i]].pos; b.rot = f.bones[kPoseParent[i]].rot;
+        b.vel = V3{}; b.angVelDeg = V3{};
+        folded |= 1u << i;
+    }
+    return folded;
 }
 
 // One decision batch: every field already deduplicated against what this tracker last reported (never the

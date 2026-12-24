@@ -21,14 +21,21 @@
 #include <string>
 #include "log.h"
 #include "paths.h"
+#include "util/hsm_try_snapshot.h"
 
 namespace hsm {
 namespace {
 std::atomic<int> g_logged{0};
-char g_lastBlow[160] = {};                // the last blow from another player: what was happening if this is the crash
-std::atomic<uint64_t> g_lastBlowAtMs{0};
-char g_lastPaint[200] = {};               // the latest paint queue census (crash family E1)
-std::atomic<uint64_t> g_lastPaintAtMs{0};
+struct BlowSample {
+    char line[160] = {};                   // the last blow from another player: what was happening if this is the crash
+    uint64_t atMs = 0;
+};
+struct PaintSample {
+    char line[200] = {};                   // the latest paint queue census (crash family E1)
+    uint64_t atMs = 0;
+};
+hsm::util::TrySnapshot<BlowSample> g_lastBlow;
+hsm::util::TrySnapshot<PaintSample> g_lastPaint;
 std::atomic<uintptr_t> g_last{0};   // the same fault again (a crash reporter retrying it): logged once
 std::atomic<bool> g_restarting{false};  // the mod-rules restart is under way (NoteRestarting): the exit is on purpose
 std::atomic<int> g_restartFaults{0};
@@ -272,8 +279,15 @@ LONG CALLBACK OnFault(EXCEPTION_POINTERS* ep) {
         ? (r.ExceptionInformation[0] == 0 ? " reading" : r.ExceptionInformation[0] == 1 ? " writing" : " executing") : "";
     LogTry("crash: fault 0x%08lX at %s+0x%llX%s 0x%llX (thread %lu); the game may close now",
            r.ExceptionCode, name, (unsigned long long)off, op, target, GetCurrentThreadId());
-    if (const uint64_t blow = g_lastBlowAtMs.load(); blow && GetTickCount64() - blow < 5000) LogTry("crash: the last blow from another player, %llu ms ago: %s", (unsigned long long)(GetTickCount64() - blow), g_lastBlow);
-    if (const uint64_t paint = g_lastPaintAtMs.load(); paint && GetTickCount64() - paint < 60000) LogTry("crash: paint queue %llu ms ago:%s", (unsigned long long)(GetTickCount64() - paint), g_lastPaint);
+    const uint64_t now = GetTickCount64();
+    BlowSample blow{};
+    PaintSample paint{};
+    // Both snapshots use a try-only gate. A fault while either writer owns its gate leaves that sample unavailable, which
+    // is safer than waiting on the crashing thread or reading a half-written line.
+    if (g_lastBlow.TryRead(blow) && blow.atMs && now - blow.atMs < 5000)
+        LogTry("crash: the last blow from another player, %llu ms ago: %s", (unsigned long long)(now - blow.atMs), blow.line);
+    if (g_lastPaint.TryRead(paint) && paint.atMs && now - paint.atMs < 60000)
+        LogTry("crash: paint queue %llu ms ago:%s", (unsigned long long)(now - paint.atMs), paint.line);
     g_faultAtMs.store(GetTickCount64());
     g_faultThread.store(GetCurrentThreadId());
     g_faultSeq.fetch_add(1);
@@ -323,14 +337,18 @@ void NoteGameCarriedOn() {
 }
 
 void NoteLastBlow(int attacker, int striker, int source, const char* component, const char* bone) {
-    std::snprintf(g_lastBlow, sizeof g_lastBlow, "e%d (striker %d, source %d, %s on %s)", attacker, striker, source, component, bone);
-    g_lastBlowAtMs.store(GetTickCount64());
+    BlowSample sample;
+    std::snprintf(sample.line, sizeof sample.line, "e%d (striker %d, source %d, %s on %s)", attacker, striker, source, component, bone);
+    sample.atMs = GetTickCount64();
+    (void)g_lastBlow.TryPublish(sample);   // a concurrent fault/read wins; the next blow is still a fresh opportunity
 }
 
 void NoteLastPaintCensus(const char* line) {
-    g_lastPaintAtMs.store(0);   // a fault while the line is half written names none
-    std::snprintf(g_lastPaint, sizeof g_lastPaint, "%s", line);
-    g_lastPaintAtMs.store(GetTickCount64());
+    if (!line) return;
+    PaintSample sample;
+    std::snprintf(sample.line, sizeof sample.line, "%s", line);
+    sample.atMs = GetTickCount64();
+    (void)g_lastPaint.TryPublish(sample);   // skip a busy sample rather than waiting for a crashing writer
 }
 
 void InstallCrashLog() {

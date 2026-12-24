@@ -64,7 +64,7 @@ std::vector<UObject*> PartsOf(UObject* actor, UClass* cls) {
     return parts;
 }
 
-UObject* ObjField(UObject* o, const char* name) { UObject** p = Field<UObject*>(o, name); return p ? *p : nullptr; }
+UObject* ObjField(UObject* o, const char* name) { return ObjectIn(Field<UObject*>(o, name)); }
 
 // The stand-in, what is attached to it, and its weapons: a sheathed one hangs by a joint, so it is not attached.
 std::vector<UObject*> CarriedBy(UObject* willie) {

@@ -12,8 +12,10 @@ namespace hsm::game {
 // the world, the local controller or the call is unavailable.
 bool SetViewTarget(Adapter& a, ue::UObject* target, float blendSeconds);
 
-// Points the local camera back at the local player's pawn with no blend. False when there is no pawn to return to.
-bool ResetViewToPawn(Adapter& a);
+// Points the local camera back at the local player's pawn with no blend. When `expected` is supplied it must be the
+// current live pawn; this prevents a respawn handoff from returning to the previous dead body. False until the pawn and
+// controller are both valid.
+bool ResetViewToPawn(Adapter& a, ue::UObject* expected = nullptr);
 
 // The spectator's camera: a CameraActor of ours orbiting `target`'s head (Half Sword's own camera is first person: the view
 // target set to another fighter looked out from inside their head, a black screen in the owner's test). `orbit` is the

@@ -103,7 +103,7 @@ struct GatherView {
     EditBox edit;
     bool editing = false, hadFocus = false, focused = false, enterDown = false, escDown = false;
 };
-// The Dead weight and Weapon weight rows' value: a slider (0..100%, 5% a step) with the number beside it. Host only.
+// The Bone fragility, Dead weight and Weapon weight rows' values: sliders (0..200% or 0..100%, 5% a step) with the number beside them. Host only.
 struct WeightView {
     LobbyRow id = LobbyRow::DeadWeight;
     Slider slider;
@@ -186,6 +186,10 @@ struct State {
     std::array<TabView, kTabCount> tabs;
     std::array<Box, kTabCount> tabPages;
     Box tabBar, tabFoot;                     // the tabs, and the summary with START: only in a lobby, unlike the classes
+    Box voteBar;
+    Text voteText;
+    Flat propose, voteYes, voteNo;
+    uint64_t choosingIn = 0, ballotShown = 0;
     Fixed tabRule;
     size_t tab = kModeTab;
     std::array<Flat, kSectionCount> subTabs;   // RULES: MATCH | COMBAT | TEAMS | GEAR | WORLD, the ones the mode has rows in
@@ -256,7 +260,7 @@ struct State {
     std::vector<StepperView> steppers;       // one per LobbyRow, in its order
     DamageView damage;
     GatherView gather;
-    std::array<WeightView, 2> weights;       // Dead weight, Weapon weight
+    std::array<WeightView, 3> weights;       // Bone fragility, Dead weight, Weapon weight
     std::vector<MapView> maps;               // the pickable maps, kMaps order, then the modded ones
     Card start;
     Text startLabel;
@@ -482,7 +486,7 @@ void BuildChat(Box& left) {
         AddToVerticalBox(lines, r.row, 2);
         r.row.Show(false);
     }
-    g.chatText.Hint("Say something (or /bug what went wrong)");
+    g.chatText.Hint("Chat, /bug or /votekick <name>");
     AddToHorizontalBox(input, g.chatText, 1, 8).Align(HAlign::Fill, VAlign::Center);
     AddToHorizontalBox(input, g.chatSend.card.button, 0, 0).Align(HAlign::Left, VAlign::Center);
     AddToVerticalBox(g.chatBox, input, 6);
@@ -861,12 +865,18 @@ bool BuildGatherValue(Fixed& cell) {
     return true;
 }
 
-// A weight row's value cell: "slider | number". Empty when a widget could not be made.
+size_t WeightIndex(LobbyRow id) {
+    return id == LobbyRow::BoneFragility ? 0 : id == LobbyRow::DeadWeight ? 1 : 2;
+}
+
+uint8_t WeightMax(LobbyRow id) { return id == LobbyRow::BoneFragility ? kBoneFragilityMaxPct : kWeightMaxPct; }
+
+// A combat slider row's value cell: "slider | number". Empty when a widget could not be made.
 bool BuildWeightValue(LobbyRow id, Fixed& cell) {
-    WeightView& w = g.weights[id == LobbyRow::DeadWeight ? 0 : 1];
+    WeightView& w = g.weights[WeightIndex(id)];
     Box row = g.kit.MakeRow();
     w.slider = g.kit.MakeSlider();
-    w.number = NewText(WeightLabel(kWeightDefaultPct), style::type::kBody, style::kMenuText);
+    w.number = NewText(WeightLabel(id == LobbyRow::BoneFragility ? 100 : kWeightDefaultPct), style::type::kBody, style::kMenuText);
     if (!row || !w.slider || !w.number) { w = WeightView{}; return false; }
     w.id = id;
     AddToHorizontalBox(row, w.slider, 1, 6).Align(HAlign::Fill, VAlign::Center);
@@ -945,7 +955,8 @@ void BuildRulesTab(Box& page) {
         // The Damage row shows the slider instead: its value text is in no tree, so garbage collection frees it, and a
         // later Set on it crashed (0.8.0-pre26). Drop it; the UpdatePanel writes to an empty Text are no-ops.
         if (LobbyRow(i) == LobbyRow::Damage && BuildDamageValue(valueBox)) v.value = Text{};
-        else if ((LobbyRow(i) == LobbyRow::DeadWeight || LobbyRow(i) == LobbyRow::WeaponWeight) && BuildWeightValue(LobbyRow(i), valueBox)) v.value = Text{};   // the same
+        else if ((LobbyRow(i) == LobbyRow::BoneFragility || LobbyRow(i) == LobbyRow::DeadWeight || LobbyRow(i) == LobbyRow::WeaponWeight) &&
+                 BuildWeightValue(LobbyRow(i), valueBox)) v.value = Text{};   // the same
         else if (LobbyRow(i) == LobbyRow::Gather && BuildGatherValue(valueBox)) v.value = Text{};   // the same
         else if (lobby_detail::RowKindOf(LobbyRow(i)) == RowKind::Choice && BuildPlateValue(valueBox, v)) {}   // a named value: a dropdown
         else valueBox.Content(v.value).Align(HAlign::Fill, VAlign::Center);
@@ -1068,6 +1079,18 @@ void BuildInRight() {
     under.Content(underLine).Align(HAlign::Fill, VAlign::Fill);
     underLine.Color(style::kMenuFrame);
     AddToVerticalBox(col, under, 0);
+    g.voteBar = g.kit.MakeRow();
+    g.voteText = NewText("", style::type::kBody, style::kMenuText);
+    g.propose = MakeFlat("VOTE ON MODE", style::type::kBody, {12, 5, 12, 5});
+    g.voteYes = MakeFlat("YES", style::type::kBody, {12, 5, 12, 5});
+    g.voteNo = MakeFlat("NO", style::type::kBody, {12, 5, 12, 5});
+    if (g.voteBar && g.voteText && g.propose.card && g.voteYes.card && g.voteNo.card) {
+        g.voteText.Wrap(true);
+        AddToHorizontalBox(g.voteBar, g.voteText, 1, 8).Align(HAlign::Fill, VAlign::Center);
+        for (Flat* f : {&g.propose, &g.voteYes, &g.voteNo}) AddFlatH(g.voteBar, *f, 6);
+        AddToVerticalBox(col, g.voteBar, 8);
+        g.voteBar.Show(false);
+    } else g.voteBar = {};
     for (size_t i = 0; i < kTabCount; ++i) {
         if (i == kClassesTab) {                 // no scroll box round this one: two of its columns scroll, and the third stays put
             g.tabPages[i] = g.kit.MakeRow();
@@ -1913,6 +1936,41 @@ void FixClassPick(Session& session) {
     session.SetClassName(*moved);
 }
 
+void DrawModeVote(game::Lobby& lobby, const LobbyScene& scene) {
+    if (!g.voteBar) return;
+    const auto& v = lobby.Ballot();
+    const bool host = lobby.IsHost(), canPropose = host && lobby.PlayerCount() > 1 && !lobby.ServerLobby();
+    const bool choose = canPropose && g.tab == kModeTab && !g.classShown && !g.settingsShown;
+    if (!choose || v.open() || g.choosingIn != lobby.id()) g.choosingIn = 0;
+    using Result = ModeBallot::Result;
+    const bool showing = v.result != Result::None && v.card < scene.modes.size() && !g.choosingIn;
+    g.ballotShown = showing && v.open() ? v.serial : 0;
+    g.voteBar.Show(scene.in && !g.classShown && (choose || showing));
+    g.propose.card.button.Show(choose || (host && v.open()));
+    g.propose.label.Set(v.open() ? "CANCEL VOTE" : g.choosingIn ? "CANCEL" : "VOTE ON MODE");
+    g.voteYes.card.button.Show(!host && v.open());
+    g.voteNo.card.button.Show(!host && v.open());
+    g.voteYes.card.selected = lobby.AnsweredModeVote() && lobby.AnsweredYes();
+    g.voteNo.card.selected = lobby.AnsweredModeVote() && !lobby.AnsweredYes();
+    std::string line;
+    if (showing) {
+        line = scene.modes[v.card].name;
+        switch (v.result) {
+            case Result::Open:
+                line += " · " + std::to_string(v.yes) + "/" + std::to_string(v.needed()) + " yes, " +
+                        std::to_string(v.no) + " no · " + std::to_string(v.seconds) + "s";
+                break;
+            case Result::Passed: line += " · Vote passed"; break;
+            case Result::Failed: line += " · Vote failed"; break;
+            case Result::Expired: line += " · Vote timed out"; break;
+            case Result::Cancelled: line += " · Vote cancelled"; break;
+            case Result::None: break;
+        }
+    } else if (g.choosingIn) line = "Pick another mode to start a 30 second vote. You vote yes.";
+    else if (choose) line = "Choose a mode or put it to a vote.";
+    g.voteText.Set(line);
+}
+
 void UpdatePanel(Session& session) {
     game::Lobby& lobby = session.lobby();
     LobbyLocal local = Local(lobby, session.JoinedBuilds());
@@ -1925,6 +1983,14 @@ void UpdatePanel(Session& session) {
     local.myClass = LobbyClassName(lobby.ClassesModeHere(), session.ClassesOff() ? std::string(kHseClassName) : session.ClassLabel(session.ClassName()));
     local.classBudget = ClassBudgetApplies(lobby.ClassesModeHere());
     LobbyScene scene = BuildLobbyScene(local);
+    if (lobby.Ballot().open()) {
+        scene.start = false;
+        scene.startWhy = "Finish or cancel the mode vote first.";
+        for (ModeCard& card : scene.modes) {
+            card.enabled = false;
+            if (local.host) card.hint = scene.startWhy;
+        }
+    }
     // Half Sword 0.6.1.5 has no weapon mass fields, so this line shows no Weapon weight row (damage_pin.cpp).
     std::erase_if(scene.settings, [](const auto& r) { return r.id == LobbyRow::WeaponWeight; });
     // Each shown row joins the listing it came from (the filters and the sort reorder them).
@@ -1936,6 +2002,7 @@ void UpdatePanel(Session& session) {
     const auto& mem = lobby.members();
     for (size_t i = 0; i < g.memberIds.size(); ++i) g.memberIds[i] = lobby.InLobby() && i < mem.size() ? mem[i].id : 0;
     Draw(scene);
+    DrawModeVote(lobby, scene);
     if (lobby.InLobby()) DrawMods(BuildLobbyMods(ModsLocal(session, lobby)));
     else g.modsScene = LobbyModsScene{};
     DrawChat(lobby.InLobby());
@@ -2108,8 +2175,7 @@ void HandleGather(game::Lobby& lobby, const LobbyScene& s, bool& acted) {
     if (row) d.number.label.Set(row->value);
 }
 
-// The Dead weight and Weapon weight sliders, every frame, as the Damage one: the config is written when the handle is
-// let go, the number follows it live.
+// The combat sliders, every frame, as the Damage one: the config is written when the handle is let go, the number follows it live.
 void HandleWeights(game::Lobby& lobby, const LobbyScene& s, bool& acted) {
     for (WeightView& w : g.weights) {
         if (!w.slider) continue;
@@ -2118,21 +2184,22 @@ void HandleWeights(game::Lobby& lobby, const LobbyScene& s, bool& acted) {
         const bool live = row && row->enabled && RulesShown(SectionOf(w.id));   // the host's row; a client's is shown, not changed
         MatchConfig c = lobby.config();
         uint8_t& pct = *WeightField(c, w.id);
-        w.slider.Range(0.f, float(kWeightMaxPct), float(kWeightStepPct));
+        const uint8_t maxPct = WeightMax(w.id);
+        w.slider.Range(0.f, float(maxPct), float(kWeightStepPct));
         w.slider.Colors(style::kMenuDim, live ? style::kMenuAccentInk : style::kMenuDim);
         w.slider.Enabled(live);
         w.number.Color(live ? style::kMenuText : style::kMenuDim);
         const float at = w.slider.Value();
         if (live && std::isfinite(at) && w.slider.Dragging()) {
             w.dragging = true;
-            w.number.Set(WeightLabel(WeightFromSlider(at)));
+            w.number.Set(WeightLabel(WeightFromSlider(at, maxPct)));
             continue;
         }
         if (live && std::isfinite(at) && w.shown >= 0 && (w.dragging || std::fabs(at - w.shown) > 0.5f)) {
-            const uint8_t v = WeightFromSlider(at);
+            const uint8_t v = WeightFromSlider(at, maxPct);
             if (v != pct) {
                 pct = v; lobby.SetConfig(c); acted = true;
-                HSM_LOG("ui: %s slid to %u%%", w.id == LobbyRow::DeadWeight ? "dead weight" : "weapon weight", unsigned(v));
+                HSM_LOG("ui: %s slid to %u%%", w.id == LobbyRow::BoneFragility ? "bone fragility" : w.id == LobbyRow::DeadWeight ? "dead weight" : "weapon weight", unsigned(v));
             }
         }
         w.dragging = false;
@@ -2630,6 +2697,14 @@ void HandleClicks(Session& session) {
 
     MatchConfig c = lobby.config();
     int teams = PicksTeams(c.format) ? TeamCount(c.format, c.teams) : 0;
+    if (g.voteBar && !g.settingsShown && !g.classShown && s.in) {
+        if (act(Clicked(g.propose.card), host && (g.tab == kModeTab || lobby.Ballot().open()))) {
+            if (lobby.Ballot().open()) lobby.CancelModeVote();
+            else g.choosingIn = g.choosingIn ? 0 : lobby.id();
+        }
+        if (act(Clicked(g.voteYes.card), !host && g.ballotShown)) lobby.AnswerModeVote(g.ballotShown, true);
+        if (act(Clicked(g.voteNo.card), !host && g.ballotShown)) lobby.AnswerModeVote(g.ballotShown, false);
+    }
     for (size_t i = 0; i < g.members.size(); ++i) {
         if (!act(Clicked(g.members[i].card), i < s.roster.size() && s.roster[i].movable && g.memberIds[i] && teams)) continue;
         for (const game::LobbyMember& m : lobby.members())
@@ -2637,13 +2712,10 @@ void HandleClicks(Session& session) {
     }
     for (size_t i = 0; i < g.modes.size(); ++i) {
         if (!act(Clicked(g.modes[i].card), g.tab == kModeTab && !g.settingsShown && !g.classShown && i < s.modes.size() && s.modes[i].enabled && s.modes[i].shown, why(i < s.modes.size() ? s.modes[i].hint : std::string()))) continue;
-        if (s.modes[i].progression) { lobby.SetProgression(true); continue; }
-        if (lobby.Progression()) lobby.SetProgression(false);
-        MatchConfig next = SelectMode(c, s.modes[i].format, s.modes[i].brawl, s.modes[i].crypts, s.modes[i].blossfechten, s.modes[i].graveRobbers,
-                                      s.modes[i].coopCrypts);
-        if (next.format != c.format || next.gear != c.gear || next.scenario != c.scenario || next.graveRobbers != c.graveRobbers || next.coopCrypts != c.coopCrypts) {
-            lobby.SetConfig(next); lobby.ClearOverrides(); c = next;   // the Crypts modes play on the Crypts map by themselves (EffectiveMap)
-        }
+        if (g.choosingIn && g.choosingIn == lobby.id()) {
+            if (lobby.ProposeMode(i)) g.choosingIn = 0;
+            else Explain("Choose another available mode with at least two players.");
+        } else if (!lobby.Ballot().open()) { lobby.PickMode(s.modes[i]); c = lobby.config(); }
     }
     for (size_t i = 0; i < g.steppers.size(); ++i) {
         StepperView& v = g.steppers[i];
@@ -2743,7 +2815,7 @@ void HandleClicks(Session& session) {
             const MatchConfig next = MapPicked(c, !s.maps[i].modded && MapAt(s.maps[i].index).crypts);
             if (next.format != c.format || next.gear != c.gear || next.graveRobbers != c.graveRobbers || next.coopCrypts != c.coopCrypts) { lobby.SetConfig(next); lobby.ClearOverrides(); c = next; }
         }
-    if (act(Clicked(g.start), s.start, s.startWhy)) {
+    if (act(Clicked(g.start), s.start && !lobby.Ballot().open(), lobby.Ballot().open() ? "Finish or cancel the mode vote first." : s.startWhy)) {
         bool progression = false;                        // the Progression card is not the last card any more: look for it
         for (const ModeCard& mc : s.modes) progression = progression || (mc.progression && mc.selected);
         if (progression) session.StartProgression();
@@ -2761,6 +2833,7 @@ void HandleClicks(Session& session) {
     for (Flat* f : {&g.refresh, &g.invite, &g.readyUp, &g.balance, &g.shuffle, &g.leave, &g.close, &g.settingsOpen, &g.reportOpen,
                     &g.reportSend, &g.reportCancel, &g.chatSend, &g.helpToggle, &g.lookToggle, &g.updateNow, &g.hideToggle, &g.nameTagsToggle, &g.joinSoundToggle, &g.myRegion, &g.myRegionPlate, &g.lookPlate, &g.hudSizeToggle}) Paint(f->card);
     Paint(g.careerSlotToggle.card);
+    if (g.voteBar) for (Flat* f : {&g.propose, &g.voteYes, &g.voteNo}) Paint(f->card);
     for (Flat& f : g.subTabs) Paint(f.card);
     for (Flat& f : g.modeTabs) Paint(f.card);                  // #4657: unpainted, the MODE sub-tabs kept the card's unstyled white face
     for (Flat& f : g.gearTierChips) Paint(f.card);

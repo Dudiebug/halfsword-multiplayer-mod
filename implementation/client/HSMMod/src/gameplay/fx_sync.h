@@ -60,8 +60,7 @@ public:
     bool Accept(const combat::PaintFxMsg& m);
     void Forget(uint8_t entity);
     // Every frame: reports the crossbow changes of fighters simulated here (a few field reads per held crossbow), then
-    // applies armour changes held back by Apply while their fighter's vertex-paint tasks were still running (T5), each once
-    // the tasks are done or after kPaintWaitMs.
+    // makes the armour changes Apply left waiting (T5), each once its fighter's vertex-paint queue has been quiet.
     void Tick();
     std::string HealthLine();                                        // since the previous call
 
@@ -70,7 +69,7 @@ private:
     struct Counters { uint64_t blood = 0, wounds = 0, pains = 0, hits = 0, armor = 0, limited = 0, noBone = 0, noName = 0, passedOn = 0, applied = 0,
                       skipped = 0, failed = 0, rxLimited = 0, badName = 0, badBone = 0, scanLimited = 0, stripTries = 0, stripHeld = 0,
                       crossbow = 0, crossbowReplayed = 0, bloodGated = 0, paintGated = 0, stripWeapon = 0, stripBlocked = 0, stripOff = 0, biteOff = 0, woundDeferred = 0,
-                      woundGaveUp = 0, armorOnLate = 0; };
+                      woundGaveUp = 0, armorOnLate = 0, armourRefused = 0; };
     void OnGetDamage(ue::ScriptCall& c);
     void OnSpawnBlood(ue::ScriptCall& c);
     void OnBoxVertexPaint(ue::ScriptCall& c);
@@ -109,7 +108,6 @@ private:
     ue::UObject* PaintBox(uint8_t entity, ue::UObject* standIn);
     void ApplyNow(const combat::PaintFxMsg& m);
     ue::UObject* ArmorTarget(const combat::PaintFxMsg& m);           // the fighter an armour change acts on, null if none
-    bool PaintBusy(ue::UObject* willie);                             // its VertexPaintDetectionComponent has tasks queued up
 
     bool active_ = false;
     Adapter* adapter_ = nullptr;
@@ -141,13 +139,11 @@ private:
     combat::FxLimiter rxLimiter_{combat::kFxMaxRxPerSecond};         // receiver side, per fighter and kind (one fighter = one peer)
     std::map<int, Box> boxes_;                                       // stand-in entity -> its private paint box
     // T5: the game's paint tasks read a fighter's skinned mesh on worker threads; an armour piece taken off or put on
-    // under them frees what they read. Armour changes on a busy fighter wait here, in arrival order.
+    // under them frees what they read. Every armour change waits here for a quiet paint queue (combat/hsm_paintgate.h).
+    combat::ArmourHold armourHeld_;
+    combat::PaintGate gate_;                                         // quiet time before an armour change; no blood right after one
     struct Held { combat::PaintFxMsg m; double since = 0; };
-    std::vector<Held> held_;
     std::vector<Held> woundRetry_;                                   // wounds whose stand-in's Box Vertex Paint gate was shut (Tick retries them)
-    combat::PaintGate gate_;                                         // quiet time before an armour replay; no blood right after one
-    ue::UClass* paintClass_ = nullptr;
-    bool paintClassLooked_ = false;
     uint32_t paintWaitsLogged_ = 0, paintBusyOwnLogged_ = 0;
     Counters n_, reported_;
     // The owner's crossbows, per entity and hand: the object last seen there and its flags then.

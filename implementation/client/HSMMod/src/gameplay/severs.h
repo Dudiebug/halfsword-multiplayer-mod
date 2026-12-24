@@ -65,7 +65,7 @@ public:
     bool Active() const { return active_; }
     void Tick(double nowMs, const Owned& owned);   // due Delayed calls, pending expiry, our stuck blades, stuck expiry
 
-    void Replay(const combat::SeverClaim& c, double nowMs);     // a sever of a fighter simulated here
+    void Replay(const combat::SeverClaim& c, double nowMs, double arrivalMs);     // a sever of a fighter simulated here
     void Remember(const combat::SeverClaim& c, double nowMs);   // a sever of a fighter simulated elsewhere
     void OnVitals(const VitalsMsg& v, double nowMs);            // a stand-in's owner vitals (newly severed parts)
     void OnStuck(const combat::StuckBladeMsg& m, double nowMs); // a blade stuck in / freed from a fighter simulated here

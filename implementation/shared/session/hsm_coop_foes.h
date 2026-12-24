@@ -20,13 +20,29 @@
 #pragma once
 #include "session/hsm_career.h"
 #include <algorithm>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace hsm {
 
 constexpr int kDuelCombatMode = 1, kChampionCombatMode = 2, kDoublesCombatMode = 4, kBuhurtCombatMode = 5, kRiotCombatMode = 6,
               kRetributionCombatMode = 7;
 constexpr int kMaxCoopFoes = 10;
+
+// The stock scan can lose an old opponent on the frame the requested one appears.
+// Compare identities, even when the total remains the same or falls.
+template<class Entry>
+inline std::vector<Entry> AddedScaleEntries(const std::vector<Entry>& before, const std::vector<Entry>& now) {
+    std::vector<Entry> added;
+    for (const auto& entry : now)
+        if (std::find(before.begin(), before.end(), entry) == before.end()) added.push_back(entry);
+    return added;
+}
+
+// Why a requested extra opponent cannot be drawn.  A negative Available Combatants read is not an empty reserve: the
+// reflected field could not be read, so the host must not describe it as a budget decision.
+enum class CoopExtrasStatus : uint8_t { NoneNeeded, Available, NoReserve, ReservedForLaterRounds, Unreadable };
 
 // The stock side in a career fight of `combatMode` with `stockFoes` opponents: the player and the mercenaries hired for it.
 inline int StockSideSize(int combatMode, int stockFoes) {
@@ -53,9 +69,19 @@ inline int CoopFoesFor(bool scale, int combatMode, int stockFoes, int players) {
 // `roundsWon` of `roundsToWin`) draws `stockFoes` more from it. Unread rounds (-1) count as no later round.
 inline int CoopExtrasAffordable(int extra, int left, int roundsWon, int roundsToWin, int stockFoes) {
     if (extra <= 0 || left <= 0) return 0;
-    const int laterRounds = roundsWon >= 0 && roundsToWin > roundsWon + 1 ? roundsToWin - roundsWon - 1 : 0;
-    const int keep = laterRounds * std::max(stockFoes, 0);
-    return std::clamp(left - keep, 0, extra);
+    const int64_t laterRounds = roundsWon >= 0 ? std::max<int64_t>(int64_t(roundsToWin) - roundsWon - 1, 0) : 0;
+    const int64_t keep = laterRounds * std::max(stockFoes, 0);
+    return int(std::clamp<int64_t>(left - keep, 0, extra));
+}
+
+// The reason the requested `extra` is or is not available.  This is kept next to CoopExtrasAffordable so callers cannot
+// turn an unreadable reserve into the misleading "nobody left" message.
+inline CoopExtrasStatus CoopExtrasStatusOf(int extra, int left, int roundsWon, int roundsToWin, int stockFoes) {
+    if (extra <= 0) return CoopExtrasStatus::NoneNeeded;
+    if (left < 0) return CoopExtrasStatus::Unreadable;
+    if (left == 0) return CoopExtrasStatus::NoReserve;
+    return CoopExtrasAffordable(extra, left, roundsWon, roundsToWin, stockFoes) > 0 ?
+           CoopExtrasStatus::Available : CoopExtrasStatus::ReservedForLaterRounds;
 }
 
 // The name the vote lists for an offered fight: a Duel scaled for `players` reads as what it now is. The stock name ends in its

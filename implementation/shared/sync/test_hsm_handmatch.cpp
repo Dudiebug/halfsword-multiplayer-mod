@@ -49,6 +49,9 @@ void TestAttach() {
     f = Shows(kSword, 1000);
     f.token = 2;
     CHECK(m.Step(f, 9000) == kNone);
+    f.tokenSlotEmpty = true;                                    // that slot is empty here: Equip has nothing to draw
+    CHECK(m.Step(f, 1000 + kDrawGraceMs - 1) == kNone);
+    CHECK(m.Step(f, 1000 + kDrawGraceMs) == kAttach);
     // No Equip state from the owner yet: not known whether it is a draw.
     f = Shows(kSword, 1000);
     f.tokenKnown = false;
@@ -438,7 +441,14 @@ int main() {
     TestPickGuarded();
     CHECK(SpawnAfterRefusal(PickWhy::AmbiguousFar, kRefusedSpawnMs));
     CHECK(!SpawnAfterRefusal(PickWhy::AmbiguousFar, kRefusedSpawnMs - 1));
-    CHECK(!SpawnAfterRefusal(PickWhy::AmbiguousNear, 1e9) && !SpawnAfterRefusal(PickWhy::FarOnly, 1e9) && !SpawnAfterRefusal(PickWhy::None, 1e9));
+    CHECK(!SpawnAfterRefusal(PickWhy::AmbiguousNear, 1e9) && !SpawnAfterRefusal(PickWhy::FarOnly, 1e9));
+    CHECK(SpawnAfterRefusal(PickWhy::None, kRefusedSpawnMs) && !SpawnAfterRefusal(PickWhy::None, kRefusedSpawnMs - 1));
+    CHECK(TakeNearTie(PickWhy::AmbiguousNear, kNearTieMs) && !TakeNearTie(PickWhy::AmbiguousNear, kNearTieMs - 1) && !TakeNearTie(PickWhy::AmbiguousFar, 1e9));
+    {
+        const std::vector<LooseWeapon> two = {{{40, 0, 0}, kSword}, {{0, 30, 0}, kSword}};
+        const GuardedPick t = PickGuarded(two, kSword, V3{0, 0, 0}, V3{0, 0, 0});
+        CHECK(t.index == -1 && t.why == PickWhy::AmbiguousNear && t.nearest == 1);
+    }
     TestIdAttach();
     TestSwapToNamed();
     TestAttach();

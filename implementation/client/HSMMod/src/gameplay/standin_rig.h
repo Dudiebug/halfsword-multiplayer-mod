@@ -15,7 +15,9 @@
 #include "gameplay/standin_slots.h"
 #include "sync/hsm_hand_dump.h"
 #include "sync/hsm_held.h"
+#include "sync/hsm_pose_recovery.h"
 #include "sync/hsm_reconcile.h"
+#include "sync/hsm_joint_limits.h"
 #include "sync/hsm_standin.h"
 #include "sync/hsm_two_hand_pose.h"
 #include "sync/hsm_two_hand_update.h"
@@ -57,6 +59,11 @@ public:
     // driven this frame is held still. A flail head is driven whenever commanded and not pinned, also while a locked
     // hand carries its weapon: the chain between them is free.
     void Drive(const sync::FighterCommand& cmd);
+    // After a playback gap, pulls only arm bodies that remain materially away from a fresh target. The
+    // shared gate holds through stale data and skips local grabs, pinned weapons and active two-hand poses.
+    // Call after Drive and grip writers so the bounded correction is the final arm velocity for this frame.
+    uint32_t RecoverArmsAfterPoseGap(const sync::PoseFrame& target, const sync::FighterNow& now, bool cut, bool stale,
+                                     double extrapolatedMs, uint32_t heldBones, double nowMs, double dtS);
     // Rev 42 (sync/hsm_reconcile.h): adds each body's share of a correction to its velocity (bAddToCurrent), so a fighter
     // that moves by its own muscles keeps that motion and only drifts back onto the truth. Bodies and held weapons only;
     // grips and the slots are left as they are. Needs Bind, not Neutralise.
@@ -157,7 +164,7 @@ private:
         sync::V3 pos{}, basePos{}, tipPos{}, scale{1, 1, 1};
         sync::Q4 rot{};
     };
-    ue::UObject* FieldAt(int32_t offset) const;   // UObject* field of the bound Willie at a cached offset
+    ue::UObject* FieldAt(int32_t offset) const;   // UObject* field of the bound Willie at a cached offset (ue::ObjectIn: live or null)
     bool InSlot(const ue::UObject* actor) const;  // one of its sheath slot variables holds actor (combat::LeftHandIntoSlot)
     void RefreshWeapon(int w);                    // re-resolves slot w when its field changed
     bool ReadWeapon(int w, const sync::V3& handPos);
@@ -178,6 +185,7 @@ private:
     void HoldStill(Weapon& wp);
     bool Pinned(int w) const { return (pinned_ >> w) & 1u; }
     void NeutraliseFull();
+    void OpenArmLimits(bool open);   // false: the game's own limits back
     void SetBodyPolicy(ue::UObject* body);
     void SetChainPolicy(ue::UObject* chain);   // SetBodyPolicy, and through fighters' bodies (a flail's chain)
     struct TwoHandJoint {
@@ -287,6 +295,8 @@ private:
     std::vector<bool> savedTrue_, savedFalse_;
     bool savedFields_ = false, savedPolicy_ = false;
     uint8_t savedMeshResponse_[2] = {2, 2};                  // WorldStatic, WorldDynamic (ECR_Block)
+    uint8_t savedCore_ = 1;                                  // BoneCore's collision (0.6.1.5 only)
+    std::array<sync::LimitMemory, 8> armLimits_{};           // OpenArmLimits
     uint8_t savedCapsule_ = 1;                               // ECollisionEnabled: the capsule QueryOnly
     uint8_t savedHidden_[2] = {0xff, 0xff};                  // kHiddenParts, as they were (standin_parts_off); 0xff not read
     uint8_t savedBox_ = 2;                                   // Box1's BodyCollision response, ECR_Block in the game's template
@@ -294,6 +304,7 @@ private:
     bool typesLogged_ = false;
     sync::V3 pelvis_{};                                      // this frame's Read
     bool pelvisRead_ = false;
+    sync::PoseGapRecovery poseRecovery_;
     ue::UObject* failLogged_ = nullptr;                      // the fighter whose bind failure was logged
     ue::UClass* primitiveClass_ = nullptr;                   // "PrimitiveComponent", for ScanParts
     StandInSlots slots_;                                     // the sheathed weapons (standin_slots.h)
@@ -301,6 +312,8 @@ private:
 
 // standin_grip in HSMMod.ini (config.h): true locks the stand-ins' grip joints, false frees them (pre7). Set once at start.
 void SetStandInGripLock(bool on);
+// [net] standin_arm_limits: how far a stand-in's arm joints open past the game's own limits, in degrees; 0 leaves them.
+void SetStandInArmLimits(double deg);
 // standin_parts_off under [net] in HSMMod.ini (config.h): a stand-in's Box1 stops blocking bodies, and its DriverSkeleton and head mesh lose collision.
 void SetStandInPartsOff(bool on);
 void SetStandInTwoHandPose(bool on);

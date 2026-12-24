@@ -110,6 +110,8 @@ constexpr char kDefaultIni[] =
     "build_card_key=K\n"
     "; 0 turns off the armour paint crash guard (armour is destroyed at once, as in the stock game)\n"
     "paint_defer=1\n"
+    "; 1: dropped armour keeps its mesh data in memory, so blood that lands on it cannot crash the game; 0: as in the stock game\n"
+    "armor_mesh_copy=1\n"
     "; the Juggernaut's body size (1.0 = the biggest stock fighter, up to 1.6). Every player needs the same value.\n"
     "juggernaut_scale=1.35\n"
     "; host: 1 kills a wave bot that fell through the floor or stood still for 90 s with no player near, and the bots left of a\n"
@@ -428,6 +430,7 @@ Config LoadConfig() {
     c.structureBridgesFollow = ReadString(ini, L"structure_bridges_follow", "1") != "0";
     c.structureGameBreak = ReadString(ini, L"structure_game_break", "1") != "0";
     c.hostLockOn = ReadString(ini, L"host_lock_on", "1") != "0";
+    c.hostInputRecovery = ReadString(ini, L"host_input_recovery", "1") != "0";
     c.driveLean = ReadString(ini, L"drive_lean", "1") != "0";
     c.forceStrength = ReadString(ini, L"force_strength", "1") != "0";
     {
@@ -444,6 +447,7 @@ Config LoadConfig() {
     c.hairPauseFirst = ReadString(ini, L"hair_pause_first", "1") != "0";
     c.spawnGapMs = std::clamp(std::atoi(ReadString(ini, L"spawn_gap_ms", "120").c_str()), 0, 500);
     c.standInBlobWaitMs = std::clamp(std::atoi(ReadString(ini, L"standin_blob_wait_ms", "2000").c_str()), 0, 60000);
+    c.standInArmLimits = std::clamp(std::atoi(ReadString(ini, L"standin_arm_limits", "25").c_str()), 0, 60);
     c.fenceFix = ReadString(ini, L"fence_fix", "1") != "0";
     c.cryptsPauseLift = ReadString(ini, L"crypts_pause_lift", "1") != "0";
     c.cryptsRandomCharacter = ReadString(ini, L"crypts_random_character", "1") != "0";
@@ -572,6 +576,7 @@ Config LoadConfig() {
         else HSM_LOG("config: build_card_key=%s is not a letter or F1 to F12; using K", k.c_str());
     }
     c.paintDefer = ReadString(ini, L"paint_defer", "1") != "0";
+    c.armorMeshCopy = ReadString(ini, L"armor_mesh_copy", "1") != "0";
     c.juggernautScale = ClampD(std::atof(ReadString(ini, L"juggernaut_scale", "1.35").c_str()), hsm::kJuggernautScaleMin, hsm::kJuggernautScaleMax);
     c.reports = ReadString(ini, L"reports", "on") != "off";
     c.reportUrl = ReadString(ini, L"report_url", "https://reports.dudiebug.net");
@@ -690,7 +695,7 @@ Config LoadConfig() {
     HSM_LOG("config: hair_settle=%d hair_hide_first=%d hair_pause_first=%d", c.hairSettle ? 1 : 0, c.hairHideFirst ? 1 : 0,
             c.hairPauseFirst ? 1 : 0);
     HSM_LOG("config: spawn_gap_ms=%d", c.spawnGapMs);
-    HSM_LOG("config: standin_blob_wait_ms=%d", c.standInBlobWaitMs);
+    HSM_LOG("config: standin_blob_wait_ms=%d standin_arm_limits=%d", c.standInBlobWaitMs, c.standInArmLimits);
     HSM_LOG("config: netcode competitive=%d late_send=%d combat_copies=%d min_fps=%d input_timeline=%d", c.competitive ? 1 : 0, c.lateSend ? 1 : 0,
             c.combatCopies ? 1 : 0, c.minFps, c.inputTimeline ? 1 : 0);
     HSM_LOG("config: lobby_rejoin=%d coalesce_sends=%d batch_sends=%d pose_delta=%d", c.lobbyRejoin ? 1 : 0, c.coalesceSends ? 1 : 0, c.batchSends ? 1 : 0, c.poseDelta ? 1 : 0);

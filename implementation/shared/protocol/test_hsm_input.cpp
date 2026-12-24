@@ -46,6 +46,97 @@ static void TestApplier() {
     InputFrame wrap; wrap.seq = 0xFFFFFFFFu; CHECK(a.Receive(wrap)); InputFrame next; next.seq = 0; CHECK(a.Receive(next));   // wraparound
 }
 
+// A lost neutral frame must not leave a host-driven arm or button held forever. A fresh frame re-arms the current state.
+static void TestStaleInputNeutralises() {
+    InputApplier a;
+    InputFrame f; f.seq = 1; f.axes[size_t(Axis::RightArm)] = 1.f; f.axes[size_t(Axis::MoveForward)] = 1.f;
+    f.buttons = 1u << size_t(Action::ThrustGamepad);
+    CHECK(a.Receive(f));
+    auto first = a.Tick(16.f);
+    CHECK(first.axes[size_t(Axis::RightArm)] == 1.f && Has(first.pressed, Action::ThrustGamepad) && !a.stale());
+    InputApplier::Step stale;
+    bool noticed = false;
+    for (int i = 0; i < 40 && !noticed; ++i) {
+        stale = a.Tick(16.f);
+        noticed = a.TakeStaleNotice();
+    }
+    CHECK(noticed && a.stale() && stale.axes[size_t(Axis::RightArm)] == 0.f && stale.axes[size_t(Axis::MoveForward)] == 0.f);
+    CHECK(Has(stale.released, Action::ThrustGamepad) && !a.TakeStaleNotice());
+
+    f.seq = 2; f.axes[size_t(Axis::RightArm)] = 0.f; f.axes[size_t(Axis::MoveForward)] = 0.f; f.buttons = 0;
+    CHECK(a.Receive(f));
+    auto neutral = a.Tick(16.f);
+    CHECK(!a.stale() && neutral.axes[size_t(Axis::RightArm)] == 0.f && neutral.released.empty());
+    f.seq = 3; f.axes[size_t(Axis::RightArm)] = 0.4f; f.buttons = 1u << size_t(Action::ThrustGamepad);
+    CHECK(a.Receive(f));
+    auto fresh = a.Tick(16.f);
+    CHECK(!a.stale() && fresh.axes[size_t(Axis::RightArm)] == 0.4f && Has(fresh.pressed, Action::ThrustGamepad));
+}
+
+static void TestReplicaInput() {
+    CHECK(ReplicaLocalAction(Action::Thrust) && ReplicaLocalAction(Action::ThrustGamepad));
+    CHECK(ReplicaLocalAction(Action::ToggleCameraLock) && !ReplicaLocalAction(Action::GrabLeft));
+    CHECK(ReplicaLocalAxis(Axis::RightArm) && ReplicaLocalAxis(Axis::LeftArm));
+    CHECK(ReplicaLocalAxis(Axis::TurnGamepad) && !ReplicaLocalAxis(Axis::MoveForward) && !ReplicaLocalAxis(Axis::LeftGuard));
+    for (Axis key : {Axis::LeftGuard, Axis::RightGuard}) {
+        const size_t i = size_t(key);
+        const Action guard = key == Axis::LeftGuard ? Action::GuardLeft : Action::GuardRight;
+        int pawn = 0, next = 0;
+        InputCapture c;
+        InputApplier host;
+        c.OnReplicaAxis(key, .7f);
+        CHECK(host.Receive(c.Take(0)));
+        host.Target(&pawn);
+        CHECK(host.Tick(16).axes[i] == .7f);
+        c.OnReplicaAxis(key, 0.f);
+        for (int n = 1; n < 40; ++n) { CHECK(host.Receive(c.Take(n * 16))); host.Tick(16); }
+        CHECK(host.Tick(16).skip[i]);
+        c.OnReplicaAxis(key, .5f);
+        CHECK(c.buttons() & (1u << size_t(guard)));
+        c.Take(660);  // dropped press
+        c.OnReplicaAxis(key, 0.f);
+        const auto bytes = Encode(c.Take(676));
+        InputFrame f;
+        CHECK(Decode(bytes.data(), bytes.size(), f) && host.Receive(f));
+        auto press = host.Tick(16);
+        CHECK(!press.skip[i] && press.axes[i] == 1.f && Has(press.pressed, guard));
+        auto release = host.Tick(16);
+        CHECK(!release.skip[i] && release.axes[i] == 0.f && Has(release.released, guard));
+        c.OnReplicaAxis(key, .8f);
+        CHECK(host.Receive(c.Take(700)) && host.Tick(16).axes[i] == .8f);
+        host.Target(&next);
+        CHECK(host.Tick(16).axes[i] == 0.f);
+        CHECK(host.Receive(c.Take(716)) && host.Tick(16).axes[i] == .8f);
+    }
+}
+
+static void TestReplicaCamera() {
+    ReplicaLook aim;
+    float yaw = 0, pitch = 0;
+    for (int i = 0; i < 6; ++i) {
+        aim.OnAxis(Axis::TurnMouse, 1.f);
+        yaw += 1.f;
+        CHECK(!aim.Step(yaw, pitch, 1.f, false, 0.016f)); // native control active
+    }
+    for (int i = 0; i < 3; ++i) {
+        aim.OnAxis(Axis::TurnMouse, 2.f);
+        aim.OnAxis(Axis::LookMouse, 2.f);
+        CHECK(aim.Step(yaw, pitch, 2.f, true, 0.016f) == (i > 0));
+    }
+    CHECK(yaw == 9.f && pitch == -3.f && !aim.NeedsInput());
+    CHECK(!aim.Step(yaw, pitch, 1.f, false, 0.016f));
+    aim = {};  // menu or pawn transition
+    pitch = 84.f;
+    for (int i = 0; i < 3; ++i) {
+        aim.OnAxis(Axis::LookGamepad, 1.f);
+        CHECK(aim.Step(yaw, pitch, 1.f, true, 0.1f) == (i == 2));
+    }
+    CHECK(pitch == 85.f);
+    pitch = 40.f;
+    aim.OnAxis(Axis::LookGamepad, 1.f);
+    CHECK(!aim.Step(yaw, pitch, 1.f, false, 0.016f) && pitch == 40.f);
+}
+
 // Button edges (#251: a tap shorter than a frame or a lost frame left Key Back on and the fighter walking backwards).
 static int Count(const std::vector<Action>& v, Action a) { int n = 0; for (Action x : v) if (x == a) ++n; return n; }
 
@@ -250,7 +341,7 @@ int main() {
     TestQuietAxes();
     TestDeltaSpreadOverHostFrames();
     TestDeltaFloodBounded();
-    TestCapture(); TestApplier();
+    TestCapture(); TestApplier(); TestStaleInputNeutralises(); TestReplicaInput(); TestReplicaCamera();
     TestEdgesSubFrameTap(); TestEdgesLostFrame(); TestEdgesReorderedAndDuplicate(); TestEdgesWrapAndMaskWins(); TestInputFrameWire();
     std::printf(g_fail ? "%d FAILED\n" : "all input tests passed\n", g_fail);
     return g_fail ? 1 : 0;

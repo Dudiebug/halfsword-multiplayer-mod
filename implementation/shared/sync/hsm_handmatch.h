@@ -55,6 +55,7 @@ struct HandFacts {
     double poseSinceMs = 0;                 // local time the pose's class for this hand last changed
     bool tokenKnown = false;                // an Equip state from the owner has arrived
     uint8_t token = 0;                      // its token for this hand: 0 other, k + 1 drawn from slot k
+    bool tokenSlotEmpty = false;            // ... and that slot is empty here: Equip cannot draw from it (hands swapped, or lost since)
     bool mayBeDraw = false;                 // see Attach above
     bool holding = false;                   // the stand-in's hand holds a real weapon (not fists)
     uint32_t heldClass = 0;                 // its class hash, 0 unknown
@@ -73,9 +74,9 @@ public:
             mismatch_ = false;
         if (!f.havePose || f.poseClass == kHandUnknown) return HandAct::None;
         if (!f.holding) {
-            if (f.poseClass == kHandEmpty || !f.tokenKnown || f.token != 0) return HandAct::None;
+            if (f.poseClass == kHandEmpty || !f.tokenKnown || (f.token != 0 && !f.tokenSlotEmpty)) return HandAct::None;
             if (nowMs - f.boundMs < kStandInSettleMs) return HandAct::None;   // its own loadout is still on its way
-            const double grace = f.mayBeDraw ? kDrawGraceMs : kAttachGraceMs;
+            const double grace = f.mayBeDraw || f.token != 0 ? kDrawGraceMs : kAttachGraceMs;
             return nowMs - f.poseSinceMs >= grace ? HandAct::Attach : HandAct::None;
         }
         if (f.heldClass == 0 || f.heldClass == f.poseClass) return HandAct::None;
@@ -163,6 +164,7 @@ struct GuardedPick {
     PickWhy why = PickWhy::None;
     int inRange = 0;            // copies of the class within the radius the rule looked at (near, or far)
     double distUu = 0;          // distance of the chosen copy, or of the nearest when refused
+    int nearest = -1;           // the nearest copy, refused or not (TakeNearTie)
 };
 
 // The guarded pick (bugfix/weapon-pick-guard). The pose carries only a class hash, so with two copies of a class around
@@ -197,6 +199,7 @@ inline GuardedPick PickGuarded(const std::vector<LooseWeapon>& loose, uint32_t c
     }
     if (best < 0) return r;
     r.distUu = bestD;
+    r.nearest = best;
     if (nearCount > 0) {
         r.inRange = nearCount;
         if (nearCount > 1 && secondD - bestD < kAmbiguousMarginUu) { r.why = PickWhy::AmbiguousNear; return r; }
@@ -212,10 +215,12 @@ inline GuardedPick PickGuarded(const std::vector<LooseWeapon>& loose, uint32_t c
 // A refused pick of AmbiguousFar (no copy of the class within kAttachRadiusUu, two or more within kAttachFarRadiusUu) that
 // still holds once the pose has shown the class for kRefusedSpawnMs: the owner's weapon is not on this machine (reports
 // #4784, #4801: a forged weapon with no object id in the pose, other copies of the class lying 2-5 m away, the hand empty for
-// minutes), so the hand gets one of its own, as when no copy lies here at all. AmbiguousNear keeps waiting (the owner's
-// weapon is one of two copies lying together).
+// minutes), so the hand gets one of its own, as when no copy lies here at all; None too (every copy lies farther off). Of two
+// lying together (AmbiguousNear) the nearest is taken after kNearTieMs: they may never move apart, and the hand stayed empty.
 constexpr double kRefusedSpawnMs = 4000.0;
-inline bool SpawnAfterRefusal(PickWhy why, double poseAgeMs) { return why == PickWhy::AmbiguousFar && poseAgeMs >= kRefusedSpawnMs; }
+inline bool SpawnAfterRefusal(PickWhy why, double poseAgeMs) { return (why == PickWhy::AmbiguousFar || why == PickWhy::None) && poseAgeMs >= kRefusedSpawnMs; }
+constexpr double kNearTieMs = 1000.0;
+inline bool TakeNearTie(PickWhy why, double poseAgeMs) { return why == PickWhy::AmbiguousNear && poseAgeMs >= kNearTieMs; }
 
 // The object id the owner's pose carried for a hand's weapon (protocol rev 52, feat/weapon-prop-id), against what this
 // machine has under that id. Take: attach exactly that actor. Anything else: the guarded class pick (PickGuarded) decides,

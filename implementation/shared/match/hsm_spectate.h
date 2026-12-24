@@ -93,4 +93,56 @@ inline bool ShouldApplyView(int target, int lastTarget, uint32_t lastApplyMs, ui
     return target != lastTarget || uint32_t(nowMs - lastApplyMs) >= everyMs;
 }
 
+// The entity selected by the roster and the entity whose camera handoff actually succeeded are separate states.
+// An actor can disappear between those two steps (most often during the first frames after a death), so callers keep
+// the desired entity while invalidating the applied state and retry when a fresh actor arrives. This is deliberately
+// independent of UObject pointers and is unit-tested as the camera handoff's lifetime policy.
+class SpectateHandoff {
+public:
+    void Reset() {
+        wanted_ = applied_ = 0;
+        appliedAtMs_ = 0;
+        active_ = false;
+    }
+
+    void Want(uint8_t entity) {
+        if (wanted_ == entity) return;
+        wanted_ = entity;
+        active_ = false;
+        applied_ = 0;
+        appliedAtMs_ = 0;
+    }
+
+    uint8_t wanted() const { return wanted_; }
+    uint8_t applied() const { return applied_; }
+    bool active() const { return active_; }
+
+    // A replaced or destroyed actor invalidates the handoff even if the entity id did not change. The camera must be
+    // applied again once that entity has a valid actor.
+    void Invalidate() {
+        active_ = false;
+        applied_ = 0;
+        appliedAtMs_ = 0;
+    }
+
+    bool NeedsApply(uint8_t entity, uint32_t nowMs, uint32_t everyMs = 500) const {
+        if (!entity || entity != wanted_) return false;
+        return !active_ || applied_ != entity || uint32_t(nowMs - appliedAtMs_) >= everyMs;
+    }
+
+    void Applied(uint8_t entity, uint32_t nowMs) {
+        if (!entity) return;
+        wanted_ = entity;
+        applied_ = entity;
+        appliedAtMs_ = nowMs;
+        active_ = true;
+    }
+
+private:
+    uint8_t wanted_ = 0;
+    uint8_t applied_ = 0;
+    uint32_t appliedAtMs_ = 0;
+    bool active_ = false;
+};
+
 }  // namespace hsm

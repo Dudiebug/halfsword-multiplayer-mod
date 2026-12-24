@@ -23,6 +23,7 @@
 #include "ue/hook.h"
 #include "ue/script_hook.h"
 #include "util/hsm_names.h"
+#include "session/hsm_death_feedback.h"
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -106,6 +107,43 @@ int TrailingNumber(const std::string& s) {
     return i < s.size() ? std::atoi(s.c_str() + i) : -1;
 }
 double Clamp(double v, double lim) { return v > lim ? lim : v < -lim ? -lim : v; }
+
+// The slow-motion fields are Blueprint scalars whose reflected type is allowed to move between game lines. Keep the
+// write guarded by both the reflected type and size: a missing/new field leaves the stock value alone instead of writing
+// through a guessed layout.
+bool SetRealField(UObject* owner, const char* name, double wanted, bool& changed) {
+    FProperty* p = owner ? FindProperty(ClassOf(owner), name) : nullptr;
+    if (!p || PropertyArrayDim(p) != 1) return false;
+    uint8_t* const at = reinterpret_cast<uint8_t*>(owner) + PropertyOffset(p);
+    const std::string type = PropertyType(p);
+    if (SameNameAscii(type, "DoubleProperty") && PropertySize(p) == int32_t(sizeof(double))) {
+        double old = 0;
+        std::memcpy(&old, at, sizeof old);
+        if (!std::isfinite(old) || std::fabs(old - wanted) > 1e-6) {
+            std::memcpy(at, &wanted, sizeof wanted);
+            changed = true;
+        }
+        return true;
+    }
+    if (SameNameAscii(type, "FloatProperty") && PropertySize(p) == int32_t(sizeof(float))) {
+        const float value = float(wanted);
+        float old = 0;
+        std::memcpy(&old, at, sizeof old);
+        if (!std::isfinite(old) || std::fabs(double(old) - wanted) > 1e-5) {
+            std::memcpy(at, &value, sizeof value);
+            changed = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+UObject* ObjectFieldValue(UObject* owner, const char* name) {
+    FProperty* p = owner ? FindProperty(ClassOf(owner), name) : nullptr;
+    if (!p || PropertyArrayDim(p) != 1 || PropertySize(p) != int32_t(sizeof(UObject*))) return nullptr;
+    UObject** const at = Field<UObject*>(owner, name);
+    return at ? *at : nullptr;
+}
 
 FQuat Mul(const FQuat& a, const FQuat& b) {
     return { a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
@@ -973,8 +1011,8 @@ void Adapter::ApplyClassStats(UObject* willie, const ClassSheet& sheet, ClassTra
     UObject** const handR = Field<UObject*>(willie, "Weapon R");
     UObject** const handL = Field<UObject*>(willie, "Weapon L");
     NoteClassKick(willie, sheet.kick);
-    ApplyPiecePower(handR ? *handR : nullptr, sheet.knockback, tracks.handR);
-    ApplyPiecePower(handL ? *handL : nullptr, sheet.knockback, tracks.handL);
+    ApplyPiecePower(ObjectIn(handR), sheet.knockback, tracks.handR);
+    ApplyPiecePower(ObjectIn(handL), sheet.knockback, tracks.handL);
     UObject* const held = sheet.grappler ? HeldFighterMesh(willie) : nullptr;
     tracks.holding = held != nullptr;
     if (tracks.lightenHeld || tracks.heldMesh) LightenHeld(tracks.lightenHeld ? held : nullptr, tracks);
@@ -1224,8 +1262,7 @@ std::vector<UObject*> Adapter::StuckTargets(UObject* willie) {
     std::vector<UObject*> out;
     if (!willie) return out;
     for (const char* hand : {"Weapon R", "Weapon L"}) {
-        UObject** wp = Field<UObject*>(willie, hand);
-        UObject* weapon = wp ? *wp : nullptr;
+        UObject* weapon = ObjectIn(Field<UObject*>(willie, hand));
         if (!weapon || !StillValid(weapon, ObjectIndex(weapon))) continue;
         const auto* arr = Field<FObjArray>(weapon, "Stuck Constraints Array");
         if (!arr || !arr->data || arr->num <= 0 || arr->num > 256) continue;
@@ -1305,13 +1342,13 @@ bool Adapter::StillValid(UObject* o, int32_t index) const {
 std::vector<UObject*> Adapter::CarriedActors(UObject* willie) {
     std::vector<UObject*> carried;
     for (const char* f : {"Weapon R", "Weapon L", "Attached Bolt Quiver"})
-        if (UObject** p = Field<UObject*>(willie, f); p && *p) carried.push_back(*p);
+        if (UObject* o = ObjectIn(Field<UObject*>(willie, f))) carried.push_back(o);
     // Also the fists of a cut-off upper body and its sheathed weapons: actors of their own, constrained to the body, not
     // attached (Willie_BP.cpp:27831; build 26568321 spawns no feet). A slot variable can outlive its weapon's sheath, so a weapon
     // is taken only while its "Parent Actors" still lists this fighter.
     for (const char* f : {"Sapwned R Hand Weapon Upper Body", "Sapwned L Hand Weapon Upper Body", "Weapon Slot R 1", "Weapon Slot R 2", "Weapon Slot Back", "Weapon Slot L 1", "Weapon Slot L 2"})
-        if (UObject** p = Field<UObject*>(willie, f); p && *p)
-            if (HasWeaponParent(WeaponParents(*p), willie)) carried.push_back(*p);
+        if (UObject* o = ObjectIn(Field<UObject*>(willie, f)))
+            if (HasWeaponParent(WeaponParents(o), willie)) carried.push_back(o);
     Call att(willie, "GetAttachedActors");
     att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
     if (att.invoke())
@@ -1391,27 +1428,33 @@ void Adapter::DestroySettledHair(UObject* willie) {
 
 namespace {
 double NowMsLocal() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+constexpr int kPaintQuarantinePollTicks = 30; // retry an unknown queue twice a second after it enters quarantine
 }
 
 // HasAnyTasksQueuedUp on the fighter's VertexPaintDetectionComponent (REVERSE_ENGINEERING.md: check it before changing
-// a painted mesh). False when the component or the call is missing.
-bool Adapter::PaintTasksQueued(UObject* willie) {
+// a painted mesh). Absent means GetComponentByClass succeeded and returned no component, so there is no queue on this
+// fighter. Unknown is a failed call. Unavailable is missing reflection and cannot be treated as idle.
+hsm::PaintQueueState Adapter::PaintTasksQueued(UObject* willie) {
     if (!paintClassLooked_) {
         paintClassLooked_ = true;
         paintClass_ = FindClass("VertexPaintDetectionComponent");
         HSM_LOG("adapter: paint component class %s (fighters %s for paint tasks before they are destroyed)", paintClass_ ? "ok" : "MISSING",
-                paintClass_ ? "wait" : "do not wait");
+                paintClass_ ? "wait" : "quarantine");
     }
-    if (!paintClass_) return false;
+    if (!paintClass_) return hsm::PaintQueueState::Unavailable;
     Call get(willie, "GetComponentByClass");
     get.set<UClass*>("ComponentClass", paintClass_);
-    UObject* comp = get.valid() && get.invoke() ? get.get<UObject*>("ReturnValue") : nullptr;
-    if (!comp) return false;
+    if (!get.valid() || !get.paramPtr("ReturnValue")) return hsm::PaintQueueState::Unavailable;
+    if (!get.invoke()) return hsm::PaintQueueState::Unknown;
+    UObject* comp = get.get<UObject*>("ReturnValue");
+    if (!comp) return hsm::PaintQueueState::Absent;
     Call busy(comp, "HasAnyTasksQueuedUp");
-    return busy.valid() && busy.invoke() && busy.get<bool>("ReturnValue");
+    if (!busy.valid() || !busy.paramPtr("ReturnValue")) return hsm::PaintQueueState::Unavailable;
+    if (!busy.invoke()) return hsm::PaintQueueState::Unknown;
+    return busy.get<bool>("ReturnValue") ? hsm::PaintQueueState::Busy : hsm::PaintQueueState::Idle;
 }
 
-void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms) {
+void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms, hsm::PaintQueueState paintState) {
     int destroyed = 0;
     for (auto& [a, i] : pk.carried) {
         if (!StillValid(a, i)) continue;
@@ -1423,7 +1466,8 @@ void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms) {
         if (pk.hair) DestroySettledHair(pk.willie);   // the order the game uses: the groom, then the fighter
         DestroyActor(pk.willie);
     }
-    HSM_LOG("adapter: destroyed %s and %d carried actor(s) in %.1f ms (%s)", name.c_str(), destroyed, NowMsLocal() - t0Ms, why);
+    HSM_LOG("adapter: destroyed %s and %d carried actor(s) in %.1f ms (%s; paint queue %s)", name.c_str(), destroyed,
+            NowMsLocal() - t0Ms, why, hsm::PaintQueueStateName(paintState));
 }
 
 void Adapter::DestroyFighter(UObject* willie, int32_t index) {
@@ -1452,8 +1496,9 @@ void Adapter::DestroyFighter(UObject* willie, int32_t index) {
         pk.hair = StopHair(willie, !hairSettle_) && hairSettle_;
         pk.simOff = true;
     }
-    const bool paint = PaintTasksQueued(willie);
-    if (!hsm::ParkOnDestroy(hairSettle_, pk.hair, paint)) { FinishDestroy(pk, "now", t0); return; }
+    const hsm::PaintQueueState paint = PaintTasksQueued(willie);
+    pk.paintState = paint;
+    if (!hsm::ParkOnDestroy(hairSettle_, pk.hair, paint)) { FinishDestroy(pk, "now", t0, paint); return; }
     // The plugin's queued task would run on the freed mesh (#72), the hair's tick on the freed groom: out of sight until
     // both are done (TickDeferredDestroys).
     Call(willie, "SetActorHiddenInGame").set<bool>("bNewHidden", true).invoke();
@@ -1463,9 +1508,15 @@ void Adapter::DestroyFighter(UObject* willie, int32_t index) {
         Call(a, "SetActorHiddenInGame").set<bool>("bNewHidden", true).invoke();
         Call(a, "SetActorEnableCollision").set<bool>("bNewActorEnableCollision", false).invoke();
     }
-    pk.paintWaited = paint;
-    if (paint)   // the hair-only park is a few frames on every destroy: its line is the destroy's own ("hair settled")
+    pk.paintWaited = paint == hsm::PaintQueueState::Busy;
+    if (paint == hsm::PaintQueueState::Busy)   // the hair-only park is a few frames on every destroy: its line is the destroy's own ("hair settled")
         HSM_LOG("adapter: %s has paint tasks queued; parked out of sight until they are done (%zu carried actor(s))",
+                ObjectName(willie).c_str(), pk.carried.size());
+    else if (paint == hsm::PaintQueueState::Unknown)
+        HSM_LOG("adapter: %s paint queue is unknown; parked out of sight until an idle reading is confirmed (%zu carried actor(s))",
+                ObjectName(willie).c_str(), pk.carried.size());
+    else if (paint == hsm::PaintQueueState::Unavailable)
+        HSM_LOG("adapter: %s paint queue reflection is unavailable; parked out of sight in quarantine (%zu carried actor(s))",
                 ObjectName(willie).c_str(), pk.carried.size());
     parked_.push_back(std::move(pk));
 }
@@ -1475,7 +1526,11 @@ void Adapter::TickDeferredDestroys() {
     for (auto it = parked_.begin(); it != parked_.end();) {
         Parked& pk = *it;
         if (!StillValid(pk.willie, pk.index)) { it = parked_.erase(it); continue; }   // gone with the level
+        // Missing paint reflection cannot become a safe queue read by polling it every frame. The fighter stays hidden in
+        // quarantine, while a transient unknown result continues through ParkTick and may recover on a later read.
+        if (pk.paintQuarantined && pk.paintState == hsm::PaintQueueState::Unavailable) { ++it; continue; }
         ++pk.ticks;
+        if (pk.paintQuarantined && pk.ticks % kPaintQuarantinePollTicks != 0) { ++it; continue; }
         if (pk.hair && hsm::HairSimOffDue(pk.hideTicks, pk.simOff, pk.ticks)) {
             pk.simOff = true;
             if (!StopHair(pk.willie, false)) pk.hair = false;   // no live groom any more: nothing to wait for
@@ -1485,15 +1540,24 @@ void Adapter::TickDeferredDestroys() {
             else HSM_LOG("adapter: hair_hide_first: %s was hidden %d frames before its hair simulation went off", ObjectName(pk.willie).c_str(), pk.ticks);
         }
         const hsm::ParkStep step = hsm::ParkTick(hairSettle_, pk.hair, pk.ticks, now - pk.sinceMs, pk.hideTicks, [&] {
-            const bool queued = PaintTasksQueued(pk.willie);
-            pk.paintWaited = pk.paintWaited || queued;
-            return queued;
+            pk.paintState = PaintTasksQueued(pk.willie);
+            pk.paintWaited = pk.paintWaited || pk.paintState == hsm::PaintQueueState::Busy;
+            return pk.paintState;
         });
         if (step == hsm::ParkStep::Wait) { ++it; continue; }
+        if (step == hsm::ParkStep::Quarantine) {
+            if (!pk.paintQuarantined) {
+                pk.paintQuarantined = true;
+                HSM_LOG("adapter: %s reached a paint cleanup bound; keeping it quarantined (terminal paint queue %s)",
+                        ObjectName(pk.willie).c_str(), hsm::PaintQueueStateName(pk.paintState));
+            }
+            ++it;
+            continue;
+        }
         const char* why = step == hsm::ParkStep::TimedOut
-                              ? (pk.paintWaited ? "parked; paint tasks still queued after the wait" : "parked; destroyed after the wait")
+                              ? "parked; paint queue safe after the wait bound"
                               : pk.paintWaited ? "parked until its paint tasks were done" : "hair settled";
-        FinishDestroy(pk, why, pk.sinceMs);
+        FinishDestroy(pk, why, pk.sinceMs, pk.paintState);
         it = parked_.erase(it);
     }
 }
@@ -1803,9 +1867,8 @@ bool Adapter::TalkAt(UObject*, UObject*, double, double) { return false; }
 
 bool Adapter::PushWeapon(UObject* willie, int slot, const FVector& impulse) {
     if (!willie || slot < 0 || slot > 1) return false;
-    UObject** field = Field<UObject*>(willie, slot == 0 ? "Weapon R" : "Weapon L");
-    UObject* weapon = field ? *field : nullptr;
-    if (!weapon || !InObjectArray(weapon) || IsGarbage(weapon)) return false;   // a slot variable can hold anything
+    UObject* weapon = ObjectIn(Field<UObject*>(willie, slot == 0 ? "Weapon R" : "Weapon L"));
+    if (!weapon || IsGarbage(weapon)) return false;
     Call root(weapon, "K2_GetRootComponent");
     if (!root.invoke()) return false;
     UObject* comp = root.get<UObject*>("ReturnValue");
@@ -1886,7 +1949,7 @@ constexpr const char* kWeaponClass = "ModularWeaponBP_C";
 constexpr const char* kBodyWeaponClasses[] = {"Weapon_Fists_C"};   // Willie_BP.cpp:27831 (build 26568321 spawns no Weapon_Feet)
 constexpr const char* kArmorClass = "BP_Armor_Master_C";
 constexpr const char* kArmorStruct = "Str_Passport_Armor1";
-constexpr const char* kStockScreens[] = {"UI_DED_C", "UI_DeathDoor_C", "UI_WinScreen_C", "UI_WIN_C"};
+constexpr const char* kStockScreens[] = {"UI_DED_C", "UI_DeathDoor_C", "UI_WinScreen_C", "UI_WIN_C", "UI_FadeToLife_C"};
 // Owner sync only: these pause the game (UI_Lose, UI_GiveUp, UI_NextFIght all call SetGamePaused(true)), which stops
 // that player's stream, and offer "return to tavern / another fight". Host sync keeps its old list.
 constexpr const char* kOwnerMatchScreens[] = {"UI_Lose_C", "UI_GiveUp_C", "UI_NextFIght_C", "UI_EE_C"};   // UI_EE (build 26568321) pauses too (UI_EE.cpp:19)
@@ -2238,8 +2301,8 @@ std::string Adapter::PaintQueueCensus() {
     return out;
 }
 
-int Adapter::CareerArrayNum(const char* field) {
-    UObject* gi = GameInstance();
+int Adapter::CareerArrayNum(const char* field) { return ArrayNum(GameInstance(), field); }
+int Adapter::ArrayNum(UObject* gi, const char* field) {
     FProperty* p = gi ? FindProperty(ClassOf(gi), field) : nullptr;
     if (!p || PropertyType(p) != "ArrayProperty" || PropertySize(p) != int32_t(sizeof(ScriptArray))) return -1;
     const ScriptArray* a = reinterpret_cast<const ScriptArray*>(reinterpret_cast<const uint8_t*>(gi) + PropertyOffset(p));
@@ -2369,10 +2432,44 @@ void Adapter::SetGamePaused(bool paused) {
 }
 
 bool Adapter::ResetTimeDilation() {
+    bool changed = false;
     Call g(statics_, "GetGlobalTimeDilation");
     g.set<UObject*>("WorldContextObject", worldctx::For(world_));
-    if (!g.invoke() || g.get<float>("ReturnValue") == 1.f) return false;
-    Call(statics_, "SetGlobalTimeDilation").set<UObject*>("WorldContextObject", worldctx::For(world_)).set<float>("TimeDilation", 1.f).invoke();
+    if (g.invoke() && std::isfinite(g.get<float>("ReturnValue")) && std::fabs(g.get<float>("ReturnValue") - 1.f) > 1e-5f) {
+        if (Call(statics_, "SetGlobalTimeDilation").set<UObject*>("WorldContextObject", worldctx::For(world_)).set<float>("TimeDilation", 1.f).invoke())
+            changed = true;
+    }
+
+    // UI_DED/UI_DeathDoor/UI_Lose write GI_Settings.Time Dilation as well as the global value. Their Construct hooks are
+    // normally swallowed, but a widget already in flight can still leave this field behind. Reset it only through this
+    // session-match guard (the caller does not invoke ResetTimeDilation for solo play).
+    SetRealField(GameInstance(), "Time Dilation", 1.0, changed);
+
+    // Willie_BP's own R slow-motion timeline has a second local state. A reverse lets the stock camera post-process unwind;
+    // the scalar writes keep its global/GI values from becoming visible while that unwind runs.
+    if (UObject* willie = PlayerWillie(0)) {
+        bool slomo = false;
+        if (GetBool(willie, "Slomo Active", slomo) && slomo) {
+            SetBool(willie, "Slomo Active", false);
+            if (UObject* timeline = ObjectFieldValue(willie, "Slomo Timeline")) Call(timeline, "Reverse").invoke();
+            changed = true;
+        }
+        SetRealField(willie, "Arrow Time", 1.0, changed);
+    }
+    return changed;
+}
+
+bool Adapter::SilenceDeathAudio(UObject* willie, bool confirmedDeath) {
+    if (!willie || (!confirmedDeath && !IsDead(willie))) return false;
+    UObject* const voice = ObjectFieldValue(willie, "Voice Audio");
+    UObject* const sound = ObjectFieldValue(voice, "Sound");
+    if (!voice || !sound || !hsm::death::IsStockLoop(ObjectName(sound))) return false;
+
+    // Avoid touching a one-shot scream/death cue and avoid repeating Stop/log work on every replicated Vitals packet.
+    Call playing(voice, "IsPlaying");
+    if (!playing.invoke() || !playing.get<bool>("ReturnValue")) return false;
+    if (!Call(voice, "Stop").invoke()) return false;
+    HSM_LOG("adapter: silenced dead fighter %s stock %s loop", ObjectName(willie).c_str(), ObjectName(sound).c_str());
     return true;
 }
 
@@ -2852,8 +2949,8 @@ int Adapter::KeepQuiverFull(UObject* willie) {
     if (!cls) return -1;
     bool holds = false;
     for (const char* hand : {"Weapon R", "Weapon L"}) {
-        UObject** held = Field<UObject*>(willie, hand);
-        if (held && *held && !IsGarbage(*held) && IsA(*held, cls)) holds = true;
+        UObject* held = ObjectIn(Field<UObject*>(willie, hand));
+        if (held && !IsGarbage(held) && IsA(held, cls)) holds = true;
     }
     if (!holds) return -1;
     UObject** quiver = Field<UObject*>(willie, "Attached Bolt Quiver");
@@ -2876,8 +2973,8 @@ static UObject* HeldCrossbow(UObject* willie) {
     UClass* cls = willie ? FindClassLoose(kCrossbowClass) : nullptr;
     if (!cls) return nullptr;
     for (const char* hand : {"Weapon R", "Weapon L"}) {
-        UObject** held = Field<UObject*>(willie, hand);
-        if (held && *held && !IsGarbage(*held) && IsA(*held, cls)) return *held;
+        UObject* held = ObjectIn(Field<UObject*>(willie, hand));
+        if (held && !IsGarbage(held) && IsA(held, cls)) return held;
     }
     return nullptr;
 }
@@ -2904,9 +3001,8 @@ int Adapter::TakeCrossbow(UObject* willie) {
     if (!cls) return 0;
     int taken = 0;
     for (int h = 0; h < 2; ++h) {
-        UObject** held = Field<UObject*>(willie, h == 0 ? "Weapon R" : "Weapon L");
-        if (!held || !*held || IsGarbage(*held) || !IsA(*held, cls)) continue;
-        UObject* x = *held;
+        UObject* x = ObjectIn(Field<UObject*>(willie, h == 0 ? "Weapon R" : "Weapon L"));
+        if (!x || IsGarbage(x) || !IsA(x, cls)) continue;
         uint8_t* grip = Field<uint8_t>(willie, h == 0 ? "R_GripType_Current" : "L_GripType_Current");
         if (grip && *grip != 0) {                       // the hand lets go first, as DropHeldWeapons does
             Call c(willie, h == 0 ? "Set Up Right Hand Weapon" : "Set Up Left Hand Weapon");
@@ -2923,9 +3019,9 @@ bool Adapter::GiveCrossbow(UObject* willie, bool arm) {
     UClass* cls = willie ? FindClassLoose(kCrossbowClass) : nullptr;
     if (!cls) { HSM_LOG("crossbow: not given, the class is missing"); return false; }
     // An occupied right hand lets go first, as a fallen bot's loot does (a grip type of 0 would destroy the weapon).
-    UObject** held = Field<UObject*>(willie, "Weapon R");
+    UObject* held = ObjectIn(Field<UObject*>(willie, "Weapon R"));
     uint8_t* grip = Field<uint8_t>(willie, "R_GripType_Current");
-    if (held && *held && !IsBodyWeapon(*held) && grip && *grip != 0) {
+    if (held && !IsBodyWeapon(held) && grip && *grip != 0) {
         Call drop(willie, "Set Up Right Hand Weapon");
         drop.set<bool>("Dropped With no Damage", true);
         drop.invoke();
@@ -2974,9 +3070,9 @@ int Adapter::DropHeldWeapons(UObject* willie) {
     int dropped = 0;
     if (!willie) return 0;
     for (int h = 0; h < 2; ++h) {
-        UObject** held = Field<UObject*>(willie, h == 0 ? "Weapon R" : "Weapon L");
+        UObject* held = ObjectIn(Field<UObject*>(willie, h == 0 ? "Weapon R" : "Weapon L"));
         uint8_t* grip = Field<uint8_t>(willie, h == 0 ? "R_GripType_Current" : "L_GripType_Current");
-        if (!held || !*held || IsBodyWeapon(*held) || !grip || *grip == 0) continue;
+        if (!held || IsBodyWeapon(held) || !grip || *grip == 0) continue;
         Call c(willie, h == 0 ? "Set Up Right Hand Weapon" : "Set Up Left Hand Weapon");
         c.set<bool>(h == 0 ? "Dropped With no Damage" : "Dropped with No Damage", true);
         if (c.invoke()) ++dropped;
@@ -2984,21 +3080,12 @@ int Adapter::DropHeldWeapons(UObject* willie) {
     return dropped;
 }
 
-int Adapter::DropLoot(UObject* willie, uint32_t seed, int& weapons) {
-    weapons = 0;
-    if (!willie) return 0;
-    for (int h = 0; h < 2; ++h) {   // the hand weapon drop the prop sync uses (a grip type of 0 would destroy the weapon)
-        UObject** held = Field<UObject*>(willie, h == 0 ? "Weapon R" : "Weapon L");
-        uint8_t* grip = Field<uint8_t>(willie, h == 0 ? "R_GripType_Current" : "L_GripType_Current");
-        if (!held || !*held || IsBodyWeapon(*held) || !grip || *grip == 0) continue;
-        Call c(willie, h == 0 ? "Set Up Right Hand Weapon" : "Set Up Left Hand Weapon");
-        c.set<bool>(h == 0 ? "Dropped With no Damage" : "Dropped with No Damage", true);
-        if (c.invoke()) ++weapons;
-    }
+bool Adapter::ShedArmour(UObject* willie, uint32_t seed) {
+    if (!willie) return false;
     Call att(willie, "GetAttachedActors");
     att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", false);
     FObjArray* arr = att.invoke() ? static_cast<FObjArray*>(att.paramPtr("OutActors")) : nullptr;
-    if (!arr || arr->num <= 0 || arr->num > 256) return 0;
+    if (!arr || arr->num <= 0 || arr->num > 256) return false;
     std::vector<UObject*> worn;
     for (int32_t i = 0; i < arr->num; ++i) {
         UObject* a = arr->data[i];
@@ -3008,8 +3095,7 @@ int Adapter::DropLoot(UObject* willie, uint32_t seed, int& weapons) {
     }
     std::sort(worn.begin(), worn.end());
     UObject* mesh = MeshOf(willie);
-    int shed = 0;
-    for (size_t k : LootPicks(worn.size(), kLootArmorPieces, seed)) {
+    for (size_t k : LootPicks(worn.size(), 1, seed)) {
         UObject* piece = worn[k];
         Call t(piece, "GetTransform");
         if (!t.invoke()) continue;
@@ -3017,9 +3103,9 @@ int Adapter::DropLoot(UObject* willie, uint32_t seed, int& weapons) {
         remove.set<FTransform>("SpawnTransform", t.get<FTransform>("ReturnValue")).set<uint8_t>("Slot", *Field<uint8_t>(piece, "Armor Slot"))
             .set<UObject*>("Disable Collision With", mesh);
         ScriptHookBypass bypass;   // our own call (the Remove Armor observer still reports it)
-        if (remove.valid() && remove.invoke()) ++shed;
+        return remove.valid() && remove.invoke();
     }
-    return shed;
+    return false;
 }
 
 namespace {
@@ -3255,8 +3341,8 @@ KitTally Adapter::TintKit(UObject* willie, int team, TeamKit kit) {
         if (arr && arr->data && arr->num > 0 && arr->num <= 256) actors.assign(arr->data, arr->data + arr->num);
     }
     for (const char* hand : {"Weapon R", "Weapon L"}) {     // held weapons are attached too, but reading the field costs nothing
-        UObject** held = Field<UObject*>(willie, hand);
-        if (held && *held && std::find(actors.begin(), actors.end(), *held) == actors.end()) actors.push_back(*held);
+        UObject* held = ObjectIn(Field<UObject*>(willie, hand));
+        if (held && std::find(actors.begin(), actors.end(), held) == actors.end()) actors.push_back(held);
     }
     UObject* st = FindObject(kArmorStruct, "UserDefinedStruct");
     FProperty* colors[3] = {st ? FindPropertyPrefix(st, "FabricColor1_") : nullptr, st ? FindPropertyPrefix(st, "FabricColor2_") : nullptr,

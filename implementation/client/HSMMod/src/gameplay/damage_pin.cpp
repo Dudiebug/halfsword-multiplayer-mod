@@ -14,10 +14,10 @@ constexpr const char* kHookOwner = "damagepin";
 // GI_Settings.cpp:4-5; the slider sets them (UI_GameSettings.cpp:268, 277), Get Damage reads the cached copy (Willie_BP.cpp:4876).
 constexpr const char* kPlayer = "Player Damage Rate";
 constexpr const char* kNpc = "NPC Damage Rate";
-// Willie_BP.cpp:1235: the rate Get Damage multiplies by, cached by Apply Gameplay Settings (:10578; the game's own spelling
-// is "Damagr Rate Var", it was "Damagr Rste Var" before build 26568321) and by Damage Rate (:24377) from the Player flag, which
+// Willie_BP.cpp:1235: the rate Get Damage multiplies by, cached by Apply Gameplay Settings (:10578; its name
+// differs between the game's versions: DamageCacheField) and by Damage Rate (:24377) from the Player flag, which
 // is only computed 0.1 s after BeginPlay or set by the mod after a spawn.
-constexpr const char* kCache = "Damagr Rate Var";
+constexpr const char* kCache = DamageCacheField(kGameLine);
 constexpr uint64_t kSliderScanMs = 15000, kSweepMs = 5000;   // a full object scan: spawns refresh their own (RefreshDamageCache)
 
 struct Pin {
@@ -121,6 +121,7 @@ void LogWeightSliders() {
 void WriteCache(UObject* willie, double player, double npc) {
     double* c = Field<double>(willie, kCache);
     bool isPlayer = false;
+    if (!c) { static bool logged = false; if (!logged) { logged = true; HSM_LOG("damage: a fighter has no '%s': the Damage setting does nothing", kCache); } }
     if (!c || !GetBool(willie, "Player", isPlayer)) return;
     const double want = isPlayer ? player : npc;
     if (*c != want) *c = want;

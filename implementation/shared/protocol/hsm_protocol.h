@@ -261,11 +261,17 @@ struct FighterEntry {
 // fighter): the host's are every machine's in a session (sync audit items 10, 13; gameplay/damage_pin.cpp).
 constexpr size_t kPinnedPhysics = 4;
 constexpr const char* kPinnedPhysicsNames[kPinnedPhysics] = { "Gore Rate", "Bone Snapping", "Dead Weight Scale", "Weapon Weight Scale" };
+constexpr size_t kPinnedBoneSnapping = 1;
 constexpr size_t kPinnedDeadWeight = 2;     // the lobby's Dead weight row (MatchConfig::deadWeightPct)
 constexpr size_t kPinnedWeaponWeight = 3;   // rev 44: also every weapon's own Extra Weight Scale (it copies the setting when it spawns)
 inline constexpr std::array<float, kPinnedPhysics> kUnpinnedPhysics{ -1.f, -1.f, -1.f, -1.f };
 constexpr float kPinnedPhysicsMax = 10.f;
 inline bool ValidPinnedPhysics(float v) { return v == -1.f || (v >= 0.f && v <= kPinnedPhysicsMax); }
+// Scale the host's saved setting once. A missing game instance must stay unpinned, even at 0%.
+inline float BoneSnappingRate(float own, uint8_t pct) {
+    if (!(own >= 0.f && own <= kPinnedPhysicsMax)) return -1.f;
+    return std::min(kPinnedPhysicsMax, own * (float(std::min(pct, kBoneFragilityMaxPct)) / 100.f));
+}
 struct MatchInfo {
     uint8_t format = 0;                 // hsm::Format
     uint8_t teams = 2;                  // rev 35: the Teams format's team count, 2..4 (always 2..4 on the wire; other formats ignore it: hsm::TeamCount)

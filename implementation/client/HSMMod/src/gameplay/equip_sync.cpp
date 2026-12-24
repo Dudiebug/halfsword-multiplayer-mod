@@ -26,15 +26,16 @@ constexpr uint32_t kDrawFailLog = 3;
 constexpr const char* kFistsPrefix = "Weapon_Fists";   // an empty hand's pseudo weapon (standin_rig.cpp)
 
 // Willie_BP's members by hand (0 right, 1 left) and by slot (SheathSlots_Enum order: R 1, R 2, Back, L 1, L 2), each
-// name written out so tools/check_reflection.py sees it.
-UObject** HandField(UObject* w, int hand) { return hand == 0 ? Field<UObject*>(w, "Weapon R") : Field<UObject*>(w, "Weapon L"); }
+// name written out so tools/check_reflection.py sees it. What they return holds a live object or null (ObjectIn).
+UObject** Checked(UObject** field) { ObjectIn(field); return field; }
+UObject** HandField(UObject* w, int hand) { return Checked(hand == 0 ? Field<UObject*>(w, "Weapon R") : Field<UObject*>(w, "Weapon L")); }
 UObject** SlotField(UObject* w, int slot) {
     switch (slot) {
-        case 0: return Field<UObject*>(w, "Weapon Slot R 1");
-        case 1: return Field<UObject*>(w, "Weapon Slot R 2");
-        case 2: return Field<UObject*>(w, "Weapon Slot Back");
-        case 3: return Field<UObject*>(w, "Weapon Slot L 1");
-        case 4: return Field<UObject*>(w, "Weapon Slot L 2");
+        case 0: return Checked(Field<UObject*>(w, "Weapon Slot R 1"));
+        case 1: return Checked(Field<UObject*>(w, "Weapon Slot R 2"));
+        case 2: return Checked(Field<UObject*>(w, "Weapon Slot Back"));
+        case 3: return Checked(Field<UObject*>(w, "Weapon Slot L 1"));
+        case 4: return Checked(Field<UObject*>(w, "Weapon Slot L 2"));
         default: return nullptr;
     }
 }

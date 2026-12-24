@@ -269,8 +269,8 @@ static void TestScreens() {
 static void TestLobby() {
     const Format f = Format::HideSeek;
     CHECK(FormatName(f) == "Hide and seek" && std::string(FormatBlurb(f)) == "Seekers against hiders.");
-    CHECK(SettingsFor(Cfg()) == std::vector<LobbyRow>({LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::Damage, LobbyRow::DeadWeight,
-                                                      LobbyRow::WeaponWeight, LobbyRow::Sync}));
+    CHECK(SettingsFor(Cfg()) == std::vector<LobbyRow>({LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::Damage, LobbyRow::BoneFragility,
+                                                      LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync}));
     CHECK(!ModeAvailable(f, 2).ok && ModeAvailable(f, 3).ok && ModeAvailable(f, 20).ok && std::string(ModeAvailable(f, 2).hint) == "Needs 3 or more players");
     bool card = false, browser = false;
     for (size_t i = 0; i < kModeOrderCount; ++i) card = card || (kModeOrder[i].format == f && !kModeOrder[i].blossfechten);

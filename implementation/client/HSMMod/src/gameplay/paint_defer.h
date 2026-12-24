@@ -6,9 +6,10 @@
 // Blueprint callback instead. When another task still references the piece, the callback runs with a decoy component in
 // its result struct: it records the piece's vertex paint (Map_Add keyed by the mesh asset) and destroys the decoy as
 // always, and the real piece, already hidden, without collision and out of "Worn Armor", is destroyed here once no task
-// references it (combat/hsm_paintdefer.h) or after 3 s. Runs for every Willie the game builds, in single player too, and
-// fails open: any step that cannot be verified lets the game destroy the piece as before. Build 26568321 defers the destroy
-// itself (Armor Meshes Pending to Destroy, Willie_BP.cpp:1403/15599): there the hook is not registered at all. Game thread only.
+// references it (combat/hsm_paintdefer.h), however long that takes. A piece whose tasks cannot be read counts as referenced,
+// and one no decoy can be made for waits as well (its blood is then not carried over). Runs for every Willie the game
+// builds, in single player too. Build 26568321 defers the destroy itself (Armor Meshes Pending to Destroy,
+// Willie_BP.cpp:1403/15599): there the hook is not registered at all. Game thread only.
 #pragma once
 #include <string>
 
@@ -17,7 +18,7 @@ namespace hsm::game {
 // Hooks the callback. Needs the script VM hook (InstallScriptHook) to be up; rules resolve with each level load
 // (ue::ResolveScriptHooks). False when it could not be registered.
 bool InstallPaintDefer();
-// Every tick, in or out of a session: destroys parked pieces that are free, gone or late. Costs nothing while none is parked.
+// Every tick, in or out of a session: destroys parked pieces that are free. Costs nothing while none is parked.
 void TickPaintDefer();
 // A new level: parked pieces went with the old world.
 void PaintDeferLevelChanged();

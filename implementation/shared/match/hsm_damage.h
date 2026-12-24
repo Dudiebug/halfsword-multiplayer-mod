@@ -6,6 +6,7 @@
 // save on any change (UI_GameSettings.cpp:268, GI_Settings.cpp:1950), so the client hooks that save and writes the
 // player's own values for it (OwnBeforeSave), and puts them back when the session is over.
 #pragma once
+#include "session/hsm_game_line.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -14,6 +15,9 @@
 #include <string>
 
 namespace hsm {
+
+// Willie_BP's cached rate, which Get Damage multiplies by: the game's own spelling, and it changed with 0.7.
+constexpr const char* DamageCacheField(GameLine l) { return l == GameLine::V0615 ? "Damagr Rste Var" : "Damagr Rate Var"; }
 
 // The host's Player Damage Rate as a percent of the rate (1.0 = 100). kDamageStock: every machine uses the game's own
 // stock rate (its GI_Settings class default), whatever that is.

@@ -49,7 +49,8 @@ int main() {
 
     // The row: every lobby fight but Progression, in COMBAT after Weapon weight; a member reads it greyed.
     CHECK(SectionOf(LobbyRow::Bite) == LobbySection::Combat);
-    CHECK(size_t(LobbyRow::WeaponWeight) + 1 == size_t(LobbyRow::Bite) && size_t(LobbyRow::Bite) < size_t(LobbyRow::Sync));
+    CHECK(size_t(LobbyRow::WeaponWeight) + 1 == size_t(LobbyRow::VanillaGrabbing) && size_t(LobbyRow::VanillaGrabbing) + 1 == size_t(LobbyRow::Bite) &&
+          size_t(LobbyRow::Bite) < size_t(LobbyRow::Sync));
     CHECK(lobby_detail::RowKindOf(LobbyRow::Bite) == RowKind::Toggle);
     {
         LobbyLocal l = Lobby();

@@ -90,6 +90,30 @@ static void TestWrap() {
     CHECK(Is(one.Next(), 2) && Is(one.Prev(), 2));
 }
 
+static void TestHandoff() {
+    SpectateHandoff h;
+    CHECK(!h.active() && !h.NeedsApply(2, 1000));             // no roster target yet
+
+    h.Want(2);                                               // death picks a fighter before its actor is ready
+    CHECK(h.wanted() == 2 && !h.active() && h.NeedsApply(2, 1000));
+    CHECK(!h.NeedsApply(3, 1000));
+
+    h.Applied(2, 1000);
+    CHECK(h.active() && h.applied() == 2);
+    CHECK(!h.NeedsApply(2, 1499));
+    CHECK(h.NeedsApply(2, 1500));                            // periodic re-assertion after the 500 ms interval
+
+    h.Invalidate();                                          // actor was destroyed/replaced without changing entity id
+    CHECK(!h.active() && h.wanted() == 2 && h.NeedsApply(2, 1501));
+    h.Applied(2, 1501);
+
+    h.Want(3);                                               // a live target change must not reuse the old handoff
+    CHECK(h.wanted() == 3 && !h.active() && h.NeedsApply(3, 1501));
+    CHECK(!h.NeedsApply(2, 1501));
+    h.Want(0);                                               // no live target: do not apply a null view
+    CHECK(!h.active() && !h.NeedsApply(3, 1501));
+}
+
 int main() {
     TestEmpty();
     TestOnlyMe();
@@ -97,6 +121,7 @@ int main() {
     TestTargetStaysWhileAlive();
     TestTeamPreference();
     TestWrap();
+    TestHandoff();
     std::printf(g_fail ? "%d FAILED\n" : "all spectate tests passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

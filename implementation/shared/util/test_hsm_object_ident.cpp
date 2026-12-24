@@ -3,6 +3,7 @@
 // cost table that must never name a freed function.
 #include "util/hsm_object_ident.h"
 #include <cstdio>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
@@ -57,6 +58,38 @@ struct FakeObjects {
     }
 };
 
+// A fighter's weapon variable: empty, a live weapon, one the engine freed (its slot empty, or given to the next object), and
+// values another mod wrote there. The engine's check reads the object's memory, so it must not be asked about a non-address.
+static void TestStateOfRef() {
+    static const uint64_t memory[2] = {};
+    const void* const sword = &memory[0];
+    const void* const axe = &memory[1];
+    FakeObjects objects;
+    const int32_t slot = objects.Add(sword, 7);
+    int asked = 0;
+    auto isLive = [&](const void* o) { ++asked; return objects.SlotHolds(slot) == o; };
+    CHECK(StateOfRef(nullptr, isLive) == RefState::Empty && asked == 0);
+    CHECK(StateOfRef(sword, isLive) == RefState::Live && asked == 1);
+    objects.slot[0] = nullptr;                                     // garbage collected
+    CHECK(StateOfRef(sword, isLive) == RefState::Junk);
+    objects.slot[0] = axe;                                         // and its slot given to another weapon
+    CHECK(StateOfRef(sword, isLive) == RefState::Junk);
+    CHECK(StateOfRef(axe, isLive) == RefState::Live);
+
+    asked = 0;
+    auto at = [](uint64_t v) { return reinterpret_cast<const void*>(uintptr_t(v)); };
+    const double health = 100.0;
+    uint64_t bits = 0;
+    std::memcpy(&bits, &health, sizeof bits);
+    CHECK(bits == 0x4059000000000000ull);                          // RCX in both crash reports (#5504, #5651)
+    CHECK(StateOfRef(at(bits), isLive) == RefState::Junk);
+    for (uint64_t v : {0x3FF0000000000000ull /* 1.0 */, 0xBFF0000000000000ull /* -1.0 */, 0x42C8000042C80000ull /* two floats */,
+                       0x1ull, 0x10000ull, 0xFFFFFFFFFFFFFFFFull})
+        CHECK(StateOfRef(at(v), isLive) == RefState::Junk);
+    CHECK(asked == 0);
+    CHECK(StateOfRef(at(0x42C80000ull), isLive) == RefState::Junk && asked == 1);   // one float could be an address: looked up
+}
+
 static void TestCacheEntryCurrent() {
     FakeObjects o;
     int a = 0, b = 0;
@@ -102,6 +135,7 @@ static void TestReportDue() {
 
 int main() {
     TestPlausibleAddress();
+    TestStateOfRef();
     TestCacheEntryCurrent();
     TestReportDue();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }

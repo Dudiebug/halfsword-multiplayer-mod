@@ -161,6 +161,9 @@ static void TestContest() {
     CHECK(step(0, 1, 3, 1).step == ContestStep::Won && step(0, 5, 3, 1).step == ContestStep::Won);
     // a round lost loses the contest, whichever round it was; the count stays
     for (int rw : {0, 3, 6}) {
+        const ContestAfter hell = ContestAfterFight(true, rw, 7, kHellGameMode, kTourneyCombatMode, 5);   // the Abyss: a win, no round counted
+        CHECK(hell.step == ContestStep::Won && hell.roundsWonAfter == rw && hell.timeStep && !hell.tourneyFinal);
+        CHECK(ContestAfterFight(false, rw, 7, kHellGameMode, kTourneyCombatMode, 5).step == ContestStep::Lost);
         const ContestAfter a = ContestAfterFight(false, rw, 7, kArenaGameMode, kTourneyCombatMode, 5);
         CHECK(a.step == ContestStep::Lost && a.roundsWonAfter == rw && a.timeStep && !a.tourneyFinal);
     }
@@ -188,6 +191,20 @@ static void TestOutAndResults() {
     l.Note(12, true); l.Clear(); CHECK(!l.Out(12));
     CHECK(CoopResultsMs(true, true) == kCoopClaimFallbackMs && CoopResultsMs(true, false) == kCoopResultsMs);
     CHECK(CoopResultsMs(false, true) == kCoopResultsMs && CoopResultsMs(false, false) == kCoopResultsMs);
+}
+
+// One life follows a Steam identity over a reused entity slot; without an identity, the entity is the only safe
+// fallback and a replacement player on that slot must not inherit the old player's elimination.
+static void TestProgressionEliminations() {
+    ProgressionEliminations out;
+    CHECK(!out.Contains(77, 1) && out.size() == 0);
+    CHECK(out.Mark(77, 1) && out.Contains(77, 1));
+    CHECK(!out.Mark(77, 4) && out.Contains(77, 4));       // reconnect on another entity
+    CHECK(!out.Contains(88, 4));                         // a new identity on the reused slot
+    CHECK(out.Mark(0, 3) && out.Contains(0, 3));
+    CHECK(!out.Mark(0, 3) && !out.Contains(0, 4));        // direct-IP fallback is tied to the entity
+    out.Clear();
+    CHECK(out.size() == 0 && !out.Contains(77, 1) && !out.Contains(0, 3));
 }
 
 static void TestOnce() {
@@ -240,6 +257,7 @@ int main() {
     TestWire();
     TestContest();
     TestOutAndResults();
+    TestProgressionEliminations();
     TestOnce();
     TestOutcomeAtRematch();
     if (g_fail) { std::printf("test_hsm_career: %d failure(s)\n", g_fail); return 1; }

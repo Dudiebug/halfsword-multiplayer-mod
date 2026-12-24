@@ -103,6 +103,7 @@ void ObjectSync::StepLevelWeapons() {
             m.cls = path; m.item = std::move(item);
             m.x = float(w.at.x); m.y = float(w.at.y); m.z = float(w.at.z);
             m.pitch = float(w.rot.pitch); m.yaw = float(w.rot.yaw); m.roll = float(w.rot.roll);
+            levelWeapons_[lwExport_].cls = m.cls; levelWeapons_[lwExport_].item = m.item;
             lwOut_.push_back(std::move(m));
             ++lwExport_; lwTries_ = 0;
         }
@@ -142,6 +143,7 @@ void ObjectSync::StepLevelWeapons() {
         if (ok) {
             LevelWeapon lw;
             lw.actor = a; lw.index = ObjectIndex(a); lw.classHash = ClassHashOf(a); lw.at = at; lw.rot = rot;
+            lw.cls = m.cls; lw.item = m.item;
             lwSpawned_.push_back(lw);
             if (i < kLogWeapons) HSM_LOG("level weapons: #%zu %s (%zu bytes of passport) at (%.0f,%.0f,%.0f)", i, Leaf(m.cls).c_str(), m.item.size(), m.x, m.y, m.z);
         }

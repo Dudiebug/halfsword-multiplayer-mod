@@ -506,14 +506,14 @@ void Severs::DestroyBoxes(const Rebuilt& a) {
 
 // ---------------------------------------------------------------- the victim's owner
 
-void Severs::Replay(const SeverClaim& c, double nowMs) {
+void Severs::Replay(const SeverClaim& c, double nowMs, double arrivalMs) {
     if (!active_) return;
     if (!dedupe_.Accept(c.attacker, c.claimId)) {
         ++n_.dupes;
         return;
     }
     int64_t ownerNow = 0;
-    if (standIns_->OwnerClockNow(c.attacker, nowMs, ownerNow) && !combat::ClaimFresh(ownerNow - int64_t(c.attackerTsMs))) {
+    if (standIns_->OwnerClockNow(c.attacker, arrivalMs, ownerNow) && !combat::ClaimFresh(ownerNow - int64_t(c.attackerTsMs))) {
         ++n_.stale;
         if (n_.stale <= 5)
             HSM_LOG("severs: dropped #%u from e%u: %lld ms old", c.claimId, c.attacker,
@@ -976,8 +976,7 @@ UObject* Severs::FighterActor(uint8_t entity) const {
 
 UObject* Severs::WeaponOf(UObject* fighter, StrikeSource source) const {
     if (!fighter || source == StrikeSource::Body) return nullptr;
-    UObject** w = Field<UObject*>(fighter, source == StrikeSource::WeaponLeft ? "Weapon L" : "Weapon R");
-    return w ? *w : nullptr;
+    return ObjectIn(Field<UObject*>(fighter, source == StrikeSource::WeaponLeft ? "Weapon L" : "Weapon R"));
 }
 
 // The named primitive component of entity's weapon in that hand, else the weapon's root when it is a primitive.

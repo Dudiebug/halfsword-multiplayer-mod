@@ -8,6 +8,12 @@ static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
 
 int main() {
+    CHECK(AddedScaleEntries<int>({1, 2}, {2, 3}) == std::vector<int>{3});
+    CHECK(AddedScaleEntries<int>({1, 2, 3}, {4, 2}) == std::vector<int>{4});
+    CHECK(AddedScaleEntries<int>({1, 2}, {2, 1}).empty());
+    CHECK(AddedScaleEntries<int>({1, 2}, {2}).empty());
+    CHECK(CoopExtrasAffordable(1, 5, 0, INT32_MAX, 10) == 0);
+    CHECK(CoopExtrasAffordable(1, 5, INT32_MAX, INT32_MAX, 10) == 1);
     // One player, or the row off: the stock fight.
     CHECK(CoopFoesFor(true, kDuelCombatMode, 1, 1) == 1);
     CHECK(CoopFoesFor(false, kDuelCombatMode, 1, 4) == 1);
@@ -58,6 +64,13 @@ int main() {
     CHECK(CoopExtrasAffordable(1, 2, 0, 3, 1) == 0);
     CHECK(CoopExtrasAffordable(2, 4, 2, 3, 1) == 2);                           // the last round: nothing to keep
     CHECK(CoopExtrasAffordable(0, 9, 0, 1, 1) == 0 && CoopExtrasAffordable(2, 0, 0, 1, 1) == 0 && CoopExtrasAffordable(2, -1, 0, 1, 1) == 0);
+
+    // The host's feedback distinguishes an empty reserve, later-round reservations and an unreadable field.
+    CHECK(CoopExtrasStatusOf(0, 0, 0, 1, 1) == CoopExtrasStatus::NoneNeeded);
+    CHECK(CoopExtrasStatusOf(2, 3, -1, -1, 1) == CoopExtrasStatus::Available);
+    CHECK(CoopExtrasStatusOf(2, 0, 0, 1, 1) == CoopExtrasStatus::NoReserve);
+    CHECK(CoopExtrasStatusOf(2, 2, 0, 3, 1) == CoopExtrasStatus::ReservedForLaterRounds);
+    CHECK(CoopExtrasStatusOf(2, -1, 0, 1, 1) == CoopExtrasStatus::Unreadable);
 
     // The vote's name.
     CHECK(CoopFightName("Muddy Duel", true, 2) == "Muddy Doubles");

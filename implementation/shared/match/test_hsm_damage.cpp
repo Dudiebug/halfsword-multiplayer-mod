@@ -83,6 +83,7 @@ static void TestOwnBeforeSave() {
 }
 
 int main() {
+    CHECK(std::string(DamageCacheField(GameLine::V0615)) == "Damagr Rste Var" && std::string(DamageCacheField(GameLine::V07)) == "Damagr Rate Var");
     TestRangeFromSlider();
     TestStepStopsAtStock();
     TestSliderSelectionAndClientClamp();

@@ -19,7 +19,6 @@ namespace {
 constexpr const char* kOwner = "paintdefer";
 constexpr const char* kCallback = "BndEvt__Willie_BP_BPC_RuntimeVertexPaintAndDetectionComponent_K2Node_ComponentBoundEvent_0_VertexColorGetAllVertexColorsOnly__DelegateSignature";
 constexpr uint32_t kLogFirst = 40;       // deferrals and releases logged in full (test evidence), then every 25th
-constexpr int kMaxFailures = 3;          // decoy / lookup failures before the feature stays off for the run
 
 struct FObjArray { UObject** data = nullptr; int32_t num = 0, max = 0; };   // TArray<UObject*> as the engine lays it out
 
@@ -37,9 +36,7 @@ struct ResultLayout {
 
 struct State {
     bool installed = false;
-    bool off = false;                    // too many failures, or the game defers the destroy itself: the game destroys pieces as before
     bool native = false;                 // build 26568321+: Willie_BP_C has Armor Meshes Pending to Destroy; the hook is not needed
-    int failures = 0;
     ResultLayout layout;
     UClass* skeletalClass = nullptr;
     combat::PaintDefer queue;
@@ -48,7 +45,7 @@ struct State {
     struct Borrow { UObject** slot = nullptr; UObject* original = nullptr; };
     std::vector<Borrow> borrowed;
     struct Counters {
-        uint64_t seen = 0, notSwap = 0, notBusy = 0, deferred = 0, released = 0, timedOut = 0, gone = 0, refused = 0, failed = 0;
+        uint64_t seen = 0, notSwap = 0, notBusy = 0, deferred = 0, again = 0, released = 0, stuck = 0, gone = 0, noRecord = 0;
         double waitedMs = 0, maxWaitMs = 0;
     } n, reported;
     uint32_t logged = 0;
@@ -160,24 +157,15 @@ bool GameDefersNatively(UClass* willie) {
 void GoNative(const char* how) {
     if (g.native) return;
     g.native = true;
-    g.off = true;
     HSM_LOG("paintdefer: not needed in this build (%s): the game defers swapped-out armour itself (Armor Meshes Pending to Destroy); this guard stays off", how);
 }
 
-void Fail(const char* why) {
-    ++g.n.failed;
-    HSM_LOG("paintdefer: %s; the piece is destroyed as before (failure %d of %d)", why, g.failures + 1, kMaxFailures);
-    if (++g.failures >= kMaxFailures && !g.off) {
-        g.off = true;
-        HSM_LOG("paintdefer: off for this run after %d failures; the game destroys swapped-out armour as before", g.failures);
-    }
-}
-
-// Pre-hook on the Blueprint callback of a GetAllVertexColorsOnly task. Never blocks it.
+// Pre-hook on the Blueprint callback of a GetAllVertexColorsOnly task. True keeps the callback from running, so nothing
+// destroys the piece now: for one that is parked already, and for one no decoy could be made for.
 bool OnCallback(ScriptCall& c) {
     ++g.n.seen;
     g.borrowed.clear();   // a stale entry (the post-hook never ran) must not be written back
-    if (g.off) return false;
+    if (g.native) return false;
     UObject* owner = c.self();
     if (owner && GameDefersNatively(ClassOf(owner))) { GoNative("seen at the first callback"); return false; }   // the class was not loaded at install
     // The callback destroys the piece only while the armour swap runs (:8009); otherwise it keeps dismember paint.
@@ -191,27 +179,25 @@ bool OnCallback(ScriptCall& c) {
     if (!piece || IsGarbage(piece) || !paint || IsGarbage(paint)) return false;
     Call dying(piece, "IsBeingDestroyed");
     if (!dying.valid() || !dying.invoke() || dying.get<bool>("ReturnValue")) return false;   // the callback returns early itself
-    const int busy = TasksReference(paint, piece);
-    if (busy < 0) { Fail("cannot read the paint component's task list"); return false; }
-    if (busy == 0) { ++g.n.notBusy; return false; }
     const int32_t index = ObjectIndex(piece);
     const uint64_t key = uint64_t(uint32_t(index));
-    if (g.parked.count(key)) return false;
-    if (g.queue.Size() >= combat::kPaintDeferMax) {
-        ++g.n.refused;
-        HSM_LOG("paintdefer: %zu pieces already waiting; %s is destroyed as before", g.queue.Size(), ObjectName(piece).c_str());
-        return false;
-    }
+    // A second task's callback on a parked piece: its paint was recorded and it left the armour list the first time.
+    if (auto it = g.parked.find(key); it != g.parked.end() && it->second.comp == piece) { ++g.n.again; return true; }
+    if (TasksReference(paint, piece) == 0) { ++g.n.notBusy; return false; }   // a list that cannot be read counts as busy
     Call assetGet(piece, "GetSkeletalMeshAsset");
     UObject* asset = assetGet.valid() && assetGet.invoke() ? assetGet.get<UObject*>("ReturnValue") : nullptr;
     if (!asset) return false;   // not a skeletal piece: nothing to key the paint record by; the game's path is unchanged
+    // The real piece leaves the armour list and the scene; the callback records its paint on the decoy and destroys that.
     UObject* decoy = MakeDecoy(owner, asset);
-    if (!decoy) { Fail("could not make the stand-in component"); return false; }
-    // Committed. The real piece leaves the armour list and the scene; the callback sees the decoy.
     const bool listed = RemoveFromWornArmor(owner, piece);
     Hide(piece);
-    *meshSlot = decoy;
-    g.borrowed.push_back({meshSlot, piece});
+    if (decoy) {
+        *meshSlot = decoy;
+        g.borrowed.push_back({meshSlot, piece});
+    } else if (g.n.noRecord++ < kLogFirst) {
+        HSM_LOG("paintdefer: could not make the stand-in component for %s; it waits all the same, its blood is not carried over",
+                ObjectName(piece).c_str());
+    }
     const double now = SteadyNowMs();
     g.queue.Add(key, now);
     Parked p;
@@ -223,7 +209,7 @@ bool OnCallback(ScriptCall& c) {
     if (LogThis())
         HSM_LOG("paintdefer: %s on %s still has paint tasks; destroy deferred (%zu waiting%s)", ObjectName(piece).c_str(),
                 ObjectName(owner).c_str(), g.queue.Size(), listed ? "" : ", was not in Worn Armor");
-    return false;
+    return !decoy;
 }
 
 void OnCallbackDone(ScriptCall&) {
@@ -264,11 +250,16 @@ void TickPaintDefer() {
         if (it == g.parked.end()) return false;
         const Parked& p = it->second;
         if (!Live(p.paint, p.paintIndex)) return false;   // no paint component: nothing can be reading
-        return TasksReference(p.paint, p.comp) != 0;      // unknown counts as busy until the time limit
+        return TasksReference(p.paint, p.comp) != 0;      // unknown counts as busy
     }, due);
     for (const combat::PaintRelease& r : due) {
         auto it = g.parked.find(r.key);
         if (it == g.parked.end()) continue;
+        if (r.stuck) {
+            if (g.n.stuck++ < kLogFirst)
+                HSM_LOG("paintdefer: a paint task still lists %s after %.0f ms; it stays out of sight until none does", ObjectName(it->second.comp).c_str(), r.waitedMs);
+            continue;
+        }
         const Parked p = it->second;
         g.parked.erase(it);
         if (Live(p.comp, p.compIndex)) {
@@ -277,11 +268,9 @@ void TickPaintDefer() {
             if (kill.valid()) kill.invoke();
         }
         ++g.n.released;
-        if (r.timedOut) ++g.n.timedOut;
         g.n.waitedMs += r.waitedMs;
         if (r.waitedMs > g.n.maxWaitMs) g.n.maxWaitMs = r.waitedMs;
-        if (LogThis())
-            HSM_LOG("paintdefer: piece destroyed after %.0f ms (%s)", r.waitedMs, r.timedOut ? "time limit, tasks still listed it" : "no task references it");
+        if (LogThis()) HSM_LOG("paintdefer: piece destroyed after %.0f ms (no task references it)", r.waitedMs);
     }
 }
 
@@ -297,18 +286,18 @@ void PaintDeferLevelChanged() {
 
 std::string PaintDeferHealthLine() {
     const State::Counters d{g.n.seen - g.reported.seen, g.n.notSwap - g.reported.notSwap, g.n.notBusy - g.reported.notBusy,
-                            g.n.deferred - g.reported.deferred, g.n.released - g.reported.released,
-                            g.n.timedOut - g.reported.timedOut, g.n.gone - g.reported.gone, g.n.refused - g.reported.refused,
-                            g.n.failed - g.reported.failed, g.n.waitedMs - g.reported.waitedMs, g.n.maxWaitMs};
+                            g.n.deferred - g.reported.deferred, g.n.again - g.reported.again, g.n.released - g.reported.released,
+                            g.n.stuck - g.reported.stuck, g.n.gone - g.reported.gone, g.n.noRecord - g.reported.noRecord,
+                            g.n.waitedMs - g.reported.waitedMs, g.n.maxWaitMs};
     g.reported = g.n;
     g.reported.maxWaitMs = 0;
     g.n.maxWaitMs = 0;
     if (!d.seen) return {};
-    char b[256];
-    std::snprintf(b, sizeof b, "paintdefer: %llu callbacks (%llu outside a swap, %llu with no task on the piece), %llu deferred, %llu released (%llu by the time limit, avg %.0f ms, max %.0f ms), %llu gone, %llu refused, %llu failed, %zu waiting",
-                  (unsigned long long)d.seen, (unsigned long long)d.notSwap, (unsigned long long)d.notBusy, (unsigned long long)d.deferred,
-                  (unsigned long long)d.released, (unsigned long long)d.timedOut, d.released ? d.waitedMs / double(d.released) : 0.0, d.maxWaitMs,
-                  (unsigned long long)d.gone, (unsigned long long)d.refused, (unsigned long long)d.failed, g.queue.Size());
+    char b[320];
+    std::snprintf(b, sizeof b, "paintdefer: %llu callbacks (%llu outside a swap, %llu with no task on the piece, %llu on a waiting piece), %llu deferred (%llu without a stand-in), %llu released (avg %.0f ms, max %.0f ms), %llu gone, %llu stuck, %zu waiting",
+                  (unsigned long long)d.seen, (unsigned long long)d.notSwap, (unsigned long long)d.notBusy, (unsigned long long)d.again,
+                  (unsigned long long)d.deferred, (unsigned long long)d.noRecord, (unsigned long long)d.released,
+                  d.released ? d.waitedMs / double(d.released) : 0.0, d.maxWaitMs, (unsigned long long)d.gone, (unsigned long long)d.stuck, g.queue.Size());
     return b;
 }
 

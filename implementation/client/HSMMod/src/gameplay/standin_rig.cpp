@@ -96,6 +96,7 @@ constexpr uint8_t kIgnore = 0;                // ECollisionResponse::ECR_Ignore
 constexpr uint8_t kNoCollision = 0;           // ECollisionEnabled::NoCollision
 constexpr uint8_t kLocked = 2;                 // ELinearConstraintMotion::LCM_Locked, EAngularConstraintMotion::ACM_Locked
 bool g_gripLock = true;                        // standin_grip (SetStandInGripLock)
+double g_armLimits = 25.0;                     // standin_arm_limits (SetStandInArmLimits)
 bool g_partsOff = false;                       // standin_parts_off (SetStandInPartsOff)
 bool g_twoHandPose = true;                     // standin_two_hand_pose (receiver only)
 bool g_twoHandLock = true;                     // standin_two_hand_lock (receiver only)
@@ -403,7 +404,7 @@ bool FighterRig::InSlot(const UObject* actor) const {
 }
 
 UObject* FighterRig::FieldAt(int32_t offset) const {
-    return offset >= 0 ? *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(willie_) + offset) : nullptr;
+    return offset >= 0 ? ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(willie_) + offset)) : nullptr;
 }
 
 void FighterRig::RefreshWeapon(int w) {
@@ -977,6 +978,37 @@ void FighterRig::Drive(const sync::FighterCommand& cmd) {
     }
     for (int w = 0; w < sync::kPoseWeapons; ++w)   // gravity is off: a loose, undriven weapon would drift
         if (weapons_[w].read && !weapons_[w].driven && !Pinned(w) && GripLoose(w)) HoldStill(weapons_[w]);
+}
+
+uint32_t FighterRig::RecoverArmsAfterPoseGap(const sync::PoseFrame& target, const sync::FighterNow& now, bool cut, bool stale,
+                                             double extrapolatedMs, uint32_t heldBones, double nowMs, double dtS) {
+    if (!StillValid()) {
+        poseRecovery_.Reset();
+        return 0;
+    }
+    const uint32_t blocked = sync::PoseRecoveryBlockedArmBones(heldBones, pinned_, HasTwoHandPose());
+    const uint32_t bad = !stale && poseRecovery_.NeedsMeasurement(cut, extrapolatedMs) ? sync::PoseRecoveryErrorBones(now, target) : 0;
+    const sync::PoseRecoveryDecision decision = poseRecovery_.Observe(nowMs, cut, stale, extrapolatedMs, bad, blocked);
+    if (!decision.Resync()) return 0;
+
+    const sync::ServoParams params;
+    const double h = sync::ClampDt(dtS, params);
+    uint32_t recovered = 0;
+    for (int i = 0; i < sync::kPoseBones; ++i) {
+        if (!(decision.bones & (uint32_t{1} << i)) || !sync::kPoseHasBody[size_t(i)] || !now.valid[size_t(i)]) continue;
+        const sync::BodyTarget tg = sync::TargetOf(target.bones[size_t(i)]);
+        const sync::ServoCommand command = sync::ArmCatchUp(now.bones[size_t(i)], tg, h);
+        setLin_.put(0, ToF(command.vel)).put(1, false).put(2, bones_[size_t(i)]);
+        setLin_.invoke(mesh_);
+        setAng_.put(0, ToF(command.angVelDeg)).put(1, false).put(2, bones_[size_t(i)]);
+        setAng_.invoke(mesh_);
+        recovered |= uint32_t{1} << i;
+    }
+    if (recovered && decision.began) {
+        HSM_LOG("rig: %s: pose-gap arm recovery bones 0x%08x (error 80uu/35deg, held 150ms)",
+                ObjectName(willie_).c_str(), recovered);
+    }
+    return recovered;
 }
 
 void FighterRig::Nudge(const sync::Reconciler::Nudge& n) {
@@ -1919,6 +1951,50 @@ void FighterRig::SetChainPolicy(UObject* chain) {
     Call(chain, "SetCollisionResponseToChannel").set<uint8_t>("Channel", kPhysicsBody).set<uint8_t>("NewResponse", kIgnore).invoke();
 }
 
+// sync/hsm_joint_limits.h. The accessor is the game's own way to a joint, as StandInGore::Dislocate uses it.
+void FighterRig::OpenArmLimits(bool open) {
+    static constexpr const char* kArmBones[8] = {"clavicle_r", "upperarm_r", "lowerarm_r", "hand_r", "clavicle_l", "upperarm_l", "lowerarm_l", "hand_l"};
+    if (open && !(g_armLimits > 0)) return;
+    UObject* lib = nullptr;
+    if (UClass* c = FindClass("ConstraintInstanceBlueprintLibrary")) lib = DefaultObject(c);
+    if (!lib) return;
+    int opened = 0;
+    for (size_t j = 0; j < armLimits_.size(); ++j) {
+        if (!open && !armLimits_[j].Have()) continue;
+        Call get(mesh_, "GetConstraintsFromBody");
+        FProperty* list = get.valid() ? FindProperty(get.function(), "OutConstraints") : nullptr;
+        if (!list) return;
+        get.setName("BodyName", MakeName(kArmBones[j])).set<bool>("bParentConstraints", true).set<bool>("bChildConstraints", false)
+            .set<bool>("bIncludesTerminated", false);
+        if (!get.invoke()) return;
+        void* out = get.paramPtr("OutConstraints");
+        const FByteArray* arr = static_cast<const FByteArray*>(out);
+        if (arr->data && arr->num == 1) {   // the joint to its parent; anything else is not the arm this knows
+            Call read(lib, "GetAngularLimits");
+            read.setFrom("Accessor", arr->data);
+            if (read.valid() && read.invoke()) {
+                static constexpr const char* kMotion[3] = {"Swing1MotionType", "Swing2MotionType", "TwistMotionType"};
+                static constexpr const char* kAngle[3] = {"Swing1LimitAngle", "Swing2LimitAngle", "TwistLimitAngle"};
+                sync::JointLimits now, want;
+                for (size_t i = 0; i < 3; ++i) { now.motion[i] = read.get<uint8_t>(kMotion[i]); now.angle[i] = read.get<float>(kAngle[i]); }
+                bool write = true;
+                if (open) write = armLimits_[j].Plan(now, g_armLimits, want);
+                else want = armLimits_[j].Base();
+                if (write) {
+                    Call set(lib, "SetAngularLimits");
+                    set.setFrom("Accessor", arr->data);
+                    for (size_t i = 0; i < 3; ++i) set.set<uint8_t>(kMotion[i], want.motion[i]).setReal(kAngle[i], want.angle[i]);
+                    opened += set.valid() && set.invoke();
+                }
+            }
+        }
+        ClearPropertyValue(list, out);
+    }
+    if (!open) armLimits_ = {};
+    static int logged = 0;
+    if (opened && logged < 20) { ++logged; HSM_LOG("rig: %s: %d arm joints %s", ObjectName(willie_).c_str(), opened, open ? "opened past the game's own limits" : "back on the game's own limits"); }
+}
+
 void FighterRig::NeutraliseFull() {
     // Joint motors and physical animation: the physics asset's own drives pull the stand-in towards its animation
     // pose (HSMP measured 97 -> 9 deg head error with the motors zeroed). Every value is zero, so the float/double
@@ -1930,6 +2006,7 @@ void FighterRig::NeutraliseFull() {
     if (FObjArray* arr = Field<FObjArray>(willie_, "Phys Anim Array"); arr && arr->num > 0 && arr->num <= 64)
         for (int32_t i = 0; i < arr->num; ++i)
             if (arr->data[i]) Call(arr->data[i], "SetStrengthMultiplyer").set<float>("InStrengthMultiplyer", 0.f).invoke();
+    OpenArmLimits(true);
     // The BP's own physics handles (get-up, body pulls) let go.
     for (const char* f : kHandles) {
         UObject* h = ObjField(willie_, f);
@@ -1957,6 +2034,10 @@ void FighterRig::NeutraliseFull() {
         };
         Call root(willie_, "K2_GetRootComponent");
         enabled(root.invoke() ? root.get<UObject*>("ReturnValue") : nullptr, savedCapsule_);
+        if (UObject* core = ObjField(willie_, "BoneCore")) {
+            enabled(core, savedCore_);
+            HSM_LOG("rig: %s: BoneCore collision was %u, off now", ObjectName(willie_).c_str(), unsigned(savedCore_));
+        }
         for (size_t i = 0; i < std::size(kHiddenParts); ++i) enabled(ObjField(willie_, kHiddenParts[i]), savedHidden_[i]);
         if (UObject* box = ObjField(willie_, "Box1")) {
             Call g(box, "GetCollisionResponseToChannel");
@@ -1979,6 +2060,7 @@ void FighterRig::NeutraliseFull() {
         }
     Call rc(willie_, "K2_GetRootComponent");
     CollisionOff(rc.invoke() ? rc.get<UObject*>("ReturnValue") : nullptr);   // the capsule only marks the position
+    CollisionOff(ObjField(willie_, "BoneCore"));   // 0.6.1.5: a body of its own the sheath joints hang on; nothing should meet it
     if (g_partsOff) {
         for (const char* f : kHiddenParts) CollisionOff(ObjField(willie_, f));
         // Box1 has a joint to spine_03: a response, not its collision, so its physics stay as they were.
@@ -2007,6 +2089,7 @@ bool FighterRig::Revive() {
         for (size_t i = 0; i < falseBools_.size() && i < savedFalse_.size(); ++i) SetBoolValue(falseBools_[i], base + PropertyOffset(falseBools_[i]), savedFalse_[i]);
     }
     Call(mesh_, "SetConstraintProfileForAll").setName("ProfileName", MakeName("Motor")).set<bool>("bDefaultIfNotFound", false).invoke();
+    OpenArmLimits(false);
     if (UObject* pa = ObjField(willie_, "PhysicalAnimation"))
         Call(pa, "SetStrengthMultiplyer").set<float>("InStrengthMultiplyer", 1.f).invoke();
     if (FObjArray* arr = Field<FObjArray>(willie_, "Phys Anim Array"); arr && arr->num > 0 && arr->num <= 64)
@@ -2021,6 +2104,8 @@ bool FighterRig::Revive() {
     Call rc(willie_, "K2_GetRootComponent");
     UObject* capsule = rc.invoke() ? rc.get<UObject*>("ReturnValue") : nullptr;
     if (capsule) Call(capsule, "SetCollisionEnabled").set<uint8_t>("NewType", savedCapsule_).invoke();
+    if (UObject* core = savedPolicy_ ? ObjField(willie_, "BoneCore") : nullptr)
+        Call(core, "SetCollisionEnabled").set<uint8_t>("NewType", savedCore_).invoke();
     if (g_partsOff)
         for (size_t i = 0; i < std::size(kHiddenParts); ++i)
             if (UObject* part = savedHidden_[i] != 0xff ? ObjField(willie_, kHiddenParts[i]) : nullptr)
@@ -2059,6 +2144,7 @@ void FighterRig::RearmDropped(const Weapon& wp) {
 }
 
 void SetStandInGripLock(bool on) { g_gripLock = on; }
+void SetStandInArmLimits(double deg) { g_armLimits = deg; }
 void SetStandInPartsOff(bool on) { g_partsOff = on; }
 void SetStandInTwoHandPose(bool on) { g_twoHandPose = on; }
 void SetStandInTwoHandLock(bool on) { g_twoHandLock = on; }

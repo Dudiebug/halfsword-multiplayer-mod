@@ -329,7 +329,7 @@ bool Claims::OnGetDamage(ScriptCall& c) {
 // Most of a stab's damage is Constraint_Weapon_Stuck_BP calling Get Damage on what its blade is lodged in (on the stick,
 // every tick from the constraint force, the head, the bone mass), with Inside = true; Deal Complex Damage's own call
 // passes false. The stand-in ignores it, so a blade of mine lodged in one becomes a claim of kind Stuck (rate-limited
-// per pair); the victim's owner replays it through its own Get Damage.
+// per blade and bone); the victim's owner replays it through its own Get Damage.
 void Claims::OnStuckDamage(ScriptCall& c, UObject* standIn, uint8_t victim) {
     bool inside = false;
     UObject* comp = nullptr;
@@ -355,11 +355,11 @@ void Claims::OnStuckDamage(ScriptCall& c, UObject* standIn, uint8_t victim) {
     c.get("Raw Damage", raw);
     c.get("Cutting Power", cut);
     if (!(raw > 0) || !(cut >= 0)) return;   // also NaN
-    if (!stuckLimiter_.Allow(attacker, victim, SteadyNowMs())) { ++n_.stuckLimited; return; }
     DcdInputs in;
     FName bone{};
     c.get("Bone", bone);
     in.hitBone = NameToString(bone);
+    if (!stuckLimiter_.Allow({attacker, victim, ObjectIndex(comp), in.hitBone}, raw, cut, SteadyNowMs())) { ++n_.stuckLimited; return; }
     FVector v{};
     if (c.get("Location", v)) in.location = ToV(v);
     if (c.get("Normal", v)) in.normal = ToV(v);
@@ -534,7 +534,7 @@ bool Claims::BoneXform(UObject* mesh, FName bone, Xform& out) const {
 
 // ---------------------------------------------------------------- victim side
 
-void Claims::Replay(const HitClaim& c, double nowMs) {
+void Claims::Replay(const HitClaim& c, double nowMs, double arrivalMs) {
     if (!active_) return;
     if (!dedupe_.Accept(c.attacker, c.claimId)) { ++n_.dupes; return; }
     if (!ClaimValuesSane(c) || !blowGate_.Allow(c.attacker, nowMs)) {
@@ -545,7 +545,7 @@ void Claims::Replay(const HitClaim& c, double nowMs) {
     // If the game crashes on this blow, the crash log names who it came from.
     NoteLastBlow(c.attacker, static_cast<int>(c.striker), static_cast<int>(c.source), c.strikeComponent.c_str(), c.hitBone.c_str());
     int64_t ownerNow = 0;
-    if (standIns_->OwnerClockNow(c.attacker, nowMs, ownerNow)) {
+    if (standIns_->OwnerClockNow(c.attacker, arrivalMs, ownerNow)) {   // its age when it came in: a long frame here does not make it old
         const int64_t age = ownerNow - int64_t(c.attackerTsMs);
         if (!combat::ClaimFresh(age)) {
             ++n_.stale;
@@ -563,6 +563,23 @@ void Claims::Replay(const HitClaim& c, double nowMs) {
         return;
     }
     if (waiting >= combat::kReplaysPerTick) ++n_.queued;   // it waits past the next frame
+}
+
+// Around a replay: Last Damage Taken cleared when the attacker's clock says so, and whether the game then counted the blow.
+Claims::GateBefore Claims::OpenGate(UObject* victim, const HitClaim& c) {
+    double* taken = Field<double>(victim, "Last Damage Taken");
+    if (taken && *taken != 0.0 && replayGate_.Opens(c)) { *taken = 0.0; ++n_.gateOpened; }
+    GateBefore b;
+    if (taken) b.taken = *taken;
+    if (const FName* bone = Field<FName>(victim, "Last Damaged Bone")) b.bone = NameToString(*bone);
+    return b;
+}
+void Claims::NotePassed(UObject* victim, const HitClaim& c, const GateBefore& b) {
+    const double* taken = Field<double>(victim, "Last Damage Taken");
+    const FName* bone = Field<FName>(victim, "Last Damaged Bone");
+    if (!taken || !bone) return;
+    const std::string now = NameToString(*bone);
+    if (SameNameAscii(now, c.hitBone) && (*taken != b.taken || !SameNameAscii(now, b.bone))) replayGate_.Passed(c);
 }
 
 // A queued claim, at most kReplaysPerTick per victim per frame (Tick).
@@ -603,7 +620,9 @@ void Claims::ReplayNow(const HitClaim& c, double nowMs) {
     UObject* const hitComponent = c.armorPiece.empty() ? mesh : ArmorPieceOn(victim, c, mesh);
     // The claim already passed the impulse gate on the attacker's screen. Last Damage Taken and Last Damaged Bone stay:
     // the victim's own Reset Last Damage Taken clears them 0.2 s after a blow, as in a solo fight.
+    // Except when the attacker's own clock had two of its blows that far apart and they arrived bunched (ReplayGate).
     if (double* p = Field<double>(victim, "Last Complex Damage Impulse")) *p = 0.0;
+    const GateBefore before = OpenGate(victim, c);
     UObject* striker = Striker(c);
     if (!striker) ++n_.noStriker;   // the blow still lands; blood is painted on nothing
     UObject* box = in.hasHitBox ? HitBox(victim, c, in) : nullptr;
@@ -614,6 +633,7 @@ void Claims::ReplayNow(const HitClaim& c, double nowMs) {
         if (n_.failed <= 3) HSM_LOG("claims: #%u from e%u: Deal Complex Damage could not be called", c.claimId, c.attacker);
         return;
     }
+    NotePassed(victim, c, before);
     const double damage = out.damage;
     if (env_.armorGate) {
         armorGate_.NoteBlow(c, out.cutRate, out.density, nowMs);
@@ -661,11 +681,13 @@ void Claims::ReplayStuck(const HitClaim& c, double nowMs) {
     if (!striker) ++n_.noStriker;   // the damage still lands; it is just not "by a weapon"
     UObject* box = in.hasHitBox ? HitBox(victim, c, in) : nullptr;
     double damage = 0;
+    const GateBefore before = OpenGate(victim, c);
     if (!CallGetDamage(victim, mesh, striker, bone, in, c.rawDamage, box, &damage)) {
         ++n_.failed;
         if (n_.failed <= 3) HSM_LOG("claims: #%u from e%u: Get Damage could not be called", c.claimId, c.attacker);
         return;
     }
+    NotePassed(victim, c, before);
     recent_[c.victim] = Recent{c.attacker, nowMs};
     if (++n_.stuckReplayed <= kLogFirst)
         HSM_LOG("claims: replayed #%u e%u -> e%u stuck blade '%s' in bone %s: raw damage %.1f cut %.2f%s box %d: damage out %.2f", c.claimId,
@@ -708,14 +730,13 @@ UObject* Claims::StrikerOn(UObject* fighter, const HitClaim& c) const {
     UObject* owner = fighter;
     if (c.source == StrikeSource::Ammo) {
         // The bolt itself is the attacker's (never dressed on a stand-in): strike with their crossbow, else their body.
-        UObject** w = Field<UObject*>(fighter, "Weapon R");
-        if (!w || !*w) return adapter_->Mesh(fighter);
-        Call root(*w, "K2_GetRootComponent");
+        UObject* w = ObjectIn(Field<UObject*>(fighter, "Weapon R"));
+        if (!w) return adapter_->Mesh(fighter);
+        Call root(w, "K2_GetRootComponent");
         return root.invoke() ? root.get<UObject*>("ReturnValue") : adapter_->Mesh(fighter);
     }
     if (c.source != StrikeSource::Body) {
-        UObject** w = Field<UObject*>(fighter, c.source == StrikeSource::WeaponRight ? "Weapon R" : "Weapon L");
-        owner = w ? *w : nullptr;
+        owner = ObjectIn(Field<UObject*>(fighter, c.source == StrikeSource::WeaponRight ? "Weapon R" : "Weapon L"));
         if (!owner) return nullptr;
     }
     if (UObject* named = ComponentNamed(owner, c.strikeComponent)) return named;
@@ -857,8 +878,8 @@ void Claims::Effect(const HitClaim& c) {
 
 // My weapon met theirWeapon, a weapon in a hand of defender's stand-in. The game's own parry roll runs on this machine
 // next, in my weapon's hit, and read the defender: its stance, skill and Fallen come with the owner's Vitals (StandIns).
-// Build 26568321 has no parry roll on the defender's tonus any more (nothing raises Just Parried Rate), so a clash is only
-// counted here. A weapon in neither hand (a sheathed one bumped) is no clash (clashUnmatched).
+// On 0.6.1.5 that roll also needs the defender's All Body Tonus, which the rig holds at 0: it is given here, for this roll, and the
+// rig's next frame takes it away again. 0.7 has no such roll (nothing raises Just Parried Rate): a clash is only counted. A weapon in neither hand (a sheathed one bumped) is no clash (clashUnmatched).
 void Claims::NoteClash(uint8_t defender, UObject* theirWeapon) {
     if (!active_ || !ValidEntity(defender) || !theirWeapon) return;
     UObject* standIn = standIns_->ActorOf(defender);
@@ -867,6 +888,9 @@ void Claims::NoteClash(uint8_t defender, UObject* theirWeapon) {
     UObject** left = Field<UObject*>(standIn, "Weapon L");
     if (!(right && *right == theirWeapon) && !(left && *left == theirWeapon)) { ++n_.clashUnmatched; return; }
     ++n_.clashes;
+    if (kGameLine == GameLine::V0615)
+        if (const VitalsMsg* v = standIns_->Vitals(defender))
+            if (double* tonus = Field<double>(standIn, "All Body Tonus")) *tonus = combat::ParryTonus(v->health, v->consciousness, (v->flags & 1) != 0);
 }
 
 uint8_t Claims::RecentAttacker(uint8_t victim, double nowMs) const {

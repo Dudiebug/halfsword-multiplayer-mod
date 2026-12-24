@@ -7,6 +7,7 @@
 #include "sync/hsm_poseplay.h"
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -872,7 +873,30 @@ static void TestRebuildNewestAfterShortStall() {
     CHECK(m.bones[b].vel.x == 0.0);
 }
 
+// The ping rises by 100 ms and stays there: the frames now come in behind the time already shown, and each is still the newest.
+static void TestLastingPingRise() {
+    PosePlayer pp;
+    PoseFrame out;
+    SampleInfo info;
+    int refused = 0, lagging = 0;
+    std::deque<std::pair<int64_t, uint32_t>> wire;
+    for (int64_t now = 0; now < 4000; ++now) {
+        if (now % 16 == 0) wire.push_back({now + (now < 2000 ? 20 : 120), uint32_t(now)});
+        while (!wire.empty() && wire.front().first <= now) {
+            refused += !pp.Push(LinearFrame(wire.front().second, 0.0, V3{}, V3{100, 0, 0}), now);
+            wire.pop_front();
+        }
+        if (now % 16 == 8 && now > 200) {
+            pp.Sample(now, out, &info);
+            if (now > 2500) lagging += info.stale || double(now) - out.bones[kBonePelvis].pos.x * 10.0 > 300.0;
+        }
+    }
+    CHECK(refused == 0);
+    CHECK(lagging == 0);
+}
+
 int main() {
+    TestLastingPingRise();
     TestJitterQuantileMatchesNthElement();
     TestDuplicatesAndReorderingHandled();
     TestHermiteExactOnEndpointsAndConstantVelocity();

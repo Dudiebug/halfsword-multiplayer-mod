@@ -319,8 +319,8 @@ static void TestScreens() {
 static void TestLobby() {
     const Format f = Format::Roulette;
     CHECK(FormatName(f) == "Roulette" && Has(FormatBlurb(f), "six chambers"));
-    CHECK(SettingsFor(Cfg()) == std::vector<LobbyRow>({LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::DeadWeight,
-                                                      LobbyRow::WeaponWeight, LobbyRow::Sync}));
+    CHECK(SettingsFor(Cfg()) == std::vector<LobbyRow>({LobbyRow::Limit, LobbyRow::Time, LobbyRow::Respawn, LobbyRow::Damage, LobbyRow::BoneFragility,
+                                                      LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Sync}));
     CHECK(!ModeAvailable(f, 1).ok && ModeAvailable(f, 2).ok && ModeAvailable(f, 20).ok && std::string(ModeAvailable(f, 1).hint) == "Needs 2 or more players");
     bool card = false, browser = false;
     for (size_t i = 0; i < kModeOrderCount; ++i) card = card || (kModeOrder[i].format == f && !kModeOrder[i].blossfechten);

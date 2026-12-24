@@ -312,7 +312,8 @@ static void TestLobby() {
     const ModeCard* card = nullptr;
     for (const ModeCard& m : s.modes) if (m.format == Format::Tag) card = &m;
     CHECK(card && card->name == "TAG" && card->selected && card->enabled && card->group == ModeGroup::Versus && !card->description.empty());
-    CHECK(Ids(s) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Limit, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Bite,
+    CHECK(Ids(s) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Limit, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::Damage, LobbyRow::BoneFragility,
+                                              LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Bite,
                                               LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::Props, LobbyRow::NameTags, LobbyRow::Sync}));   // bare fists: no Gear, Tier or Weapons rows
     for (const SettingRow& r : s.settings) {
         if (r.id == LobbyRow::Fuse) CHECK(r.label == "Fuse time" && r.value == "30 s" && r.enabled && r.hint.empty());
@@ -321,7 +322,8 @@ static void TestLobby() {
     }
     LobbyLocal rolled = InLobby(Format::Tag); rolled.config.gear = Gear::RandomTier;
     s = BuildLobbyScene(rolled);
-    CHECK(Ids(s) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Limit, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::Damage, LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::Bite,
+    CHECK(Ids(s) == (std::vector<LobbyRow>{LobbyRow::Players, LobbyRow::Limit, LobbyRow::Respawn, LobbyRow::Fuse, LobbyRow::TaggerSpeed, LobbyRow::Damage, LobbyRow::BoneFragility,
+                                              LobbyRow::DeadWeight, LobbyRow::WeaponWeight, LobbyRow::VanillaGrabbing, LobbyRow::Bite,
                                               LobbyRow::Strip, LobbyRow::TimeOfDay, LobbyRow::Props, LobbyRow::NameTags, LobbyRow::Sync}));   // a stale gear changes nothing
     CHECK(!ModeAvailable(Format::Tag, 1).ok && ModeAvailable(Format::Tag, 2).ok && ModeAvailable(Format::Tag, 8).ok);
     s = BuildLobbyScene(InLobby(Format::FreeForAll, 1));

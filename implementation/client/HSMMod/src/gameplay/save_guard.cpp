@@ -62,10 +62,109 @@ bool WriteAll(const std::wstring& path, const std::vector<uint8_t>& bytes) {
     return ok;
 }
 
+std::wstring BackupName(unsigned long pid, unsigned sequence);
+
 std::wstring BackupName(unsigned long pid) {
-    wchar_t b[64];
-    std::swprintf(b, 64, L"HSMMP_backup_%lu_GameProgress.sav", pid);
+    return BackupName(pid, 0);
+}
+
+// The process start time prevents a recycled PID from sharing a backup name. The per-session sequence prevents a
+// completed-but-not-yet-deleted backup from being mistaken for the next session's original save.
+uint64_t ProcessToken() {
+    static const uint64_t token = [] {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+            ULARGE_INTEGER u;
+            u.LowPart = created.dwLowDateTime;
+            u.HighPart = created.dwHighDateTime;
+            return u.QuadPart;
+        }
+        return uint64_t(GetTickCount64());
+    }();
+    return token;
+}
+
+std::wstring BackupName(unsigned long pid, unsigned sequence) {
+    wchar_t b[96];
+    if (sequence == 0)
+        std::swprintf(b, 96, L"HSMMP_backup_%lu_%016llX_GameProgress.sav", pid,
+                      static_cast<unsigned long long>(ProcessToken()));
+    else
+        std::swprintf(b, 96, L"HSMMP_backup_%lu_%016llX_%u_GameProgress.sav", pid,
+                      static_cast<unsigned long long>(ProcessToken()), sequence);
     return b;
+}
+
+std::wstring DoneMarker(const std::wstring& backup) { return backup + L".done"; }
+std::wstring ConflictMarker(const std::wstring& backup) { return backup + L".conflict"; }
+std::wstring PendingMarker(const std::wstring& backup) { return backup + L".pending"; }
+
+bool WriteMarker(const std::wstring& path, const char* text) {
+    const size_t n = std::strlen(text);
+    return WriteAll(path, std::vector<uint8_t>(text, text + n));
+}
+
+uint64_t FileTimeKey(const FILETIME& ft) {
+    return (uint64_t(ft.dwHighDateTime) << 32) | uint64_t(ft.dwLowDateTime);
+}
+
+bool ReadIdentity(const std::wstring& path, SaveFileIdentity& out) {
+    out = {};
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            out.known = true;
+            return true;
+        }
+        return false;
+    }
+    out.known = true;
+    out.exists = true;
+    out.bytes = (uint64_t(d.nFileSizeHigh) << 32) | uint64_t(d.nFileSizeLow);
+    out.creation = FileTimeKey(d.ftCreationTime);
+    out.write = FileTimeKey(d.ftLastWriteTime);
+    return true;
+}
+
+bool SameIdentity(const SaveFileIdentity& a, const SaveFileIdentity& b) {
+    return a.known && b.known && a.exists == b.exists && (!a.exists || (a.bytes == b.bytes && a.creation == b.creation && a.write == b.write));
+}
+
+bool WritePendingMarker(const std::wstring& path, const SaveFileIdentity& identity) {
+    char b[192];
+    std::snprintf(b, sizeof b, "%u %u %llu %llu %llu\n", identity.known ? 1u : 0u, identity.exists ? 1u : 0u,
+                  static_cast<unsigned long long>(identity.bytes), static_cast<unsigned long long>(identity.creation),
+                  static_cast<unsigned long long>(identity.write));
+    return WriteMarker(path, b);
+}
+
+struct PendingInfo {
+    bool unreadable = false;
+    bool present = false;
+    bool valid = false;
+    SaveFileIdentity identity;
+};
+
+PendingInfo ReadPendingMarker(const std::wstring& path) {
+    PendingInfo out;
+    std::vector<uint8_t> bytes;
+    bool exists = false;
+    if (!ReadAll(path, bytes, exists)) { out.unreadable = true; return out; }
+    if (!exists) return out;
+    out.present = true;
+    std::string text(bytes.begin(), bytes.end());
+    unsigned known = 0, fileExists = 0;
+    unsigned long long size = 0, creation = 0, write = 0;
+    if (std::sscanf(text.c_str(), "%u %u %llu %llu %llu", &known, &fileExists, &size, &creation, &write) != 5 || known > 1 || fileExists > 1)
+        return out;
+    out.valid = true;
+    out.identity.known = known != 0;
+    out.identity.exists = fileExists != 0;
+    out.identity.bytes = size;
+    out.identity.creation = creation;
+    out.identity.write = write;
+    return out;
 }
 
 int64_t FileTimeToUnix(const FILETIME& ft) {
@@ -77,13 +176,22 @@ int64_t FileTimeToUnix(const FILETIME& ft) {
 
 // Is the process that made a backup (written at backupMtimeSec) still running? A process that started after the
 // backup was written is a different process on a reused pid, not its owner.
-bool ProcessAlive(unsigned long pid, int64_t backupMtimeSec) {
+bool ProcessAlive(unsigned long pid, int64_t backupMtimeSec, uint64_t processToken = 0) {
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!p) return false;
     DWORD code = 0;
     bool alive = GetExitCodeProcess(p, &code) && code == STILL_ACTIVE;
     FILETIME created{}, exited{}, kernel{}, user{};
-    if (alive && GetProcessTimes(p, &created, &exited, &kernel, &user) && FileTimeToUnix(created) > backupMtimeSec + 1) alive = false;
+    if (alive && GetProcessTimes(p, &created, &exited, &kernel, &user)) {
+        if (processToken) {
+            ULARGE_INTEGER u;
+            u.LowPart = created.dwLowDateTime;
+            u.HighPart = created.dwHighDateTime;
+            alive = u.QuadPart == processToken;
+        } else if (FileTimeToUnix(created) > backupMtimeSec + 1) {
+            alive = false;
+        }
+    }
     CloseHandle(p);
     return alive;
 }
@@ -95,39 +203,114 @@ bool FileMtime(const std::wstring& path, int64_t& mtime) {
     return true;
 }
 
-// Puts the backup back over GameProgress.sav when they differ (an empty backup: deletes a save the session made), then
-// deletes the backup. False when it could not.
-bool PutBack(const std::wstring& dir, const std::wstring& backup, const char* why) {
+enum class PutBackResult : uint8_t { Restored, Pending, Conflict };
+
+// A completion marker is written before cleanup. If Windows refuses to delete the backup, a later session must see
+// "already restored" rather than treating the old bytes as the next session's original save.
+PutBackResult PutBack(const std::wstring& dir, const std::wstring& backup, const char* why, SaveFileIdentity& expected,
+                      bool& captured) {
+    const std::wstring target = dir + kSave;
+    const auto pending = [&] {
+        if (!WritePendingMarker(dir + PendingMarker(backup), expected))
+            HSM_LOG("save: recovery wait marker for %ls could not be saved (%s); backup remains protected", backup.c_str(), why);
+        return PutBackResult::Pending;
+    };
+    SaveFileIdentity current;
+    if (!ReadIdentity(target, current)) {
+        if (!captured) { expected = {}; captured = true; }
+        HSM_LOG("save: could not identify %ls (%s); recovery is waiting and backup kept", kSave, why);
+        return pending();
+    }
+    if (!captured) {
+        expected = current;
+        captured = true;
+    } else if (!SameIdentity(expected, current)) {
+        HSM_LOG("save: recovery conflict (%s): %ls changed while the restore was waiting; original kept", why, kSave);
+        return PutBackResult::Conflict;
+    }
+
     std::vector<uint8_t> was, now;
     bool backupExists = false, saveExists = false;
-    if (!ReadAll(dir + backup, was, backupExists) || !backupExists) { HSM_LOG("save: backup %ls unreadable (%s)", backup.c_str(), why); return false; }
-    if (!ReadAll(dir + kSave, now, saveExists)) { HSM_LOG("save: %ls unreadable (%s); backup kept", kSave, why); return false; }
+    // Identify the target before reading the backup. A lock on either copy can delay recovery; a solo save made while
+    // the backup is locked must still be detected on the next attempt.
+    if (!ReadAll(dir + backup, was, backupExists) || !backupExists) {
+        HSM_LOG("save: backup %ls unreadable (%s); recovery is waiting and backup kept", backup.c_str(), why);
+        return pending();
+    }
+    if (!ReadAll(target, now, saveExists)) {
+        HSM_LOG("save: %ls unreadable (%s); recovery is waiting and backup kept", kSave, why);
+        return pending();
+    }
+    if (!ReadIdentity(target, current)) {
+        HSM_LOG("save: could not recheck %ls (%s); recovery is waiting and backup kept", kSave, why);
+        return pending();
+    }
+    if (!SameIdentity(expected, current)) {
+        HSM_LOG("save: recovery conflict (%s): %ls changed while it was read; original kept", why, kSave);
+        return PutBackResult::Conflict;
+    }
+
     bool ok = true;
     if (was.empty()) {
-        if (saveExists) ok = DeleteFileW((dir + kSave).c_str()) != 0;
-        HSM_LOG("save: %s: no save before the session; %s", why, saveExists ? (ok ? "the one made since is removed" : "could not remove the one made since") : "none made since");
+        if (saveExists) {
+            ok = DeleteFileW(target.c_str()) != 0;
+            if (ok) {
+                SaveFileIdentity after;
+                if (ReadIdentity(target, after)) expected = after;
+            }
+        }
+        HSM_LOG("save: %s: no save before the session; %s", why,
+                saveExists ? (ok ? "the one made since is removed" : "could not remove the one made since") : "none made since");
     } else if (!saveExists || now != was) {
-        ok = WriteAll(dir + kSave, was);
+        ok = WriteAll(target, was);
+        if (ok) {
+            SaveFileIdentity after;
+            if (ReadIdentity(target, after)) expected = after;
+        }
         HSM_LOG("save: %s: the game had changed GameProgress (%zu -> %zu bytes); %s", why, was.size(), now.size(),
                 ok ? "the backup is put back" : "putting the backup back FAILED, backup kept");
     } else {
         HSM_LOG("save: %s: GameProgress unchanged", why);
     }
-    if (ok) DeleteFileW((dir + backup).c_str());
-    return ok;
+    if (!ok) return pending();
+    if (!WriteMarker(dir + DoneMarker(backup), "HSMMP save recovery complete\n")) {
+        HSM_LOG("save: %s: recovery was written but its completion marker could not be saved; backup kept", why);
+        return pending();
+    }
+    return PutBackResult::Restored;
+}
+
+bool DeleteIfPresent(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    return DeleteFileW(path.c_str()) != 0 || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+// Cleanup is separate from restoration. The .done marker is durable, so failure here can never make this backup
+// eligible to replace a later save.
+bool CleanupCompleted(const std::wstring& dir, const std::wstring& backup) {
+    const std::wstring path = dir + backup;
+    const std::wstring marker = dir + DoneMarker(backup);
+    if (!DeleteIfPresent(path)) return false;
+    return DeleteIfPresent(marker) && DeleteIfPresent(dir + PendingMarker(backup));
 }
 
 // Renames a backup nothing should restore to HSMMP_stale_<utc>_<n>_GameProgress.sav (the backup glob does not match it).
-void KeepAside(const std::wstring& dir, const std::wstring& backup, const char* why) {
+bool KeepAside(const std::wstring& dir, const std::wstring& backup, const char* why) {
     SYSTEMTIME t;
     GetSystemTime(&t);
     for (int i = 0; i < 100; ++i) {
         wchar_t b[96];
         std::swprintf(b, 96, L"HSMMP_stale_%04u%02u%02uT%02u%02u%02uZ_%d_GameProgress.sav", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, i);
-        if (MoveFileExW((dir + backup).c_str(), (dir + b).c_str(), 0)) { HSM_LOG("save: %ls kept aside as %ls (%s); GameProgress not touched", backup.c_str(), b, why); return; }
-        if (GetLastError() != ERROR_ALREADY_EXISTS && GetLastError() != ERROR_FILE_EXISTS) break;
+        if (MoveFileExW((dir + backup).c_str(), (dir + b).c_str(), 0)) {
+            DeleteIfPresent(dir + PendingMarker(backup));
+            HSM_LOG("save: %ls kept aside as %ls (%s); GameProgress not touched", backup.c_str(), b, why);
+            return true;
+        }
+        const DWORD error = GetLastError();
+        if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;
     }
     HSM_LOG("save: %ls could not be moved aside (%s); left as is", backup.c_str(), why);
+    return false;
 }
 
 // The player's own save back into the GameProgress slot after the career borrowed it; the backup stays (the session goes
@@ -185,9 +368,23 @@ std::atomic<bool> g_sweepRestored{false};   // the startup sweep put a save back
 struct LeftFile {
     std::wstring name;
     unsigned long pid;
+    uint64_t processToken;
     uint64_t bytes;
     int64_t mtime;
 };
+
+bool MarkConflict(const std::wstring& dir, const std::wstring& backup, const char* why) {
+    const std::wstring marker = dir + ConflictMarker(backup);
+    if (!WriteMarker(marker, "HSMMP save recovery conflict; original kept\n")) {
+        HSM_LOG("save: %ls changed during recovery (%s), but its conflict marker could not be saved; backup kept", kSave, why);
+        return false;
+    }
+    // A rename is a useful visible copy, but the marker is the safety boundary: even if the backup is locked and cannot
+    // move, a later startup will never restore it over a newer save.
+    if (KeepAside(dir, backup, "GameProgress changed during recovery")) DeleteIfPresent(marker);
+    HSM_LOG("save: recovery conflict (%s): GameProgress was not overwritten; the original remains recoverable", why);
+    return true;
+}
 
 // Backups left by sessions whose process is gone (a crash, a kill): restore, keep aside or ignore each (hsm_save_guard.h
 // DecideLeftBackup). True when one was put back. Win32 only, so it also runs before the engine is up.
@@ -198,19 +395,63 @@ bool SweepLeftBackups(const std::wstring& dir, const char* who) {
     std::vector<LeftFile> found;
     do {
         unsigned long pid = 0;
-        if (std::swscanf(fd.cFileName, L"HSMMP_backup_%lu_", &pid) != 1 || !pid) continue;
-        found.push_back({fd.cFileName, pid, (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow, FileTimeToUnix(fd.ftLastWriteTime)});
+        unsigned long long token = 0;
+        const int fields = std::swscanf(fd.cFileName, L"HSMMP_backup_%lu_%llX_", &pid, &token);
+        if (fields < 1 || !pid) continue;
+        found.push_back({fd.cFileName, pid, fields == 2 ? uint64_t(token) : 0,
+                         (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow, FileTimeToUnix(fd.ftLastWriteTime)});
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     bool restored = false;
     for (const LeftFile& f : found) {
-        const bool alive = ProcessAlive(f.pid, f.mtime);
-        const bool own = f.pid == GetCurrentProcessId() && alive;
+        // Another process may still be updating its markers. Never move its backup out from under it.
+        const bool alive = ProcessAlive(f.pid, f.mtime, f.processToken);
+        if (alive) continue;
+        const bool completed = GetFileAttributesW((dir + DoneMarker(f.name)).c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (!completed && GetLastError() != ERROR_FILE_NOT_FOUND) continue;
+        const bool conflict = GetFileAttributesW((dir + ConflictMarker(f.name)).c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (!conflict && GetLastError() != ERROR_FILE_NOT_FOUND) continue;
+        if (conflict) {
+            if (KeepAside(dir, f.name, "a prior recovery conflict")) DeleteIfPresent(dir + ConflictMarker(f.name));
+            continue;
+        }
+        const PendingInfo pending = ReadPendingMarker(dir + PendingMarker(f.name));
+        if (pending.unreadable) {
+            HSM_LOG("save: recovery marker for %ls cannot be read, leaving both files alone", f.name.c_str());
+            continue;
+        }
+        bool pendingMatches = false;
+        if (pending.present && !completed) {
+            SaveFileIdentity current;
+            pendingMatches = pending.valid && ReadIdentity(dir + kSave, current) && SameIdentity(pending.identity, current);
+            if (!pendingMatches) {
+                MarkConflict(dir, f.name, "the saved recovery target changed before restart");
+                continue;
+            }
+        }
         int64_t smtime = 0;
         const bool saveExists = FileMtime(dir + kSave, smtime);
-        switch (session::DecideLeftBackup(true, alive, own, f.bytes, f.mtime, saveExists, smtime)) {
+        session::LeftBackup decision = session::DecideLeftBackup(true, false, false, f.bytes, f.mtime, saveExists, smtime, completed);
+        // An exact pending identity is stronger than the coarse 60-second fallback: if the target did not change, it is
+        // safe to resume recovery even when a delayed restart crossed that age boundary.
+        if (pendingMatches) decision = f.bytes == 0 ? session::LeftBackup::KeepAside : session::LeftBackup::Restore;
+        switch (decision) {
         case session::LeftBackup::Ignore: break;
-        case session::LeftBackup::Restore: restored = PutBack(dir, f.name, who) || restored; break;
+        case session::LeftBackup::Cleanup:
+            CleanupCompleted(dir, f.name);
+            break;
+        case session::LeftBackup::Restore: {
+            SaveFileIdentity expected = pending.identity;
+            bool captured = pendingMatches;
+            const PutBackResult result = PutBack(dir, f.name, who, expected, captured);
+            if (result == PutBackResult::Restored) {
+                restored = true;
+                CleanupCompleted(dir, f.name);
+            } else if (result == PutBackResult::Conflict) {
+                MarkConflict(dir, f.name, who);
+            }
+            break;
+        }
         case session::LeftBackup::KeepAside:
             KeepAside(dir, f.name, f.bytes == 0 ? "empty backup: there was no save" : "the save is newer than the backup");
             break;
@@ -220,6 +461,23 @@ bool SweepLeftBackups(const std::wstring& dir, const char* who) {
 }
 
 }  // namespace
+
+#ifdef HSM_SAVE_GUARD_RESTORE_TEST
+// The isolated Windows regression links only this file-operation surface; production builds compile the normal DLL path below.
+SaveRestoreTestResult TestRestoreFiles(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected,
+                                       bool& captured) {
+    const PutBackResult result = PutBack(dir, backup, "restore regression test", expected, captured);
+    if (result == PutBackResult::Conflict) MarkConflict(dir, backup, "restore regression test");
+    switch (result) {
+    case PutBackResult::Restored: return SaveRestoreTestResult::Restored;
+    case PutBackResult::Conflict: return SaveRestoreTestResult::Conflict;
+    case PutBackResult::Pending: return SaveRestoreTestResult::Pending;
+    }
+    return SaveRestoreTestResult::Pending;
+}
+bool TestCleanupRestoreFiles(const std::wstring& dir, const std::wstring& backup) { return CleanupCompleted(dir, backup); }
+bool TestSweepRestoreFiles(const std::wstring& dir) { return SweepLeftBackups(dir, "restore regression test"); }
+#else
 
 void SweepAtStartup() {
     wchar_t base[MAX_PATH];
@@ -283,22 +541,49 @@ void SaveGuard::Tick(Adapter& adapter, bool joined, bool matchLevel, bool holdLe
     // guard is on from the same tick, so their "return to tavern" never reaches Override Player Character Equipment
     // unblocked. Backup hooks once; if that found nothing, keep trying while the guard is on.
     if (policy_.Blocking() && !hooked_ && ++hookRetryTicks_ % 60 == 0) Hook();   // about once a second
-    // S2: a put-back that failed keeps the backup; retry while no session is on.
-    if (!policy_.Blocking() && !backup_.empty() && ++putBackTicks_ % 300 == 0) RetryPutBack(adapter);   // about every 5 s
+    // A failed put-back keeps the guard on and the backup in place; retry only while no session/fight level can write it.
+    if (policy_.RestorePending() && !joined && !holdLevel && !backup_.empty() && ++putBackTicks_ % 300 == 0)
+        RetryPutBack(adapter);   // about every 5 s
+    if (!cleanup_.empty() && ++cleanupTicks_ % 300 == 0) RetryCleanup(adapter);   // completed backups are safe to delete
 }
 
 void SaveGuard::RetryPutBack(Adapter& adapter) {
     const std::wstring dir = adapter.SaveGamesDir();
     if (dir.empty()) return;
-    if (PutBack(dir, backup_, "put-back retry")) {
+    const PutBackResult result = PutBack(dir, backup_, "put-back retry", restoreTarget_, restoreTargetCaptured_);
+    if (result == PutBackResult::Restored) {
         HSM_LOG("save: the backup is back after %u retr%s", putBackTries_ + 1, putBackTries_ ? "ies" : "y");
+        if (!CleanupCompleted(dir, backup_)) cleanup_.push_back(backup_);
         backup_.clear();
+        restoreTarget_ = {};
+        restoreTargetCaptured_ = false;
         putBackTries_ = 0;
-        Reload(adapter);
+        FinishRestore(adapter, "recovered after retry");
+    } else if (result == PutBackResult::Conflict) {
+        if (MarkConflict(dir, backup_, "put-back retry")) {
+            backup_.clear();
+            restoreTarget_ = {};
+            restoreTargetCaptured_ = false;
+            putBackTries_ = 0;
+            FinishRestore(adapter, "the newer save was kept");
+        }
     } else if (++putBackTries_ >= 12) {
-        KeepAside(dir, backup_, "put-back failed 12 times");
-        backup_.clear();
-        putBackTries_ = 0;
+        if (KeepAside(dir, backup_, "put-back failed 12 times")) {
+            backup_.clear();
+            restoreTarget_ = {};
+            restoreTargetCaptured_ = false;
+            putBackTries_ = 0;
+            FinishRestore(adapter, "put-back gave up safely");
+        }
+    }
+}
+
+void SaveGuard::RetryCleanup(Adapter& adapter) {
+    const std::wstring dir = adapter.SaveGamesDir();
+    if (dir.empty()) return;
+    for (size_t i = 0; i < cleanup_.size();) {
+        if (CleanupCompleted(dir, cleanup_[i])) cleanup_.erase(cleanup_.begin() + static_cast<ptrdiff_t>(i));
+        else ++i;
     }
 }
 
@@ -307,21 +592,30 @@ void SaveGuard::Backup(Adapter& adapter) {
     blocked_ = 0;
     settings_ = CaptureGameSettings();
     const std::wstring dir = adapter.SaveGamesDir();
-    // S2: a backup of this process still on disk is one a failed put-back kept: it holds the player's save from before
-    // any session, so it stays. Backing up now would overwrite it with whatever the last session left in GameProgress.
-    if (!backup_.empty() || (!dir.empty() && GetFileAttributesW((dir + BackupName(GetCurrentProcessId())).c_str()) != INVALID_FILE_ATTRIBUTES)) {
-        if (backup_.empty()) backup_ = BackupName(GetCurrentProcessId());
+    // An active backup belongs to this session. Completed backups are tracked separately and carry a .done marker, so a
+    // cleanup failure can never make obsolete bytes the source for a later session.
+    if (!backup_.empty()) {
         putBackTries_ = 0;
-        HSM_LOG("save: an earlier backup (%ls) is still there and stays the one to restore; the game's own saves are off until the session is over", backup_.c_str());
+        HSM_LOG("save: the active backup (%ls) stays the one to restore; the game's own saves are off until the session is over", backup_.c_str());
         return;
     }
     if (dir.empty()) { HSM_LOG("save: no save folder; the game's own saves are still blocked for this session"); return; }
     std::vector<uint8_t> bytes;
     bool exists = false;
     if (!ReadAll(dir + kSave, bytes, exists)) { HSM_LOG("save: could not read %ls; blocked for this session, no backup", kSave); return; }
-    const std::wstring name = BackupName(GetCurrentProcessId());
-    if (!WriteAll(dir + name, bytes)) { HSM_LOG("save: could not write the backup; blocked for this session"); return; }
+    std::wstring name;
+    for (unsigned tries = 0; tries < 100 && name.empty(); ++tries) {
+        const std::wstring candidate = BackupName(GetCurrentProcessId(), ++backupSequence_);
+        if (GetFileAttributesW((dir + candidate).c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW((dir + DoneMarker(candidate)).c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW((dir + ConflictMarker(candidate)).c_str()) == INVALID_FILE_ATTRIBUTES)
+            name = candidate;
+    }
+    if (name.empty() || !WriteAll(dir + name, bytes)) { HSM_LOG("save: could not write the backup; blocked for this session"); return; }
     backup_ = name;   // an empty backup: there was no save, and none is kept after the session
+    restoreTarget_ = {};
+    restoreTargetCaptured_ = false;
+    putBackTicks_ = 0;
     HSM_LOG("save: GameProgress backed up (%zu bytes%s); the game's own saves are off until the session is over",
             bytes.size(), exists ? "" : ", no save yet");
 }
@@ -333,20 +627,50 @@ void SaveGuard::Reload(Adapter& adapter) {
     if (!load.valid() || !load.invoke()) HSM_LOG("save: Load Game could not be called");
 }
 
+void SaveGuard::FinishRestore(Adapter& adapter, const char* outcome) {
+    policy_.CompleteRestore(true);
+    Reload(adapter);
+    const size_t n = ApplyGameSettings(settings_);
+    settings_.clear();
+    HSM_LOG("save: guard off (%s); %u game save call(s) were blocked, game instance reloaded, %zu setting(s) as before the session",
+            outcome, blocked_, n);
+}
+
 void SaveGuard::Restore(Adapter& adapter) {
     // The career first, while the game instance still holds it and the backup the player's own save.
     if (career_.SessionOver() == session::CareerStep::Save) career_.Done(session::CareerStep::Save, SaveCareer(adapter, "session over"));
     const std::wstring dir = adapter.SaveGamesDir();
-    if (!backup_.empty() && !dir.empty()) {
-        if (PutBack(dir, backup_, "session over")) backup_.clear();
-        else { putBackTries_ = 0; HSM_LOG("save: putting the backup back failed; the backup is kept and retried"); }
-    } else {
-        backup_.clear();
+    if (!backup_.empty()) {
+        if (dir.empty()) {
+            HSM_LOG("save: putting the backup back is waiting for the save folder; the guard stays on");
+            return;
+        }
+        const PutBackResult result = PutBack(dir, backup_, "session over", restoreTarget_, restoreTargetCaptured_);
+        if (result == PutBackResult::Restored) {
+            if (!CleanupCompleted(dir, backup_)) cleanup_.push_back(backup_);
+            backup_.clear();
+            restoreTarget_ = {};
+            restoreTargetCaptured_ = false;
+            putBackTries_ = 0;
+            FinishRestore(adapter, "session over");
+        } else if (result == PutBackResult::Conflict) {
+            if (MarkConflict(dir, backup_, "session over")) {
+                backup_.clear();
+                restoreTarget_ = {};
+                restoreTargetCaptured_ = false;
+                putBackTries_ = 0;
+                FinishRestore(adapter, "the newer save was kept");
+            } else {
+                putBackTries_ = 0;
+                HSM_LOG("save: recovery conflict could not be recorded; the guard stays on and backup is kept");
+            }
+        } else {
+            putBackTries_ = 0;
+            HSM_LOG("save: putting the backup back failed; the guard stays on, backup is kept and retried");
+        }
+        return;
     }
-    Reload(adapter);
-    const size_t n = ApplyGameSettings(settings_);
-    settings_.clear();
-    HSM_LOG("save: guard off; %u game save call(s) were blocked, game instance reloaded, %zu setting(s) as before the session", blocked_, n);
+    FinishRestore(adapter, "no player save backup was made");
 }
 
 void SaveGuard::RestoreLeft(Adapter& adapter) {
@@ -756,5 +1080,7 @@ void SaveSandboxLog() {
     for (const std::string& line : g_sbLog) HSM_LOG("%s", line.c_str());
     g_sbLog.clear();
 }
+
+#endif
 
 }  // namespace hsm::game

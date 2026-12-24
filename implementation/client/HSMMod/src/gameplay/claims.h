@@ -65,7 +65,7 @@ public:
     bool Active() const { return active_; }
     void Tick(double nowMs);                                         // once per frame: per-bone limit, queued replays
 
-    void Replay(const combat::HitClaim& c, double nowMs);            // a claim against a fighter simulated here: queued
+    void Replay(const combat::HitClaim& c, double nowMs, double arrivalMs);   // a claim against a fighter simulated here: queued; arrivalMs: when it came in
     void Effect(const combat::HitClaim& c);                          // someone else's claim: shown on the stand-in
     void NoteClash(uint8_t defender, ue::UObject* theirWeapon);   // my weapon met that weapon of defender's stand-in (counted)
     uint8_t RecentAttacker(uint8_t victim, double nowMs) const;      // last replayed attacker within 10 s, else 0
@@ -74,6 +74,7 @@ public:
         coalescer_.Forget(entity);
         stuckLimiter_.Forget(entity);
         armorGate_.Forget(entity);
+        replayGate_.Forget(entity);
         queue_.Forget(entity);                                       // blows queued against its old body are dropped
         if (entity <= kMaxWillies) { recent_[entity] = {}; resetDcdMs_[entity] = 0.0; }   // K4: a new body has no recent attacker
     }
@@ -96,7 +97,7 @@ private:
                  refused = 0, queued = 0, dropped = 0, dupes = 0, stale = 0, ageUnknown = 0, parried = 0, noVictim = 0, noBone = 0,
                  noStriker = 0, failed = 0, blockedStandIn = 0, blockedOnMine = 0, getDamageBlocked = 0, effects = 0,
                  effectsSkipped = 0, clashes = 0, clashUnmatched = 0, classKicks = 0, armorPiece = 0, propSent = 0, propReplayed = 0, blockedPropCopy = 0, badBone = 0,
-                 stuckSent = 0, stuckLimited = 0, stuckReplayed = 0, stuckHeld = 0, armorStopped = 0, boltSent = 0, boltNoShooter = 0, pieceResolved = 0, pieceMissing = 0;
+                 stuckSent = 0, stuckLimited = 0, stuckReplayed = 0, stuckHeld = 0, armorStopped = 0, boltSent = 0, boltNoShooter = 0, pieceResolved = 0, pieceMissing = 0, gateOpened = 0;
     };
     bool OnDealComplexDamage(ue::ScriptCall& c);
     bool OnGetDamage(ue::ScriptCall& c);
@@ -114,6 +115,9 @@ private:
     void SendPending(ue::ScriptCall& c);                             // the claim made before the body ran, coalesced by its damage
     void MakeClaim(ue::ScriptCall& c, ue::UObject* standIn, uint8_t victim, uint8_t attacker, ue::UObject* attackerWillie, ue::UObject* comp,
                    const ObjectSync::Touch* prop);
+    struct GateBefore { double taken = 0; std::string bone; };
+    GateBefore OpenGate(ue::UObject* victim, const combat::HitClaim& c);
+    void NotePassed(ue::UObject* victim, const combat::HitClaim& c, const GateBefore& before);
     void ReplayNow(const combat::HitClaim& c, double nowMs);         // a queued claim, through my fighter's own DCD
     void ReplayStuck(const combat::HitClaim& c, double nowMs);       // a lodged blade's damage, through my fighter's own Get Damage
     bool BoneXform(ue::UObject* mesh, ue::FName bone, combat::Xform& out) const;
@@ -151,6 +155,7 @@ private:
     combat::StuckDamageLimiter stuckLimiter_;
     combat::ArmorGate armorGate_;
     combat::ReplayQueue queue_;
+    combat::ReplayGate replayGate_;
     sync::PushGather pushes_;
     sync::RemoteGate reviveSent_;
     sync::PressGate presses_;

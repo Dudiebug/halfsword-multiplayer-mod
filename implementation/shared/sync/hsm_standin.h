@@ -34,8 +34,9 @@ inline constexpr int kAimSlots = kPoseBones + kPoseWeapons;
 // stays simulated, so the servo only steers the head along the owner's swing, and a blow or the floor can still move it.
 inline constexpr double kHeadGainShare = 0.5;
 inline constexpr double kHeadCapShare = 0.5;
-// Bodies watched for blows: pelvis, spine_03, head, hand_l, hand_r (main.lua:3885 PX.CONTACT_BODIES).
-inline constexpr std::array<int, 5> kContactBones = { kBonePelvis, 3, kBoneHead, kBoneHandL, kBoneHandR };
+// Bodies watched for blows: pelvis, spine_03, head. Not the hands: a parry, a hard swing or a two-handed grip knocks them off their
+// command all the time, and the whole body went limp for it (beta.7 6d56c1bf98).
+inline constexpr std::array<int, 3> kContactBones = { kBonePelvis, 3, kBoneHead };
 
 namespace sidetail {
 inline V3 Add(const V3& a, const V3& b) { return V3{ a.x + b.x, a.y + b.y, a.z + b.z }; }
@@ -160,20 +161,20 @@ inline FighterCommand ServoFighter(const FighterNow& now, const PoseFrame& targe
     for (int i = 0; i < kPoseBones; ++i) {
         if (!kPoseHasBody[i] || !now.valid[i]) continue;
         const BodyTarget a = AimOrHold(TargetOf(target.bones[i]), aim.Acc(i), dtS, frozen);
-        out.bones[i] = ClampToOwnerSpeed(ServoBody(now.bones[i], a, dtS, IsLegBone(i) ? p.legGain : p.gain, p.capLinUu, p.capAngDeg), now.bones[i], a);
+        out.bones[i] = ClampToOwnerSpeed(ServoBody(now.bones[i], a, dtS, IsLegBone(i) ? p.legGain : p.gain, p.capLinUu, p.capAngDeg), now.bones[i], a, p.addFloor);
         out.drive[i] = true;
     }
     for (int w = 0; w < kPoseWeapons; ++w) {
         if (!target.weapons[w].present || !now.weaponValid[w]) continue;
         const BodyTarget a = AimOrHold(TargetOf(target.weapons[w]), aim.Acc(kPoseBones + w), dtS, frozen);
-        out.weapons[w] = ClampToOwnerSpeed(ServoBody(now.weapons[w], a, dtS, p.gain, p.capLinUu, p.capAngDeg), now.weapons[w], a);
+        out.weapons[w] = ClampToOwnerSpeed(ServoBody(now.weapons[w], a, dtS, p.gain, p.capLinUu, p.capAngDeg), now.weapons[w], a, p.addFloor);
         out.weaponDrive[w] = true;
         // The flail head of a commanded weapon, when the target has one and the stand-in's chain simulates. No
         // acceleration estimate: the head swings on a chain, and its own velocity already leads the swing.
         if (!target.weapons[w].hasHead || !now.headValid[w]) continue;
         const BodyTarget h = AimOrHold(TargetOf(HeadOnStandIn(target.weapons[w], now.weapons[w])), V3{}, dtS, frozen);
         out.heads[w] = ClampToOwnerSpeed(ServoBody(now.heads[w], h, dtS, p.gain * kHeadGainShare, p.capLinUu * kHeadCapShare, p.capAngDeg * kHeadCapShare),
-                                         now.heads[w], h);
+                                         now.heads[w], h, p.addFloor);
         out.headDrive[w] = true;
     }
     return out;
@@ -262,12 +263,26 @@ inline void ShiftFighterNow(FighterNow& n, const V3& d) {
 // It happens on the first target, on every cut (teleport, stream gap: main.lua start_repose) and when the pelvis
 // error stays above snapErrUu for snapMs (main.lua:4742-4804), unless the caller vetoes that snap (snapBlocked:
 // main.lua:2432 snap_clear, the target pelvis is inside the local player). Every placement restarts the cap ramp.
+// Where this machine's own fighters stand, for one step.
+inline constexpr double kSnapClearUu = 90.0;   // never put a stand-in's pelvis this close to one of theirs (main.lua:2432)
+inline constexpr double kNearOwnUu = 300.0;    // a weapon's reach: only this near one can a blow be mine, and only here is a catch-up held back
+struct StepRules {
+    bool nearOwn = true;                       // within kNearOwnUu of one
+    const std::vector<V3>* avoid = nullptr;    // their pelvises
+    double keepUnderUu = 0;                    // my blade or hand is on the body: no placement while it is this near its target
+};
+inline bool PelvisNear(const V3& pelvis, const std::vector<V3>* own, double uu) {
+    if (own) for (const V3& p : *own) if (sidetail::Len(sidetail::Sub(pelvis, p)) < uu) return true;
+    return false;
+}
+
 struct DriverStep {
     bool have = false;          // a target was sampled this frame (target and info are valid)
     bool place = false;         // move the whole stand-in by `shift` (velocities zeroed) before applying cmd
     bool snap = false;          // ... because of a sustained pelvis error (not the first target or a cut)
     V3 shift{};
     double pelvisErrUu = -1.0;  // stand-in pelvis vs this frame's target, before any placement; -1 = pelvis not read
+    bool heldBack = false;      // a placement was due but would have put the body into a local fighter: it is pulled there instead
     bool struck = false;        // a contact body was knocked off its last command: the servo yields from this frame
     uint32_t divergedBones = 0; // bones (bit per index) read this frame but out of the world (BodyDiverged): left out of everything below
     SampleInfo info{};
@@ -285,6 +300,11 @@ public:
         state_ = ServoState{};
         lastCmd_ = FighterCommand{};
         dvPrev_.fill(-1.0);
+        impactFreeMs_ = -1.0e300;
+    }
+    // These bones of the last command were not given to their bodies (held by a hand or a blade): no blow is read off them.
+    void Withhold(uint32_t bones) {
+        for (int i = 0; i < kPoseBones; ++i) if ((bones >> i) & 1u) lastCmd_.drive[i] = false;
     }
     // The stand-in was struck by something Step cannot see: yield for impactMs (ServoState::NotifyImpact).
     void NotifyImpact(double nowMs) { state_.NotifyImpact(nowMs, params_); }
@@ -296,20 +316,26 @@ public:
 
     // now: the stand-in's bodies as read this frame; nextDtS: the coming physics step (clamped here); target
     // receives this frame's sampled pose.
-    DriverStep Step(PosePlayer& player, double nowMs, const FighterNow& nowRead, double nextDtS, bool snapBlocked, PoseFrame& target) {
+    DriverStep Step(PosePlayer& player, double nowMs, const FighterNow& nowRead, double nextDtS, bool snapBlocked, PoseFrame& target,
+                    const StepRules& rules = StepRules{}) {
         DriverStep s;
         FighterNow now = nowRead;
         s.divergedBones = DropDiverged(now);
-        s.struck = DetectImpact(nowMs, now);
-        if (s.struck) state_.NotifyImpact(nowMs, params_);   // yielding from this frame's command on
+        s.struck = DetectImpact(nowMs, now) && rules.nearOwn && nowMs >= impactFreeMs_;
+        if (s.struck) { state_.NotifyImpact(nowMs, params_); impactFreeMs_ = nowMs + params_.impactCooldownMs; }   // yielding from this frame's command on
         lastCmd_ = FighterCommand{};                          // until a command is computed below
         if (!player.Sample(static_cast<int64_t>(std::llround(nowMs)), target, &s.info, leadMs_)) return s;
         s.have = true;
         s.pelvisErrUu = BoneError(now, target, kBonePelvis);
         if (s.pelvisErrUu < 0.0) return s;   // no pelvis read: nothing to place it by, and no frame to servo from
+        const bool keep = PelvisNear(target.bones[kBonePelvis].pos, rules.avoid, kSnapClearUu) || (placed_ && s.pelvisErrUu < rules.keepUnderUu);
         if (!placed_ || s.info.cut) {
-            s.place = true;
-        } else if (state_.WantsSnap(nowMs, s.pelvisErrUu, params_) && !snapBlocked) {
+            if (!keep) s.place = true;
+            else {                       // pulled there softly; the snap below places it once the spot is clear
+                s.heldBack = placed_ = true;
+                state_.StartRamp(nowMs);
+            }
+        } else if (state_.WantsSnap(nowMs, s.pelvisErrUu, params_) && !snapBlocked && !keep) {
             s.place = s.snap = true;
         }
         FighterNow body = now;
@@ -322,7 +348,9 @@ public:
             state_.StartRamp(nowMs);
         }
         if (useAcc_) aim_.Observe(target, s.info.playTsExactMs, s.info.cut, s.info.stale);
-        s.cmd = ServoFighter(body, target, aim_, s.info.stale, ClampDt(nextDtS, params_), state_.Effective(nowMs, params_));
+        EffectiveParams eff = state_.Effective(nowMs, params_);
+        eff.addFloor = !rules.nearOwn;
+        s.cmd = ServoFighter(body, target, aim_, s.info.stale, ClampDt(nextDtS, params_), eff);
         lastCmd_ = s.cmd;
         return s;
     }
@@ -352,6 +380,7 @@ private:
     bool placed_ = false;
     AimBuilder aim_;
     ServoState state_;
+    double impactFreeMs_ = -1.0e300;                 // the next yield not before this (impactCooldownMs)
     FighterCommand lastCmd_{};                       // the command handed out last frame (empty: none)
     std::array<double, kContactBones.size()> dvPrev_ = MinusOnes();   // last frame's offset per contact body; -1 = none
 

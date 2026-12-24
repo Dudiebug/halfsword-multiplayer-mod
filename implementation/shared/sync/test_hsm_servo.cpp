@@ -486,7 +486,35 @@ static void TestReplicaParams() {
     CHECK(sd.Ramping(1100.0, ServoParams{}) && Near(sd.Effective(1000.0, ServoParams{}).capLinUu, ServoParams{}.capLinUu * 0.3));
 }
 
+// A body 60 uu behind an owner walking at 250 uu/s.
+static void TestCatchUpWhileWalking() {
+    const ServoParams p;
+    for (double dt : {1.0 / 30.0, 1.0 / 60.0})
+        for (bool addFloor : {false, true}) {
+            BodyNow b{}; b.rot = Q4{0, 0, 0, 1}; b.pos = V3{-60, 0, 0};
+            BodyTarget tg{}; tg.rot = Q4{0, 0, 0, 1}; tg.vel = V3{250, 0, 0};
+            for (double t = 0; t < 0.3; t += dt) {
+                const BodyTarget aim = ExtrapolateTarget(tg, dt);
+                const ServoCommand c = ClampToOwnerSpeed(ServoBody(b, aim, dt, p.gain, p.capLinUu, p.capAngDeg), b, aim, addFloor);
+                CHECK(c.vel.x <= (addFloor ? 550.0 : 300.0) + 1e-9);
+                b.pos.x += c.vel.x * dt; tg.pos.x += 250 * dt;
+            }
+            CHECK((tg.pos.x - b.pos.x < 5) == addFloor);
+        }
+    BodyNow b{}; b.rot = Q4{0, 0, 0, 1};
+    BodyTarget tg{}; tg.rot = Q4{0, 0, 0, 1};
+    const ServoCommand far{V3{5000, 0, 0}, V3{0, 0, 9000}};
+    ServoCommand c = ClampToOwnerSpeed(far, b, tg, true);          // at rest: as without
+    CHECK(Near(c.vel.x, kOwnerSpeedFloorLinUu, 1e-9) && Near(c.angVelDeg.z, kOwnerSpeedFloorAngDeg, 1e-9));
+    tg.angVelDeg = V3{0, 0, 400};
+    CHECK(Near(ClampToOwnerSpeed(far, b, tg, true).angVelDeg.z, 760, 1e-9));
+    tg.vel = V3{3000, 0, 0}; tg.angVelDeg = V3{0, 0, 4000};        // fast: the share is what counts
+    c = ClampToOwnerSpeed(far, b, tg, true);
+    CHECK(Near(c.vel.x, 3600, 1e-9) && Near(c.angVelDeg.z, 4800, 1e-9));
+}
+
 int main() {
+    TestCatchUpWhileWalking();
     TestRestConverges();
     TestConstantVelocityTracking();
     TestCapsEnforced();

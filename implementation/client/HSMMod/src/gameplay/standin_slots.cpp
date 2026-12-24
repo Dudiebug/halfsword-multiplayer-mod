@@ -35,7 +35,7 @@ double NowMs() {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-UObject* ObjField(UObject* o, const char* name) { UObject** p = o ? Field<UObject*>(o, name) : nullptr; return p ? *p : nullptr; }
+UObject* ObjField(UObject* o, const char* name) { return o ? ObjectIn(Field<UObject*>(o, name)) : nullptr; }
 
 // Willie_BP's slot variables and sheath constraints by slot (SheathSlots_Enum order: R 1, R 2, Back, L 1, L 2), each name
 // written out so tools/check_reflection.py sees it (as equip_sync.cpp).
@@ -169,7 +169,7 @@ std::array<Slot, kEquipSlots> ReadSlots(UObject* willie) {
         if (!s.weapon) continue;
         s.body = ObjField(s.weapon, "BaseMesh");
         if (g_scabbardFix && s.body && InScabbard(s.weapon)) s.scabbard = ObjField(s.weapon, "Scabbard");
-        s.own = game::Adapter::WeaponHeldBy(s.weapon, willie);
+        s.own = combat::SheathedOwn(game::Adapter::WeaponHeldBy(s.weapon, willie), s.live, game::Adapter::WeaponHolder(s.weapon) != nullptr);
         s.held = s.weapon == hands[0] || s.weapon == hands[1];
         s.anchor = plan[size_t(k)] && s.own && s.body;
         s.place = placePlan[size_t(k)] && s.own && s.body;

@@ -142,13 +142,13 @@ static void TestGateTruthTable() {
 // ---------------------------------------------------------------- limiter
 static void TestLimiter() {
     ClaimLimiter lim;
-    for (int i = 0; i < 4; ++i) CHECK(lim.Allow(7, "head"));
-    CHECK(!lim.Allow(7, "head"));          // 5th on the same (victim, bone) this tick: refused
+    for (int i = 0; i < kClaimLimiterMaxPerBoneTick; ++i) CHECK(lim.Allow(7, "head"));
+    CHECK(!lim.Allow(7, "head"));          // one more on the same (victim, bone) this tick: refused
     CHECK(lim.Allow(7, "arm_l"));          // a different bone is independent
     CHECK(lim.Allow(9, "head"));           // a different victim is independent
     lim.NewTick();
     CHECK(lim.Allow(7, "head"));           // new tick resets the counters
-    for (int i = 0; i < 3; ++i) CHECK(lim.Allow(7, "head"));
+    for (int i = 1; i < kClaimLimiterMaxPerBoneTick; ++i) CHECK(lim.Allow(7, "head"));
     CHECK(!lim.Allow(7, "head"));
 }
 
@@ -358,7 +358,10 @@ static void TestCoalescerStronger() {
     CHECK(bc.Allow(Key("thigh_l"), 100.0, 10) == Verdict::Coalesced);   // not stronger
     CHECK(bc.Allow(Key("calf_l"), 90.0, 15) == Verdict::Send);          // another part is another target
     CHECK(bc.Allow(Key("thigh_l"), 150.0, 20) == Verdict::Send);        // stronger: the one more
-    CHECK(bc.Allow(Key("thigh_l"), 500.0, 30) == Verdict::Coalesced);   // only one more per window
+    CHECK(bc.Allow(Key("thigh_l"), 160.0, 25) == Verdict::Coalesced);   // a little more is the same contact
+    CHECK(bc.Allow(Key("thigh_l"), 187.5, 26) == Verdict::Coalesced);   // the rise is strict
+    CHECK(bc.Allow(Key("thigh_l"), 500.0, 30) == Verdict::Send);        // the peak of the swing is never lost
+    CHECK(bc.Allow(Key("thigh_l"), 900.0, 35) == Verdict::Send);
     CHECK(bc.Allow(Key("thigh_l"), 0.0, 40) == Verdict::ZeroImpulse);
     CHECK(bc.Allow(Key("thigh_l"), 100.0, 250) == Verdict::Send);       // the next window
     BlowCoalescer z;                                                    // a graze that did nothing, then a real hit
@@ -366,7 +369,8 @@ static void TestCoalescerStronger() {
     CHECK(z.Allow(Key("hand_r"), 0.0, 5) == Verdict::ZeroImpulse);
     CHECK(z.Allow(Key("hand_r"), 5.0, 10) == Verdict::Send);
     CHECK(z.Allow(Key("hand_r"), 9.0, 20) == Verdict::Send);            // the one more
-    CHECK(z.Allow(Key("hand_r"), 12.0, 30) == Verdict::Coalesced);
+    CHECK(z.Allow(Key("hand_r"), 11.0, 30) == Verdict::Coalesced);
+    CHECK(z.Allow(Key("hand_r"), 12.0, 31) == Verdict::Send);
     BlowCoalescer nan;                                                  // a non-number or negative counts as zero
     CHECK(nan.Allow(Key("head"), std::nan(""), 0) == Verdict::ZeroImpulse);
     CHECK(nan.Allow(Key("head"), -3.0, 1) == Verdict::ZeroImpulse);
@@ -377,29 +381,35 @@ static void TestCoalescerStronger() {
     CHECK(cap.Allow(Key("head", "Blade", 1, 2), 3.0, 41) == Verdict::Send);
 }
 
-// Stuck-blade damage: one per 100 ms per (attacker, victim).
+// Stuck-blade damage: per blade and bone one per 100 ms, and a clearly stronger one between.
 static void TestStuckDamageLimiter() {
+    const auto K = [](uint8_t a, uint8_t v, int32_t blade = 7, const char* bone = "neck_02") { return StuckKey{a, v, blade, bone}; };
     StuckDamageLimiter l;
-    CHECK(l.Allow(1, 2, 0));                          // the first is always sent (even at t = 0)
-    CHECK(!l.Allow(1, 2, 1));                         // a physics tick later: refused
-    CHECK(!l.Allow(1, 2, 99.9));
-    CHECK(l.Allow(1, 2, 100));                        // the interval has passed
-    CHECK(!l.Allow(1, 2, 150));                       // a refusal does not restart the interval...
-    CHECK(l.Allow(1, 2, 200));                        // ...so this is 100 ms after the last send
-    CHECK(l.Allow(1, 3, 201));                        // another victim
-    CHECK(l.Allow(4, 2, 201));                        // another attacker
-    CHECK(l.Allow(2, 1, 201));                        // the reverse pair is its own
-    l.Forget(2);                                      // entity 2 left: both directions start over
-    CHECK(l.Allow(1, 2, 202));
-    CHECK(l.Allow(4, 2, 202));
-    CHECK(!l.Allow(1, 3, 202));                       // others untouched
-    CHECK(l.Allow(1, 3, 100000));
-    CHECK(l.Allow(1, 3, 5));                          // a clock that went back restarts
-    // Negative control: 60 Hz ticks for a second send 10, not 60.
+    CHECK(l.Allow(K(1, 2), 500, 5, 0));                      // the first is always sent (even at t = 0)
+    CHECK(!l.Allow(K(1, 2), 500, 5, 1) && !l.Allow(K(1, 2), 500, 5, 99.9));
+    CHECK(l.Allow(K(1, 2), 500, 5, 100));                    // the interval has passed
+    CHECK(!l.Allow(K(1, 2), 500, 5, 150));                   // a refusal does not restart the interval...
+    CHECK(l.Allow(K(1, 2), 500, 5, 200));                    // ...so this is 100 ms after the last send
+    CHECK(l.Allow(K(1, 3), 500, 5, 201) && l.Allow(K(4, 2), 500, 5, 201) && l.Allow(K(2, 1), 500, 5, 201));
+    CHECK(l.Allow(K(1, 2, 8), 500, 5, 201));                 // a second blade in the same body
+    CHECK(l.Allow(K(1, 2, 7, "head"), 500, 5, 201));         // the same blade, another bone
+    l.Forget(2);                                             // entity 2 left: both directions start over
+    CHECK(l.Allow(K(1, 2), 500, 5, 202) && l.Allow(K(4, 2), 500, 5, 202) && l.Allow(K(2, 1), 500, 5, 202));
+    CHECK(!l.Allow(K(1, 3), 500, 5, 202));                   // others untouched
+    CHECK(l.Allow(K(1, 3), 500, 5, 100000) && l.Allow(K(1, 3), 500, 5, 5));   // a clock that went back restarts
+    // The skull reached: an ordinary call first, the deadly one in the same tick.
+    StuckDamageLimiter s;
+    CHECK(s.Allow(K(1, 2), 800, 60, 0) && s.Allow(K(1, 2), 1000, 1000, 0));
+    CHECK(!s.Allow(K(1, 2), 1200, 1100, 1) && !s.Allow(K(1, 2), 900, 5000, 1));   // a little more; weaker but sharper
+    CHECK(s.Allow(K(1, 2), 1500, 0, 2) && s.Allow(K(1, 2), 9000, 0, 3));
+    CHECK(!s.Allow(K(1, 2), 90000, 0, 4));                   // at most kStuckExtras in one interval
+    CHECK(s.Allow(K(5, 2), 0, 0, 0) && !s.Allow(K(5, 2), 0, 0, 1) && s.Allow(K(6, 2), 500, 0, 0) && !s.Allow(K(6, 2), 501, 0, 1));   // blunt: 0 after 0 is no rise
+    CHECK(s.Allow(K(1, 2), 1, 0, 100));                      // the next interval starts over
+    // Negative control: 60 Hz ticks for a second send 10 a blade, not 60, and one blade takes nothing from the other.
     StuckDamageLimiter hz;
-    int sent = 0;
-    for (int i = 0; i < 60; ++i) sent += hz.Allow(1, 2, 1000.0 + i * (1000.0 / 60.0));
-    CHECK(sent == 10);
+    int a = 0, b = 0;
+    for (int i = 0; i < 60; ++i) { a += hz.Allow(K(1, 2, 1), 500, 5, 1000.0 + i * (1000.0 / 60.0)); b += hz.Allow(K(1, 2, 2), 400, 5, 1000.0 + i * (1000.0 / 60.0)); }
+    CHECK(a == 10 && b == 10);
 }
 
 static void TestCoalescerKeys() {
@@ -414,17 +424,17 @@ static void TestCoalescerKeys() {
 
 static void TestCoalescerCap() {
     // Forty strengthening contacts in one second on eight parts: each would send five times (a window opens every
-    // 400 ms, one stronger contact 200 ms later), the cap lets the first twelve through.
+    // 400 ms, one stronger contact 200 ms later), the cap lets the first twenty through.
     const char* bones[] = {"head", "pelvis", "hand_l", "hand_r", "thigh_l", "thigh_r", "foot_l", "foot_r"};
     BlowCoalescer bc;
     int sent = 0, capped = 0;
     for (int i = 0; i < 40; ++i) {
         const Verdict v = bc.Allow(Key(bones[i % 8]), 100.0 + i, 25.0 * i);
-        CHECK(v == (i < 12 ? Verdict::Send : Verdict::Capped));
+        CHECK(v == (i < kClaimsPerSecond ? Verdict::Send : Verdict::Capped));
         sent += v == Verdict::Send;
         capped += v == Verdict::Capped;
     }
-    CHECK(sent == 12 && capped == 28);
+    CHECK(sent == 20 && capped == 20);
     CHECK(bc.Allow(Key("head", "Blade", 1, 3), 10.0, 500) == Verdict::Send);    // per (attacker, victim)
     CHECK(bc.Allow(Key("head", "Blade", 5, 2), 10.0, 500) == Verdict::Send);
     CHECK(bc.Allow(Key("calf_l"), 10.0, 999) == Verdict::Capped);               // the first send is 999 ms old
@@ -434,7 +444,7 @@ static void TestCoalescerCap() {
 
 static void TestCoalescerForget() {
     BlowCoalescer bc;
-    for (int i = 0; i < 12; ++i) {                                            // twelve components fill the cap
+    for (int i = 0; i < kClaimsPerSecond; ++i) {                              // this many components fill the cap
         const std::string comp = "Part" + std::to_string(i);
         CHECK(bc.Allow(Key("head", comp.c_str(), 1, 2), 10.0, i) == Verdict::Send);
     }
@@ -907,7 +917,36 @@ static void TestCapBlowSpeed() {
     CHECK(!CapBlowSpeed(v));
 }
 
+// Two swings of one attacker on one bone, bunched by the network.
+static void TestReplayGate() {
+    ReplayGate g;
+    HitClaim c; c.attacker = 1; c.victim = 2; c.hitBone = "Head"; c.attackerTsMs = 1000;
+    CHECK(!g.Opens(c));                                      // nothing before it
+    g.Passed(c);
+    HitClaim d = c; d.hitBone = "head";
+    d.attackerTsMs = 1199; CHECK(!g.Opens(d));
+    d.attackerTsMs = 1200; CHECK(g.Opens(d));
+    d.attackerTsMs = 801; CHECK(!g.Opens(d));                // out of order
+    d.attackerTsMs = 800; CHECK(g.Opens(d));
+    d.attackerTsMs = 5000;
+    HitClaim e = d; e.attacker = 3; CHECK(!g.Opens(e));      // two attackers keep solo's rule
+    e = d; e.hitBone = "pelvis"; CHECK(!g.Opens(e));
+    e = d; e.victim = 4; CHECK(!g.Opens(e));
+    g.Forget(1); CHECK(!g.Opens(d));
+    g.Passed(c); g.Forget(2); CHECK(!g.Opens(d));
+    c.attackerTsMs = 0xFFFFFFF0u; g.Passed(c); d.attackerTsMs = 200; CHECK(g.Opens(d));   // the clock's wrap
+    d.attackerTsMs = 100; CHECK(!g.Opens(d));
+}
+
+static void TestParryTonus() {
+    CHECK(ParryTonus(100, 100, false) == 100 && ParryTonus(100, 25, false) == 50 && ParryTonus(10, 100, false) == 40);
+    CHECK(ParryTonus(100, 100, true) == 0 && ParryTonus(std::nan(""), 100, false) == 0 && ParryTonus(100, std::nan(""), false) == 0);
+    CHECK(ParryTonus(-5, 100, false) == 0);
+}
+
 int main() {
+    TestReplayGate();
+    TestParryTonus();
     TestBoneFrameRoundTrip();
     TestBiteNormal();
     TestScaledBoneFrame();

@@ -516,7 +516,20 @@ static void TestStuckBlades() {
     CHECK(f.size() == 1 && t.Count() == 0);
 }
 
+static void TestMortalCut() {
+    MortalCutWatch w;
+    CHECK(!w.Update(0, kTorsoCutBit, false) && !w.Update(1499, kTorsoCutBit | 1u, false));
+    CHECK(w.Update(1500, kTorsoCutBit, false) && !w.Update(1501, kTorsoCutBit, false) && !w.Update(9000, kTorsoCutBit, false));
+    CHECK(!w.Update(9001, 0, false) && !w.Update(9002, kTorsoCutBit, false) && w.Update(10502, kTorsoCutBit, false));   // a new body, cut again
+    w.Reset(); CHECK(!w.Update(20000, kTorsoCutBit, false) && w.Update(21500, kTorsoCutBit, false));
+    MortalCutWatch d;
+    CHECK(!d.Update(0, kTorsoCutBit, true) && !d.Update(5000, kTorsoCutBit, true));                                   // already dead
+    MortalCutWatch o;
+    CHECK(!o.Update(0, ~kTorsoCutBit, false) && !o.Update(5000, ~kTorsoCutBit, false));                               // any other part
+}
+
 int main() {
+    TestMortalCut();
     TestSpawnBoneTable();
     TestCaptureAndReplayFrame();
     TestCaptureRefusesAndTrims();

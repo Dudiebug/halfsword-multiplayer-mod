@@ -25,6 +25,24 @@
 
 namespace hsm::combat {
 
+// A fighter cut in half: 0.6.1.5 lets one live on until a timeline ends (23 s in a test), with the round and the kill waiting.
+// Fires once, kMortalCutMs after the torso part was reported off and the fighter still lives.
+constexpr double kMortalCutMs = 1500;
+constexpr uint32_t kTorsoCutBit = 1u << 2;       // Enum_DismembermentPart 2
+class MortalCutWatch {
+public:
+    bool Update(double nowMs, uint32_t severedMask, bool dead) {
+        if (!(severedMask & kTorsoCutBit) || dead) { running_ = fired_ = false; return false; }
+        if (!running_) { running_ = true; since_ = nowMs; }
+        if (fired_ || nowMs - since_ < kMortalCutMs) return false;
+        return fired_ = true;
+    }
+    void Reset() { *this = MortalCutWatch{}; }
+private:
+    double since_ = 0;
+    bool running_ = false, fired_ = false;
+};
+
 constexpr uint8_t kSeverParts = 15;              // Enum_DismembermentPart 0..14
 constexpr size_t kSeverMaxMarkers = 16;          // overlapped markers carried per claim (blood spots)
 constexpr double kSeverMaxExtent = 2000.0;       // uu; the game's boxes are (100, 500, 100)

@@ -32,7 +32,7 @@ void AbyssCoop::Tick(Adapter& adapter, double nowMs, UObject* me, const std::vec
         FVector at = me ? adapter.ActorLocation(me) : FVector{};
         *last = FVector{at.x, at.y, 0};
         ++pinned_;
-        if (!loggedPin_) { loggedPin_ = true; HSM_LOG("abyss: the level's own enemy spawner is held shut for this session (the host spawns every zombie)"); }
+        if (!loggedPin_) { loggedPin_ = true; HSM_LOG("abyss: the level's own enemy spawner is held shut for this session (the host brings in every enemy)"); }
     }
     if (nowMs < nextFloorMs_) return;
     nextFloorMs_ = nowMs + kFloorEveryMs;

@@ -116,6 +116,7 @@ const char* OutcomeName(ReportOutcome o) {
 Result Judge(ReportJob job, const char* what, const Response& r) {
     Result res;
     res.job = job;
+    res.sent = r.sent;
     res.verdict = JudgeReportAnswer(job, r.transport, r.sent, r.status, r.body);
     HSM_LOG("report: %s -> status %u, transport %d (winerror %u), sent %d: %s%s%s", what, r.status, int(r.transport), r.winError, r.sent ? 1 : 0,
             OutcomeName(res.verdict.outcome), res.verdict.reason.empty() ? "" : ", ", res.verdict.reason.c_str());

@@ -8,6 +8,7 @@
 #include "gameplay/adapter.h"
 #include "gameplay/standin_rig.h"
 #include "combat/hsm_claimcheck.h"
+#include "combat/hsm_sever.h"
 #include "hsm_owner.h"
 #include "sync/hsm_netstats.h"
 #include "sync/hsm_poseplay.h"
@@ -57,8 +58,11 @@ private:
         bool havePelvis = false, failLogged = false;
         combat::SelfPoseHistory history;   // rev 42: what the claim check rewinds
         sync::DivergeWatch diverge;        // #3906/#3907: the body's own bones out of the world
+        combat::MortalCutWatch mortal;     // cut in half and still alive
+        uint32_t severed = 0;              // the parts off, as its last vitals had them
         sync::PoseIdentitySender ids;      // rev 57: what this stream's weapon identities last sent
     };
+    static void NoteVitals(Adapter& adapter, uint8_t entity, ue::UObject* willie, Owned& o, const VitalsMsg& v, double nowMs);
     std::array<std::unique_ptr<Owned>, kMaxWillies + 1> owned_{};
     double startMs_ = 0, prevDtS_ = 0;
     sync::SlowFrameMeter slowFrames_;   // item 7a: this machine's frames past 25 ms (a pose still goes each one)

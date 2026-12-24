@@ -27,11 +27,7 @@ struct FObjArray { UObject** data = nullptr; int32_t num = 0, max = 0; };   // a
 constexpr const char* kHookOwner = "fxsync";
 constexpr uint64_t kLogFirst = 10;   // the first reports and replays are logged in full (test evidence)
 constexpr double kVoiceRateMin = 0.0, kVoiceRateMax = 2.0;  // clamp voice rate
-constexpr double kPaintWaitMs = 1500.0;   // longest an armour change waits for its fighter's paint tasks (T5)
-// A strip request is not applied mid-paint at all (pre24 tester feedback: a crash stripping a bleeding-out fighter): it
-// waits this long for the paint to go quiet, then is dropped (the stripper can try again).
-constexpr double kStripWaitMaxMs = 6000.0;
-constexpr size_t kHeldMax = 64;           // armour changes held at once; beyond it they apply at once, as before
+constexpr double kStripStaleMs = 6000.0;   // an older strip request is dropped; the stripper can try again
 constexpr uint32_t kPaintLogFirst = 20;
 constexpr double kWoundRetryMs = 1500.0;   // longest a wound waits for its stand-in's Box Vertex Paint gate to open
 constexpr double kCrossbowOwedMs = 2000.0;   // #4118: longest a crossbow report waits for its stand-in to hold a crossbow again
@@ -91,6 +87,8 @@ int MapCount(UObject* obj, const char* name) {
     std::memcpy(&freed, map + 52, sizeof freed);
     return num >= freed && num - freed <= 4096 ? num - freed : 0;
 }
+// Its owner reports it dead, fallen or knocked out.
+bool ReportedDown(const VitalsMsg& v) { return (v.flags & 7u) != 0 || v.health <= 0.f; }
 // Box Vertex Paint's four busy flags on a fighter (Willie_BP.cpp:2206, build 26568321; combat::BoxVertexPaintBusy).
 bool PaintFlagsBusy(UObject* willie) {
     return combat::BoxVertexPaintBusy(Flag(willie, "Dismemberment In Process"), Flag(willie, "Armor Swap In Process"),
@@ -401,11 +399,12 @@ void FxSync::OnRemoveArmor(ScriptCall& c) {
         strip = entity != 0;
     }
     if (!entity) return;
+    gate_.NoteChanged(entity, SteadyNowMs());   // its new paint tasks start now: the next change waits for a quiet time of its own
     uint8_t slot = 0;
     FTransform t{};
     if (!c.get("Slot", slot) || !c.get("SpawnTransform", t)) return;
     // T5 evidence: the game's own Remove Armor while that fighter's paint tasks still run (the mod cannot hold this one).
-    if (!strip && paintBusyOwnLogged_ < kPaintLogFirst && PaintBusy(self))
+    if (!strip && paintBusyOwnLogged_ < kPaintLogFirst && adapter_->PaintTasksQueued(self) == PaintQueueState::Busy)
         HSM_LOG("fx: the game removed armour slot %u from my e%u while its paint tasks were still queued (%u)", unsigned(slot),
                 entity, ++paintBusyOwnLogged_);
     PaintFxMsg m;
@@ -442,11 +441,17 @@ void FxSync::OnStripBegin(ScriptCall& c) {
         }
     }
     const VitalsMsg* v = entity ? standIns_->Vitals(entity) : nullptr;
-    if (!v || !((v->flags & 7u) != 0 || v->health <= 0.f) || Flag(target, "Fallen")) return;
-    // A bleeding body's paint tasks read the armour being swapped (the engine's vertex-paint crash): while they are queued
-    // the stand-in stays not Fallen, so the stock strip does nothing this time (the stripper's next try gets through).
-    if (PaintBusy(target)) {
-        if (n_.stripHeld++ < 10) HSM_LOG("fx: strip of e%u's stand-in held back (its paint tasks are still queued)", entity);
+    if (!v || !ReportedDown(*v) || Flag(target, "Fallen")) return;
+    // A bleeding body's paint tasks read the armour being swapped (the engine's vertex-paint crash). The stock strip cannot
+    // wait, so unless the queue has been quiet (Tick looks at every stand-in that is down) the stand-in stays not Fallen and
+    // the strip does nothing this time (the stripper's next try gets through).
+    const PaintQueueState paint = adapter_->PaintTasksQueued(target);
+    const double now = SteadyNowMs();
+    gate_.Observe(entity, paint, now);
+    if (!gate_.Quiet(entity, now)) {
+        if (n_.stripHeld++ < 10)
+            HSM_LOG("fx: strip of e%u's stand-in held back (its paint queue has not been quiet for %.0f ms; now %s)", entity,
+                    combat::kPaintQuietMs, PaintQueueStateName(paint));
         return;
     }
     if (!SetBool(target, "Fallen", true)) return;
@@ -626,7 +631,7 @@ void FxSync::Forget(uint8_t entity) {
     limiter_.Forget(entity);
     rxLimiter_.Forget(entity);
     gate_.Forget(entity);
-    held_.erase(std::remove_if(held_.begin(), held_.end(), [entity](const Held& h) { return h.m.entity == entity; }), held_.end());
+    armourHeld_.Forget(entity);
     woundRetry_.erase(std::remove_if(woundRetry_.begin(), woundRetry_.end(), [entity](const Held& h) { return h.m.entity == entity; }),
                       woundRetry_.end());
 }
@@ -636,40 +641,23 @@ UObject* FxSync::ArmorTarget(const PaintFxMsg& m) {
     return standIns_->ActorOf(m.entity);
 }
 
-// HasAnyTasksQueuedUp on the fighter's VertexPaintDetectionComponent (REVERSE_ENGINEERING.md: check it before changing
-// a painted mesh). False when the component or the call is missing: the change then goes ahead as before.
-bool FxSync::PaintBusy(UObject* willie) {
-    if (!willie || !adapter_) return false;
-    if (!paintClassLooked_) {
-        paintClassLooked_ = true;
-        paintClass_ = FindClass("VertexPaintDetectionComponent");
-        HSM_LOG("fx: paint component class %s (armour changes %s for paint tasks)", paintClass_ ? "ok" : "MISSING",
-                paintClass_ ? "wait" : "do not wait");
-    }
-    if (!paintClass_) return false;
-    Call get(willie, "GetComponentByClass");
-    get.set<UClass*>("ComponentClass", paintClass_);
-    UObject* comp = get.valid() && get.invoke() ? get.get<UObject*>("ReturnValue") : nullptr;
-    if (!comp) return false;
-    Call busy(comp, "HasAnyTasksQueuedUp");
-    return busy.valid() && busy.invoke() && busy.get<bool>("ReturnValue");
-}
-
 void FxSync::Apply(const PaintFxMsg& m) {
     if (!active_) return;
     const double now = SteadyNowMs();
-    if (ChangesArmor(m)) {
+    if (ChangesArmor(m)) {   // never made here: Tick makes it once its fighter's paint queue has been quiet (T5)
         gate_.NoteArmour(m.entity, now);
-        if (held_.size() < kHeldMax) {
-            const bool queued = std::any_of(held_.begin(), held_.end(), [&m](const Held& h) { return h.m.entity == m.entity; });
-            gate_.Observe(m.entity, PaintBusy(ArmorTarget(m)), now);
-            // Held until the paint component has been idle for a quarter second without a break, not just now (T5).
-            if (queued || !gate_.Quiet(m.entity, now)) { held_.push_back({m, now}); return; }   // keeps the order per fighter
+        if (!armourHeld_.Push(m, now)) {
+            ++n_.skipped;
+            if (n_.armourRefused++ < kLogFirst)
+                HSM_LOG("fx: armour change (%s) on e%u refused: %zu are waiting already (%llu)", KindName(m.kind), m.entity,
+                        armourHeld_.Size(), static_cast<unsigned long long>(n_.armourRefused));
         }
-    } else if (m.kind == FxKind::Blood || m.kind == FxKind::Wound) {
-        // Blood and wound paint start the tasks that read the armour piece being swapped: dropped for a second after a change.
-        if (gate_.BloodHeld(m.entity, now) ||
-            std::any_of(held_.begin(), held_.end(), [&m](const Held& h) { return h.m.entity == m.entity; })) { ++n_.skipped; return; }
+        return;
+    }
+    // Blood and wound paint start the tasks that read the armour piece being swapped: dropped for a second after a change.
+    if ((m.kind == FxKind::Blood || m.kind == FxKind::Wound) && (gate_.BloodHeld(m.entity, now) || armourHeld_.Waiting(m.entity))) {
+        ++n_.skipped;
+        return;
     }
     ApplyNow(m);
 }
@@ -695,31 +683,31 @@ void FxSync::Tick() {
             ApplyNow(h.m);
         }
     }
-    if (held_.empty()) return;
-    if (!active_) { held_.clear(); return; }
+    if (!active_) return;
     const double now = SteadyNowMs();
-    std::set<uint8_t> waiting;   // a fighter whose first held change still waits keeps its later ones too
-    std::vector<Held> todo, keep;
-    todo.swap(held_);
-    for (Held& h : todo) {
-        if (waiting.count(h.m.entity)) { keep.push_back(std::move(h)); continue; }
-        const bool timedOut = now - h.since >= kPaintWaitMs;
-        gate_.Observe(h.m.entity, PaintBusy(ArmorTarget(h.m)), now);
-        if (!timedOut && !gate_.Quiet(h.m.entity, now)) { waiting.insert(h.m.entity); keep.push_back(std::move(h)); continue; }
-        if (timedOut && combat::IsStripRequest(h.m) && !gate_.Quiet(h.m.entity, now)) {
-            if (now - h.since < kStripWaitMaxMs) { waiting.insert(h.m.entity); keep.push_back(std::move(h)); continue; }
-            ++n_.skipped;
-            HSM_LOG("fx: strip of armour slot %u from my e%u dropped: its paint tasks stayed busy for %.0f ms", unsigned(h.m.rate),
-                    h.m.entity, now - h.since);
-            continue;
-        }
-        if (paintWaitsLogged_ < kPaintLogFirst)
-            HSM_LOG("fx: armour change (%s) on e%u waited %.0f ms for its paint tasks%s (%u)", KindName(h.m.kind), h.m.entity,
-                    now - h.since, timedOut ? ", gave up waiting" : "", ++paintWaitsLogged_);
-        gate_.NoteArmour(h.m.entity, now);
-        ApplyNow(h.m);
+    // The stock strip of a stand-in that is down cannot wait (OnStripBegin), so its queue is looked at beforehand.
+    for (uint8_t e = 1; e <= kMaxWillies; ++e) {
+        const VitalsMsg* v = standIns_->Vitals(e);
+        UObject* standIn = v && ReportedDown(*v) && !armourHeld_.Waiting(e) ? standIns_->ActorOf(e) : nullptr;
+        if (standIn) gate_.Observe(e, adapter_->PaintTasksQueued(standIn), now);
     }
-    held_.swap(keep);
+    armourHeld_.Tick(gate_, now,
+        [this](const PaintFxMsg& m) {   // no body to change: nothing to wait for, ApplyNow skips it
+            UObject* target = ArmorTarget(m);
+            return target ? adapter_->PaintTasksQueued(target) : PaintQueueState::Absent;
+        },
+        [this](const PaintFxMsg& m, double waitedMs) {
+            if (paintWaitsLogged_ < kPaintLogFirst || waitedMs >= combat::kArmourLateMs)
+                HSM_LOG("fx: armour change (%s) on e%u waited %.0f ms for a quiet paint queue (%u)", KindName(m.kind), m.entity,
+                        waitedMs, ++paintWaitsLogged_);
+            // A strip is a wish, not a change its owner made: after this long the fighter may have been up and down again.
+            if (combat::IsStripRequest(m) && waitedMs > kStripStaleMs) { ++n_.skipped; return; }
+            ApplyNow(m);
+        },
+        [](const PaintFxMsg& m, double waitedMs, PaintQueueState state) {
+            HSM_LOG("fx: armour change (%s) on e%u still waits after %.0f ms (paint queue %s); it stays held until the queue is quiet",
+                    KindName(m.kind), m.entity, waitedMs, PaintQueueStateName(state));
+        });
 }
 
 void FxSync::ApplyNow(const PaintFxMsg& m) {
@@ -753,8 +741,7 @@ void FxSync::ApplyNow(const PaintFxMsg& m) {
 // ---------------------------------------------------------------- crossbows (rev 43, combat/hsm_crossbow_fx.h)
 
 UObject* FxSync::CrossbowIn(UObject* willie, int hand) {
-    UObject** held = willie ? Field<UObject*>(willie, hand == 0 ? "Weapon R" : "Weapon L") : nullptr;
-    UObject* w = held ? *held : nullptr;
+    UObject* w = willie ? ObjectIn(Field<UObject*>(willie, hand == 0 ? "Weapon R" : "Weapon L")) : nullptr;
     if (!w || IsGarbage(w)) return nullptr;
     const UClass* cls = ClassOf(w);
     auto it = crossbowClass_.find(cls);
@@ -1263,12 +1250,12 @@ std::string FxSync::HealthLine() {
     const Counters& a = n_;
     const Counters& b = reported_;
     auto d = [](uint64_t now, uint64_t before) { return static_cast<unsigned long long>(now - before); };
-    char line[512];
-    std::snprintf(line, sizeof line, "fx: sent blood %llu wounds %llu pain %llu hits %llu armour %llu crossbow %llu (limited %llu nobone %llu noname %llu passed-on %llu) | replayed %llu (crossbow %llu, skipped %llu failed %llu) | refused rx-limit %llu name %llu bone %llu scan-limit %llu",
+    char line[560];
+    std::snprintf(line, sizeof line, "fx: sent blood %llu wounds %llu pain %llu hits %llu armour %llu crossbow %llu (limited %llu nobone %llu noname %llu passed-on %llu) | replayed %llu (crossbow %llu, skipped %llu failed %llu) | refused rx-limit %llu name %llu bone %llu scan-limit %llu | %zu armour change(s) waiting",
                   d(a.blood, b.blood), d(a.wounds, b.wounds), d(a.pains, b.pains), d(a.hits, b.hits), d(a.armor, b.armor), d(a.crossbow, b.crossbow), d(a.limited, b.limited), d(a.noBone, b.noBone), d(a.noName, b.noName), d(a.passedOn, b.passedOn),
                   d(a.applied, b.applied), d(a.crossbowReplayed, b.crossbowReplayed),
                   d(a.skipped, b.skipped), d(a.failed, b.failed), d(a.rxLimited, b.rxLimited), d(a.badName, b.badName), d(a.badBone, b.badBone),
-                  d(a.scanLimited, b.scanLimited));
+                  d(a.scanLimited, b.scanLimited), armourHeld_.Size());
     reported_ = n_;
     return line;
 }

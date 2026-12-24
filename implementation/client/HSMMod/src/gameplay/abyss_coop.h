@@ -15,6 +15,7 @@ public:
     // me: player 0 here, or null. others: every other fighter this machine shows (stand-ins, the host's bots).
     void Tick(Adapter& adapter, double nowMs, ue::UObject* me, const std::vector<ue::UObject*>& others);
     void Clear(Adapter& adapter);   // session over: our tiles go; a level change: they went with the level (pass the new one)
+    int SoulsLeft() const { return Live(level_) ? Adapter::ArrayNum(level_.obj, "Current Opponents") : -1; }   // a career's souls yet to come, -1 unreadable
     std::string HealthLine() const;
 private:
     struct Ref { ue::UObject* obj = nullptr; int32_t index = -1; };

@@ -130,7 +130,7 @@ void ObjectSync::MapReset(double nowMs, uint8_t flags) {
         c.haveStart = true;
         c.alive = adapter_->StillValid(w.actor, w.index);
         c.held = c.alive && ObjectField(w.actor, 0) != nullptr;
-        c.classKnown = c.alive || WeaponClassByHash(w.classHash, nowMs) != nullptr;
+        c.classKnown = c.alive || !w.item.empty() || WeaponClassByHash(w.classHash, nowMs) != nullptr;
         const ResetAction a = PlanReset(c);
         resetTally_.Count(a);
         if (a == ResetAction::Skip) ++noClass;
@@ -263,14 +263,22 @@ void ObjectSync::ResetWeapon(size_t i, ResetAction action, double nowMs) {
         return;
     }
     if (action != ResetAction::Respawn) return;
-    UClass* cls = WeaponClassByHash(w.classHash, nowMs);
-    UObject* a = cls ? adapter_->SpawnActorAt(cls, w.at, w.rot) : nullptr;
+    UObject* a = nullptr;
+    if (!w.item.empty())
+        if (UClass* own = adapter_->LoadClassBlocking(w.cls)) {
+            std::string why;
+            a = adapter_->SpawnItemFromState(w.item, crypt::kItemWeapon, own, w.at, w.rot, why);
+            if (!a) HSM_LOG("reset: a level weapon could not be made from its passport (%s)", why.c_str());
+        }
+    const bool passport = a != nullptr;
+    UClass* cls = a ? nullptr : WeaponClassByHash(w.classHash, nowMs);
+    if (!a) a = cls ? adapter_->SpawnActorAt(cls, w.at, w.rot) : nullptr;
     if (!a) { HSM_LOG("reset: a level weapon could not be spawned again (%s)", cls ? "the spawn failed" : "its class is not loaded"); return; }
     w.actor = a;
     w.index = ObjectIndex(a);
     PlaceActor(a, w.at, w.rot);
     static uint64_t spawned = 0;
-    if (++spawned <= kLogFirstSpawns) HSM_LOG("reset: %s is back on its spot", ObjectName(a).c_str());
+    if (++spawned <= kLogFirstSpawns) HSM_LOG("reset: %s is back on its spot, %s", ObjectName(a).c_str(), passport ? "with its passport" : "class only");
 }
 
 }  // namespace hsm::game

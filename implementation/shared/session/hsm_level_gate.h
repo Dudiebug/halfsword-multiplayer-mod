@@ -112,4 +112,21 @@ private:
     std::map<uint8_t, double> last_;
 };
 
+// A stand-in whose spawn failed is tried again, at RecreateLimiter's pace, kTries times in all.
+class SpawnRetry {
+public:
+    static constexpr int kTries = 5;
+    bool Failed(uint8_t entity) {   // true: given up
+        if (++failed_[entity] < kTries) return false;
+        failed_.erase(entity);
+        return true;
+    }
+    bool Waiting(uint8_t entity) const { return failed_.count(entity) != 0; }
+    void Done(uint8_t entity) { failed_.erase(entity); }
+    void Clear() { failed_.clear(); }
+
+private:
+    std::map<uint8_t, int> failed_;
+};
+
 }  // namespace hsm

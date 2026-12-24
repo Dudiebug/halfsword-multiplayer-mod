@@ -18,6 +18,10 @@ using namespace hsm::game::hands;
 // so a stand-in's hand also asks the slots (SlotsOf, combat::LeftHandIntoSlot).
 
 // A fighter's five slot variables (SheathSlots_Enum order), each name written out so tools/check_reflection.py sees it.
+static UClass* GripOf(UObject* weapon) {
+    UClass** p = Field<UClass*>(weapon, "Grip Module");
+    return p ? *p : nullptr;
+}
 static std::array<const void*, combat::kEquipSlots> SlotsOf(UObject* willie) {
     std::array<const void*, combat::kEquipSlots> out{};
     UObject** f[combat::kEquipSlots] = {Field<UObject*>(willie, "Weapon Slot R 1"), Field<UObject*>(willie, "Weapon Slot R 2"),
@@ -380,6 +384,7 @@ void ObjectSync::MatchHand(uint8_t e, UObject* standIn, int h, std::array<UObjec
     f.poseClass = pose.classHash;
     f.poseSinceMs = pose.sinceMs;
     f.tokenKnown = env_.equipToken(e, h, f.token);
+    if (f.tokenKnown && f.token >= 1 && f.token <= combat::kEquipSlots) f.tokenSlotEmpty = !SlotsOf(standIn)[size_t(f.token - 1)];
     f.holding = sh.held != nullptr;
     f.boundMs = standInHands_[e].boundMs;
     f.heldClass = sh.heldClass;
@@ -621,13 +626,18 @@ bool ObjectSync::Attach(uint8_t e, UObject* standIn, int h, const StandIns::Pose
         else if (gp.why == sync::PickWhy::AmbiguousNear || gp.why == sync::PickWhy::AmbiguousFar) {
             refused = true;
             spawnRefused = g_weaponRefusedSpawn && sync::SpawnAfterRefusal(gp.why, nowMs - pose.sinceMs);
-            if (nowMs - sh.pickLogMs >= kPickLogMs) {
+            if (sync::TakeNearTie(gp.why, nowMs - pose.sinceMs)) {
+                refused = false;
+                pick = gp.nearest;
+                HSM_LOG("props: stand-in of e%u hand %d: %d alike of class %08x lie together; took the nearest (%.0f uu)", e, h, gp.inRange, pose.classHash, gp.distUu);
+            } else if (nowMs - sh.pickLogMs >= kPickLogMs) {
                 sh.pickLogMs = nowMs;
                 HSM_LOG("props: stand-in of e%u hand %d: pick refused, class %08x: %d copies within %.0f uu, nearest %.0f uu, %s; waits", e, h, pose.classHash,
                         gp.inRange, gp.why == sync::PickWhy::AmbiguousNear ? sync::kAttachRadiusUu : sync::kAttachFarRadiusUu, gp.distUu,
                         gp.why == sync::PickWhy::AmbiguousNear ? "the two nearest are too close to tell apart" : "none is near enough to be the owner's alone");
             }
-        }
+        } else if (gp.why == sync::PickWhy::None && !loose.empty())   // every copy lies farther off
+            spawnRefused = g_weaponRefusedSpawn && sync::SpawnAfterRefusal(gp.why, nowMs - pose.sinceMs);
     } else {
         pick = sync::PickAttach(loose, pose.classHash, pose.pos, pose.firstPos);
         if (pick < 0 && (pick = sync::PickAttachFar(loose, pose.classHash, pose.pos, pose.firstPos)) >= 0)
@@ -688,17 +698,26 @@ UClass* ObjectSync::WeaponClassByHash(uint32_t classHash, double nowMs) {
 }
 
 // The game's own spawn: "Set Up Right/Left Hand Weapon" with no weapon and a class spawns one of that class at the hand's
-// socket, gives it the (here empty) Weapon Passport and takes it into the hand (Willie_BP.cpp:6044). An empty passport
-// leaves a built weapon's own modules (only the bare ModularWeaponBP_C, never spawned here, takes its look from it).
+// socket, gives it the Weapon Passport and takes it into the hand (Willie_BP.cpp:6044). The weapon's BeginPlay takes its blade,
+// guard, grip and pommel from that passport and stops at one without a grip (ModularWeaponBP.cpp:1239), so an empty one leaves
+// nothing to see: the passport of another weapon of this class here is given, when there is one.
 bool ObjectSync::SpawnIntoHand(uint8_t e, UObject* standIn, int h, uint32_t classHash) {
     UClass* cls = weaponClasses_.count(classHash) ? weaponClasses_[classHash].first : nullptr;
     bool ok = false;
+    UObject* model = nullptr;
     if (cls) {
         // A torn-off hand takes nothing (Willie_BP.cpp:9180 / :8544); the weapon the game spawns is born simulating, nothing
         // of the mod's has frozen it, so no EnableSimulation here (unlike TakeIntoHand).
         if (HandTornOff(standIn, h)) return false;
         Call c(standIn, h == 0 ? "Set Up Right Hand Weapon" : "Set Up Left Hand Weapon");
         c.set<UClass*>("Weapon Class", cls).set<bool>("Don't Save", true);
+        FProperty* passport = FindProperty(cls, "Weapon Passport");
+        for (UObject* o : adapter_->WeaponActors()) {
+            if (ClassHashOf(o) != classHash || !GripOf(o)) continue;
+            model = o;
+            break;
+        }
+        if (model && passport) c.setFrom(h == 0 ? "Str Weapon Passport" : "Weapon Passport", reinterpret_cast<uint8_t*>(model) + PropertyOffset(passport));
         ok = c.valid() && c.invoke();
     }
     UObject* w = ok ? ObjectField(standIn, h == 0 ? 1 : 2) : nullptr;
@@ -709,8 +728,9 @@ bool ObjectSync::SpawnIntoHand(uint8_t e, UObject* standIn, int h, uint32_t clas
         return false;
     }
     if (++n_.spawned <= kLogFirst)
-        HSM_LOG("props: stand-in of e%u hand %d: no %s lies here, so it got one of its own (%s)", e, h,
-                ObjectName(reinterpret_cast<UObject*>(cls)).c_str(), ObjectName(w).c_str());
+        HSM_LOG("props: stand-in of e%u hand %d: no %s lies here, so it got one of its own (%s), %s%s; grip %s", e, h,
+                ObjectName(reinterpret_cast<UObject*>(cls)).c_str(), ObjectName(w).c_str(), model ? "with the passport of " : "with no passport",
+                model ? ObjectName(model).c_str() : "", GripOf(w) ? "there" : "MISSING: nothing to see");
     return true;
 }
 
