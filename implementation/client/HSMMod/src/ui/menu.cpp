@@ -1991,8 +1991,6 @@ void UpdatePanel(Session& session) {
             if (local.host) card.hint = scene.startWhy;
         }
     }
-    // Half Sword 0.6.1.5 has no weapon mass fields, so this line shows no Weapon weight row (damage_pin.cpp).
-    std::erase_if(scene.settings, [](const auto& r) { return r.id == LobbyRow::WeaponWeight; });
     // Each shown row joins the listing it came from (the filters and the sort reorder them).
     const auto& list = lobby.listings();
     for (size_t i = 0; i < g.rowLobbies.size(); ++i) {

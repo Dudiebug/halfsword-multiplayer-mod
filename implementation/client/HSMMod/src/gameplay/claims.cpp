@@ -103,6 +103,9 @@ bool Claims::Start(Adapter& adapter, StandIns& standIns, OwnerStreams& streams, 
                        [this](ScriptCall& c) { AfterDealComplexDamage(c); });
     n += HookScript(kHookOwner, "Willie_BP_C", "Get Damage", [this](ScriptCall& c) { return OnGetDamage(c); });
     n += HookScript(kHookOwner, "Willie_BP_C", "Get Up, Pal", [this](ScriptCall& c) { OnGetUpPal(c); return false; });
+    n += ObserveScript(kHookOwner, "Willie_BP_C", "Heal and Restore", [this](ScriptCall& c) { OnHealAndRestore(c); });
+    n += ObserveScript(kHookOwner, "Willie_BP_C", "Get Nutrients (Food)", {}, [this](ScriptCall& c) { AfterNutrients(c); });
+    n += ObserveScript(kHookOwner, "Willie_BP_C", "Func Talk to Others", {}, [this](ScriptCall& c) { OnTalk(c); });
     // The rules stay registered: at the menu Willie_BP_C may not be loaded yet (n == 0); every level load resolves them.
     active_ = ScriptHookActive();
     HSM_LOG("claims: %s (%d function(s) hooked now; components %s, box class %s)",
@@ -425,8 +428,93 @@ void Claims::OnGetUpPal(ScriptCall& c) {
     if (++revivesSent_ <= kLogFirst) HSM_LOG("claims: e%u helps e%u up (Get Up, Pal on its stand-in); sent to its owner", from, target);
 }
 
-// 0.6.1.5 has no Heal and Restore, Get Nutrients (Food) or Func Talk to Others: wound presses, heal logging and spoken
-// lines are not hooked on this line (the Press and Talk remote writes are never sent from here).
+// A hold on a wound. A fighter's grab, as it takes hold, runs Heal and Restore(grab point, Grab Bone, 10, 0, none, false) on
+// the fighter held (Willie_BP.cpp:17093, 17203, 25837, 26100), which ends the blood fountains within 10 uu of the hand. On a stand-in
+// that stops only this screen's blood: the real fighter's bleeding counts its own fountains (Bleeding Added From Emmitters,
+// :24745), so its owner makes the call. Other callers (a heal poured on a body, a fighter's hand on its own wound) pass a
+// heal amount or a saviour and are not this.
+void Claims::OnHealAndRestore(ScriptCall& c) {
+    const uint8_t target = standIns_->EntityOf(c.self());
+    double heal = 0;
+    UObject* saviour = nullptr;
+    const bool args = c.get("Heal Amount", heal) && c.get("Saved By Willie", saviour);
+    if (args && heal != 0.0) LogHeal(c.self(), target, "Heal and Restore (a liquid splashed on the body, such as wine)", heal, -1);
+    if (!target || !env_.sendRemote || !env_.ownedActor) return;
+    FName bone{};
+    FVector at{};
+    if (!args || heal != 0.0 || saviour) return;
+    if (!c.get("Bone Name", bone) || !c.get("Location", at)) return;
+    uint8_t from = 0;                               // whose hand: a fighter simulated here that holds this stand-in's mesh
+    for (uint8_t e = 1; e <= kMaxWillies && !from; ++e) {
+        UObject* const mine = env_.ownedActor(e);
+        if (!mine) continue;
+        for (const char* field : { "Grab Component R", "Grab Component L" })
+            if (UObject** comp = Field<UObject*>(mine, field); comp && *comp && OuterOf(*comp) == c.self()) from = e;
+    }
+    if (!from && env_.myEntity) from = env_.myEntity();   // Grab Specific Object: the hold's fields are written after the call
+    if (!from || from == target) return;
+    const std::string name = NameToString(bone);
+    const int pb = sync::PoseBoneIndex(name);
+    FVector origin{};
+    if (pb < 0 || !adapter_->BoneLocation(c.self(), name.c_str(), origin)) {
+        if (++pressesOffBone_ <= 3) HSM_LOG("claims: e%u's hold on e%u at %s is not sent as a wound press (no such pose bone)", from, target, name.c_str());
+        return;
+    }
+    sync::RemoteWriteMsg m;
+    if (!presses_.Make(from, target, pb, sync::V3{ at.x - origin.x, at.y - origin.y, at.z - origin.z }, SteadyNowMs(), m)) return;
+    env_.sendRemote(m);
+    if (++pressesSent_ <= kLogFirst)
+        HSM_LOG("claims: e%u presses e%u's %s (Heal and Restore on its stand-in); sent to its owner", from, target, name.c_str());
+}
+
+// Food and drink: Get Nutrients (Food) (Willie_BP.cpp:5525) runs on the fighter who takes it, from a bottle's sip (Drink From
+// Bottle) or a liquid splashed at its mouth (Paint Splash). Its Medicine goes into Health at once and keeps healing a while
+// (the fighter's own Medicine). Only logged, for a report that wine did not heal: who drank, whose machine simulates them.
+void Claims::AfterNutrients(ScriptCall& c) {
+    double medicine = 0;
+    c.get("Medicine", medicine);
+    LogHeal(c.self(), standIns_->EntityOf(c.self()), "food or drink (Get Nutrients)", -1, medicine);
+}
+
+// One heal line per fighter at most every 2 s, kMaxHealLines in all. A stand-in's heal stays on this screen's copy: its
+// owner's fighter is not healed by it.
+void Claims::LogHeal(UObject* willie, uint8_t standIn, const char* what, double amount, double medicine) {
+    constexpr uint64_t kMaxHealLines = 60;
+    const uint8_t own = standIn || !env_.ownedEntity ? 0 : env_.ownedEntity(willie);
+    const uint8_t e = standIn ? standIn : own;
+    if (e > kMaxWillies || healLines_ >= kMaxHealLines) return;
+    const double now = SteadyNowMs();
+    if (healLogAt_[e] > 0 && now - healLogAt_[e] < 2000) return;
+    healLogAt_[e] = now;
+    ++healLines_;
+    const double* health = Field<double>(willie, "Health");
+    const double* inBody = Field<double>(willie, "Medicine");
+    char amounts[96] = "";
+    if (amount >= 0) std::snprintf(amounts, sizeof amounts, "heal amount %.1f", amount);
+    else std::snprintf(amounts, sizeof amounts, "medicine %.2f", medicine);
+    HSM_LOG("heal: e%u (%s) %s, %s; health %.1f, medicine in body %.2f%s", unsigned(e),
+            standIn ? "a stand-in here" : own ? "simulated here" : "not a fighter in the match", what, amounts,
+            health ? *health : -1.0, inBody ? *inBody : -1.0,
+            standIn ? ": only this screen's copy heals, its owner's fighter does not" : "");
+}
+
+// A spoken line. After a voice line the speaker's Func Talk to Others (Willie_BP.cpp:4807) looks for a fighter ahead and
+// tells that fighter's AI (Get Spoken To: its aggression and fear change, it may accept a gift or answer) and the
+// speaker's allies near by (AI Get Alerted). The AI lives on the host; here the fighter found is a stand-in without one,
+// so the host runs the call on the speaker's stand-in. Speaking With is the function's own local, read after it ran.
+void Claims::OnTalk(ScriptCall& c) {
+    const uint8_t from = env_.ownedEntity ? env_.ownedEntity(c.self()) : 0;
+    UObject* heard = nullptr;
+    double aggression = 0, fear = 0;
+    if (!from || !env_.sendRemote || !c.get("Speaking With", heard) || !heard) return;
+    const uint8_t target = standIns_->EntityOf(heard);
+    if (!target || !c.get("Aggressionn", aggression) || !c.get("Fearr", fear)) return;
+    sync::RemoteWriteMsg m;
+    if (!talks_.Make(from, target, aggression, fear, SteadyNowMs(), m)) return;
+    env_.sendRemote(m);
+    if (++talksSent_ <= kLogFirst)
+        HSM_LOG("claims: e%u spoke at e%u's stand-in (aggression %.2f, fear %.2f); sent to the host", from, target, aggression, fear);
+}
 
 // #3845: a hit velocity on a stand-in above blow_speed_cap is scaled down to it before the stand-in's own run of the blow
 // reads it, so its Damage Out (the coalescer's strength and the "damage out" log) and the claim both carry the capped speed.

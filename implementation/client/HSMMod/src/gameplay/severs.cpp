@@ -307,7 +307,7 @@ Severs::Read Severs::ReadSever(ScriptCall& c, UObject* willie, combat::SeverCapt
     c.get("VP Box Collision 1", box1);
     c.get("VP Box Collision 2", box2);
     if (!readBox(box1, in.box1World, in.box1Extent) || !readBox(box2, in.box2World, in.box2Extent)) return Read::NoBoxes;
-    // Call_Dismember attaches both boxes to the struck bone ("Bone Name 2"): that bone is the claim's frame. A box with
+    // Call_Dismember attaches both boxes to the struck bone ("Dismember Bone Name"): that bone is the claim's frame. A box with
     // no usable socket falls back to the part's own spawn bone.
     std::string bone;
     Call socket(box1, "GetAttachSocketName");
@@ -707,12 +707,12 @@ void Severs::ScanOurBlades(uint8_t entity, UObject* willie) {
 void Severs::SendStuck(uint8_t entity, StrikeSource source, Hand& h, UObject* constraint, uint8_t victim) {
     UObject** comp = Field<UObject*>(constraint, "Component 1 (Weapon)");
     UObject** body = Field<UObject*>(constraint, "Component 2 (Body)");
-    // The struck bone, "Bone Name 2" (Constraint_Weapon_Stuck_BP.cpp:12 in the 0.6.1.5 decompile; later builds call it "Dismember Bone Name"). The
+    // The struck bone, "Dismember Bone Name" (it was "Bone Name 2" before build 26568321; Constraint_Weapon_Stuck_BP.cpp:12). The
     // game's second spawn path writes spine_02 for a pelvis hit (ModularWeaponBP.cpp:837) and its "Hit Actor" is whatever the
     // blade struck, a weapon among them (:830-834): ScanOurBlades only reports a Hit Actor that is a stand-in.
-    const FName* boneName = Field<FName>(constraint, "Bone Name 2");
+    const FName* boneName = Field<FName>(constraint, "Dismember Bone Name");
     if (!boneName && ++n_.noBoneField == 1)
-        HSM_LOG("severs: the stuck-blade constraint has no 'Bone Name 2' field; no stuck blade can be reported");
+        HSM_LOG("severs: the stuck-blade constraint has no 'Dismember Bone Name' field; no stuck blade can be reported");
     UObject* standIn = FighterActor(victim);
     UObject* mesh = (body && *body) ? *body : (standIn ? adapter_->Mesh(standIn) : nullptr);
     if (comp && !Alive(*comp)) comp = nullptr;   // the constraint may name a component the game has since destroyed
@@ -865,12 +865,12 @@ void Severs::Hold(const StuckBladeMsg& m) {
     if (!collisionOff) ++n_.collisionKept;
     const size_t rigidCount = j.rigid.size(), nearCount = j.near.size();
     joints_[{m.attacker, uint8_t(m.source)}] = std::move(j);
-    // Item 8: what the blade's Stuck writes on its victim (ModularWeaponBP.cpp:720-722, 0.6.1.5 decompile): a just-grabbed
-    // fighter, whose limb joints the dislocation check makes unbreakable a moment.
-    SetBool(me, "Was Just Grabbed", true);
-    if (!Call(me, "Event Is Grabbed").set<bool>("Disable Weapons Momentary", false).invoke() && ++n_.noBlockEvent == 1)
-        HSM_LOG("severs: Event Is Grabbed is missing on my fighter; a held blade will not block its dislocation");
-    Call(me, "Event Check Bone Dislocation Status").invoke();
+    // Item 8: what the blade's Stuck writes on its victim (ModularWeaponBP.cpp:779-780): "Dislocation Blocked" now, and
+    // Event Block Bone Dislocation(false), which sets it again and clears it 0.5 s later (Willie_BP.cpp:15484, :20372). It was
+    // "Was Just Grabbed" + Event Is Grabbed(false) before build 26568321; Event Check Bone Dislocation Status is empty now.
+    SetBool(me, "Dislocation Blocked", true);
+    if (!Call(me, "Event Block Bone Dislocation").set<bool>("Disable Weapons Momentary", false).invoke() && ++n_.noBlockEvent == 1)
+        HSM_LOG("severs: Event Block Bone Dislocation is missing on my fighter; a held blade will not block its dislocation");
     ++n_.held;
     if (n_.held <= kLogFirst)
         HSM_LOG("severs: holding the blade of e%u (%s '%s') in my bone %s, seq %u; its collision with %zu rigid and %zu "

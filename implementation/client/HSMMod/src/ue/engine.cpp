@@ -27,12 +27,12 @@ struct ScriptVm {
 };
 struct BuildInfo { uint64_t key; const char* label; uintptr_t gobjects, appendString; uint32_t processEventIndex; ScriptVm vm; };
 // key = PE TimeDateStamp << 32 | SizeOfImage. Unknown key => mod disables itself.
-// This line's Steam build only (tools/check_game_binary.py checks it): Half Sword 0.6.1.5. The 0.7.0.x exe (key
-// 0xA54B1DAD09712000) keeps every RVA of this one, but its content differs too much for one mod build to serve both,
-// so it belongs to channel/0.7 (docs/CHANNEL_0_7.md). Here it is an unknown exe: the address scan below would pass on
-// it, so the build gate in Init refuses its key first.
+// This line's exe only (tools/check_game_binary.py checks it): Half Sword 0.7.0.x, first shipped in Steam build 26568321.
+// 26615445, 26641406, 26737211 and 26820056 changed only the content pak: their exe is byte for byte 26568321's, so the key
+// is the same and the Steam build id tells them apart (session/hsm_game_build.h). The 0.6.1.5 exe (key 0x8EFA122909712000)
+// has the same RVAs, so the address scan below would pass on it; the build gate in Init refuses its key first.
 constexpr BuildInfo kBuilds[] = {
-    {0x8EFA122909712000ull, "exe of Steam build 24185754 (CL-2705)", 0x08BFD240, 0x012C1CB0, 0x4D,
+    {0xA54B1DAD09712000ull, "exe of Steam build 26568321 (CL-2980)", 0x08BFD240, 0x012C1CB0, 0x4D,
      {0x014A4850, 0x014A4950, 0x6C, 0x036AF990, 0x014A4EF0}},
 };
 // Prologues of the two VM functions in the builds above (MSVC, /GS): checked before the executor is detoured.

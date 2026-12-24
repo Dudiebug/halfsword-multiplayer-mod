@@ -45,8 +45,29 @@ std::array<Phys, kPinnedPhysics> gp;
 bool physSweepNow = false;
 uint64_t physNextSweep = 0;
 
-// kPinnedWeaponWeight (the lobby's Weapon weight row, LobbyRow::WeaponWeight) is not applied on this line: a weapon's own
-// copy of the scale (Extra Weight Scale) and Mass Default exist only from build 26568321, not in 0.6.1.5, so no weapon is swept.
+// The weapons' own copy of Weapon Weight Scale (build 26568321): a weapon takes the setting as its Extra Weight Scale when
+// it spawns (ModularWeaponBP.cpp:1432, 1981) and a held one weighs Mass Default times it (Set Weapon Damping Pick Up, :385).
+// The settings screen writes every weapon and runs that pick-up again on the held ones (UI_GameSettings.cpp:366-379). Here
+// a held weapon gets the mass alone: the pick-up also resets the damping and collision the stand-ins' rigs own.
+void SweepWeaponWeight(double forced) {
+    UClass* weapon = FindClass("ModularWeaponBP_C");
+    if (!weapon) return;
+    int changed = 0;
+    for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
+        UObject* w = ObjectAt(i);
+        if (!w || IsDefaultObject(w) || !IsA(w, weapon) || IsGarbage(w)) continue;
+        double* scale = Field<double>(w, "Extra Weight Scale");
+        if (!scale || *scale == forced) continue;
+        *scale = forced; ++changed;
+        bool held = false;
+        UObject** mesh = Field<UObject*>(w, "BaseMesh");
+        const float* mass = Field<float>(w, "Mass Default");
+        if (GetBool(w, "Is Held", held) && held && mesh && *mesh && mass)
+            Call(*mesh, "SetMassOverrideInKg").setName("BoneName", FName{}).set<float>("MassInKg", float(*mass * forced)).set<bool>("bOverrideMass", true).invoke();
+    }
+    static unsigned logged = 0;
+    if (changed && ++logged <= 5) HSM_LOG("physics: Weapon Weight Scale %.3f written to %d weapon(s)", forced, changed);
+}
 
 void SweepPhysics() {
     for (UObject* w : FindInstances("Willie_BP_C")) {
@@ -54,6 +75,7 @@ void SweepPhysics() {
         for (size_t i = 0; i < kPinnedPhysics; ++i)
             if (gp[i].active || gp[i].restore) if (double* d = Field<double>(w, kPinnedPhysicsNames[i]); d && *d != gp[i].forced) *d = gp[i].forced;
     }
+    if (const Phys& ph = gp[kPinnedWeaponWeight]; ph.active || ph.restore) SweepWeaponWeight(ph.forced);
 }
 
 double* Rate(UObject* o, const char* name) { return o ? Field<double>(o, name) : nullptr; }

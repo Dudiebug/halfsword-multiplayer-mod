@@ -14,6 +14,7 @@ OPT=$([ "$CFG" = Debug ] && echo "-O0 -g" || echo "-O2")
 mkdir -p build/obj
 
 COMMON="${HSM_EXTRA:-} $OPT -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -fstack-protector-strong"
+COMMON="$COMMON -DHSM_GAME_LINE=7"   # Half Sword 0.7.0.x: shared/session/hsm_game_line.h, docs/CHANNEL_0_7.md
 # Only reading a zip from memory (src/ue4ss_bundle.cpp). Its structs depend on these, so every file gets them.
 COMMON="$COMMON -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITING_APIS -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES"
 # The build string players compare (session/hsm_build.h): kModVersion plus this checkout's commit (and -dirty), if any.

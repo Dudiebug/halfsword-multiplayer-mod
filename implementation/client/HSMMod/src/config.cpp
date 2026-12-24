@@ -64,7 +64,7 @@ constexpr char kDefaultIni[] =
     "; 1: another player's shield on the forearm sits on it as on their screen; 0: as in 0.8.2\n"
     "standin_shield_seat=1\n"
     "; 1: another player's weapon sits in their hand at the same point as on their screen for every grip; 0: as in 0.8.2\n"
-    "standin_seat_points=0\n"
+    "standin_seat_points=1\n"
     "; 1: another player's two-handed weapon a little off from where they hold it is put right after 2 s; 0: as in 0.8.2\n"
     "standin_two_hand_settle=1\n"
     "; 1: another player's sword, axe or mace held in two hands follows their hands like a polearm does; 0: as in 0.8.2\n"
@@ -537,7 +537,7 @@ Config LoadConfig() {
     HSM_LOG("config: standin_switched_seat=%d", c.standInSwitchedSeat ? 1 : 0);
     c.standInShieldSeat = ReadString(ini, L"standin_shield_seat", "1") != "0";
     HSM_LOG("config: standin_shield_seat=%d", c.standInShieldSeat ? 1 : 0);
-    c.standInSeatPoints = ReadString(ini, L"standin_seat_points", "0") != "0";
+    c.standInSeatPoints = ReadString(ini, L"standin_seat_points", "1") != "0";
     HSM_LOG("config: standin_seat_points=%d", c.standInSeatPoints ? 1 : 0);
     c.standInTwoHandSettle = ReadString(ini, L"standin_two_hand_settle", "1") != "0";
     HSM_LOG("config: standin_two_hand_settle=%d", c.standInTwoHandSettle ? 1 : 0);

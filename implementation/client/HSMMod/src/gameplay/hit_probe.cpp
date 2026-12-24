@@ -248,12 +248,12 @@ void HitProbe::Census(uint8_t entity, UObject* willie, UObject* mesh) {
 }
 
 // The game's simulated armour colliders (Willie_BP.cpp Set_Up_Proxy_Collisions, NewFunction_0): the Willie keeps them in
-// 'Armor Collision Meshes'. Each blocks weapons and bodies, and is placed once, from a bone at the moment the
+// 'Armor Collision Meshes Simulated'. Each blocks weapons and bodies, and is placed once, from a bone at the moment the
 // armour was set up. A line when a piece appears or its verdict or place (25 cm steps) changes.
 void HitProbe::ArmorAudit(uint8_t entity, UObject* willie, UObject* mesh) {
     constexpr int kArmorLines = 96;   // per fighter per level
     if (!on_ || !willie || !mesh) return;
-    const FObjArray* pieces = Field<FObjArray>(willie, "Armor Collision Meshes");
+    const FObjArray* pieces = Field<FObjArray>(willie, "Armor Collision Meshes Simulated");
     if (!pieces || !pieces->data || pieces->num <= 0 || pieces->num > 64) return;
     BodyBones bones;
     if (!ReadBones(mesh, bones)) return;

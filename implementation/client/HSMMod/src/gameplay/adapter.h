@@ -15,7 +15,6 @@
 #include <string>
 #include <utility>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace hsm { struct VitalsMsg; }
@@ -403,18 +402,6 @@ public:
     // (a quiver is not attached but held to the pelvis by a physics constraint; its "MyWillie" names the wearer). #3909.
     bool WornGear(ue::UObject* actor);
     bool QuiverWorn(ue::UObject* actor);   // the second half of WornGear alone: no engine call
-    // 0.6.1.5 has no back-pointer on a quiver, so QuiverWorn alone walks the whole object array for the fighters. A loop that
-    // asks it of many actors (the level walk, the props clear) holds one of these: while it lives, QuiverWorn answers from the
-    // worn quivers read in one pass, made at its first question. Nests; the set is dropped when the outermost one ends.
-    class WornQuiverBatch {
-    public:
-        explicit WornQuiverBatch(Adapter& a) : a_(a) { ++a_.wornQuiverBatches_; }
-        ~WornQuiverBatch() { if (--a_.wornQuiverBatches_ == 0) { a_.wornQuivers_.clear(); a_.wornQuiversRead_ = false; } }
-        WornQuiverBatch(const WornQuiverBatch&) = delete;
-        WornQuiverBatch& operator=(const WornQuiverBatch&) = delete;
-    private:
-        Adapter& a_;
-    };
     // Survival loot: a fallen fighter lets go of what its hands hold and sheds the worn pieces LootPicks(seed) picks
     // through its own Remove Armor (a loose piece each, reported to the other machines like a strip). Returns how many
     // pieces it shed; weapons: how many hands let go.
@@ -436,7 +423,7 @@ public:
     // Spawns a fresh fighter for local player 0 and possesses it; the old pawn is destroyed.
     ue::UObject* RespawnLocalPlayer(const SpawnOptions& o);
     // Host: a stock NPC fighter with a passport from the game's random generator (Enum_Ranks tier 0..7).
-    ue::UObject* SpawnAbyssNpc(const ue::FVector& at, int tier);   // the Abyss level's own enemy spawner at Enum_Ranks `tier`; null elsewhere
+    ue::UObject* SpawnAbyssNpc(const ue::FVector& at, int tier, bool career = false);   // the Abyss level's own enemy spawner at Enum_Ranks `tier`; null elsewhere
     ue::UObject* SpawnBot(int rank, const ue::FVector& at, double yawDeg, int teamInt, bool zombie = false);   // zombie: the zombie Willie (Zombies off the Abyss)
     int DropHeldWeapons(ue::UObject* willie);   // real weapons out of both hands, as a dropped weapon leaves; fists stay
     // The Willie's own passport serialized like ExportPassport (bots are relayed as blobs too).
@@ -568,9 +555,6 @@ private:
     ue::UObject* statics_ = nullptr;               // GameplayStatics CDO
     ue::UClass* willieClass_ = nullptr;
     bool destroyAware_ = false;
-    int wornQuiverBatches_ = 0;                        // WornQuiverBatch: how many are alive
-    bool wornQuiversRead_ = false;                     // wornQuivers_ was filled for the current batch
-    std::unordered_set<ue::UObject*> wornQuivers_;     // every live fighter's Attached Bolt Quiver, for the current batch
     bool lean_ = true;
     std::unordered_map<ue::UObject*, ControlRotationGate> rotationGate_;   // per remote fighter (KeepRemoteFighter)
     ue::UObject* gi_ = nullptr;            // GameInstance(), found once

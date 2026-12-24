@@ -791,7 +791,6 @@ std::vector<ObjectSync::LevelActor> ObjectSync::WalkLevel(size_t& notSimulating)
     // kWalkQueriesPerPass fresh ones (the rest answer from what was last known, or "not simulating", and are asked on later passes).
     const double startMs = SteadyNowMs();
     if (startMs >= simPruneMs_) { simPruneMs_ = startMs + 10000.0; simCache_.Prune(startMs); }
-    Adapter::WornQuiverBatch quivers(*adapter_);   // QuiverWorn below, once per actor: one fighter pass for the walk, not one each
     size_t comps = 0, asked = 0, cached = 0, capped = 0;
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* o = ObjectAt(i);
@@ -1550,15 +1549,20 @@ UObject* ObjectSync::ObjectField(UObject* o, int which) {
     auto it = offs.find(cls);
     if (it == offs.end()) {
         FProperty* p = nullptr;
-        if (which == 0) p = FindProperty(ClassOf(o), "Parent Actor");   // 0.6.1.5: one holder (ModularWeaponBP.cpp:31)
+        if (which == 0) p = FindProperty(ClassOf(o), "Parent Actors");   // build 26641406: a TArray of the holders
         else if (which == 1) p = FindProperty(ClassOf(o), "Weapon R");
         else p = FindProperty(ClassOf(o), "Weapon L");
-        const int32_t size = int32_t(sizeof(UObject*));
+        const int32_t size = which == 0 ? int32_t(sizeof(FObjArray)) : int32_t(sizeof(UObject*));
         it = offs.emplace(cls, p && PropertySize(p) == size ? PropertyOffset(p) : -1).first;
     }
     const int32_t off = it->second;
     if (off < 0) return nullptr;
-    return ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(o) + off));
+    uint8_t* at = reinterpret_cast<uint8_t*>(o) + off;
+    if (which != 0) return ObjectIn(reinterpret_cast<UObject**>(at));
+    const FObjArray* a = reinterpret_cast<const FObjArray*>(at);    // the holder added last, as Adapter::WeaponHolder
+    if (a->num <= 0 || a->num > 64 || !a->data) return nullptr;
+    for (int32_t i = a->num - 1; i >= 0; --i) if (UObject* holder = ObjectIn(&a->data[i])) return holder;
+    return nullptr;
 }
 
 // Every machine decides by itself (IdleDespawnDue): the FREE Grant came to all of them at once. Only in the bot formats

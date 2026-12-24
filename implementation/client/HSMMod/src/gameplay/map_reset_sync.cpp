@@ -189,7 +189,6 @@ size_t ObjectSync::ClearMovedProps(double nowMs, bool propsOff) {
     std::unordered_set<UObject*> armor;                   // armour is the armour pass's, not a rock
     for (UObject* a : adapter_->LooseArmor()) armor.insert(a);
     size_t level = 0, spawned = 0;
-    Adapter::WornQuiverBatch quivers(*adapter_);         // WornGear below, once per prop: one fighter pass for the loop, not one each
     for (auto& [id, p] : props_) {
         if (!p.level && !p.spawned) continue;
         if (!adapter_->StillValid(p.actor, p.index) || armor.count(p.actor) || queued.count(id)) continue;

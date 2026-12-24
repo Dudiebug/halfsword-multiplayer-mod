@@ -33,7 +33,7 @@ constexpr const char* kStandInZeroDoubleFields[] = {
 constexpr const char* kStandInTrueBoolFields[] = {
     "Block Body Muscles", "Block Upper Leg Muscles", "Block Lower Leg Muscles", "Block Shoulder Muscles",
     "Block Arm Muscles", "Invulnerable", "Force Disable Dismemberment"};
-constexpr const char* kStandInFalseBoolFields[] = {"Pain Shock", "Bend Over Extreme"};
+constexpr const char* kStandInFalseBoolFields[] = {"Pain Shock", "Throwing Up"};
 
 // The Willie_BP fields ABP_Willie reads for a hand's pose besides its grip type (ABP_Willie.cpp:1608-1789). The owner's
 // tick sets them from its input; a stand-in's tick is blocked, so it keeps what they held when it was spawned (#3282).
@@ -107,7 +107,7 @@ bool g_animFlags = true;                       // standin_anim_flags (receiver o
 bool g_masterSeat = true;                      // standin_master_seat (receiver only)
 bool g_switchedSeat = true;                    // standin_switched_seat (receiver only)
 bool g_shieldSeat = true;                      // standin_shield_seat (receiver only)
-bool g_seatPoints = false;                     // standin_seat_points (receiver only)
+bool g_seatPoints = true;                      // standin_seat_points (receiver only)
 bool g_twoHandSettle = true;                   // standin_two_hand_settle (receiver only)
 bool g_twoHandWelded = true;                   // standin_two_hand_welded (receiver only)
 bool g_animDump = true;                        // standin_anim_dump (logging only, owner and stand-in)
@@ -1124,6 +1124,18 @@ void FighterRig::Neutralise(double nowMs) {
             Call g(wp.root, "GetCollisionResponseToChannel");
             g.set<uint8_t>("Channel", kPawn);
             if (g.invoke() && g.get<uint8_t>("ReturnValue") != kIgnore) SetChainPolicy(wp.root);
+            // The stuck check (ModularWeaponBP.cpp:1074, once a second while held) puts the blade children back to Block on
+            // WorldStatic and PhysicsBody when the weapon leaves the geometry it overlapped: its flag falling is the cue.
+            bool unstuck = false;
+            GetBool(wp.actor, "Static Mesh Collision Disabled (Unstuck)", unstuck);
+            if (wp.unstuckSeen && !unstuck) {
+                const int n = PoliceStaticChildren(wp.root);
+                static uint64_t logged = 0;
+                if (n && ++logged <= 10)
+                    HSM_LOG("rig: %s: %s: the game's stuck check gave its %d blade meshes world and body collision back; ignored again",
+                            ObjectName(willie_).c_str(), ObjectName(wp.actor).c_str(), n);
+            }
+            wp.unstuckSeen = unstuck;
         }
     }
     slots_.Watch(willie_);   // sheathed weapons that drifted from their sockets are put back (standin_slots.h)
@@ -1210,7 +1222,7 @@ void FighterRig::ApplyGrip(const sync::GripState& g) {
     if (ApplySeat(g, weaponR) && offJoint_) {
         // The off hand's attach point follows the alt / mordhau flags (Willie_BP.cpp:1831): made again at once.
         Call br(willie_, "Break L Constraint");
-        br.set<bool>("Slide", false);
+        br.set<bool>("Slide", false).set<bool>("Destroy Constraint", true);   // 26568321: false only frees the joint, true destroys it (:2316)
         br.invoke();
         offJoint_ = nullptr;
         offTryMs_ = -1e18;
@@ -1245,7 +1257,7 @@ void FighterRig::ApplyGrip(const sync::GripState& g) {
     } else if (!wantOff && offJoint_ && (steady || !weaponR)) {
         if (!RestoreTwoHandPose()) return;
         Call br(willie_, "Break L Constraint");
-        br.set<bool>("Slide", false);
+        br.set<bool>("Slide", false).set<bool>("Destroy Constraint", true);   // 26568321: false only frees the joint, true destroys it (:2316)
         br.invoke();
         offJoint_ = nullptr;
         HSM_LOG("rig: %s: off hand released", ObjectName(willie_).c_str());

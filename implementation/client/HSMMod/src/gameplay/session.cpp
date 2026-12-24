@@ -471,11 +471,6 @@ public:
             return;
         }
         if (GatherOn()) StopGatherForStart(path);        // the host picked another map or mode (or wants a new gather): START wins
-        if (IsCrypts(lobby_.config()) && CryptsMapIndex() == MapCount()) {   // Half Sword 0.6.1.5 has no Crypts (an old saved lobby may still name them)
-            HSM_LOG("session: not starting the Crypts on %s: this game has no Crypts map", path.c_str());
-            ui::Notify(notices::StartWhy("The Crypts are only in Half Sword 0.7: pick another mode"));
-            return;
-        }
         if (IsCrypts(lobby_.config()) && !CryptsStart()) {   // the Crypts modes are played in a Steam lobby this machine hosts
             HSM_LOG("session: not starting the Crypts on %s: not a Steam lobby this machine hosts", path.c_str());
             ui::Notify(notices::StartWhy("The Crypts need a lobby you host"));
@@ -4844,6 +4839,7 @@ private:
         int n = HookScript(kStockFlowOwner, "Willie_BP_C", "Event Lose Match", block("Event Lose Match"));
         n += HookScript(kStockFlowOwner, "Willie_BP_C", "Force Finish Match", block("Force Finish Match"));
         n += HookScript(kStockFlowOwner, "Willie_BP_C", "Call Minus Enemy", block("Call Minus Enemy"));
+        n += HookScript(kStockFlowOwner, "BP_HalfSwordGameMode_C", "Win Match", block("Win Match"));
         HSM_LOG("session: stock win/lose flow guard %s (%d function(s) hooked now)", ScriptHookActive() ? "on" : "NOT ACTIVE (no script VM hook)", n);
     }
 
@@ -4945,6 +4941,14 @@ private:
                 HSM_LOG("session: game mode Match Won %d -> %d (%s, format %u) (%u)", int(now), int(set),
                         set ? (CoopFightWon(mi, oneFight_) ? "fight won, waiting for G" : "break between waves") : "round or wave being fought",
                         unsigned(mi.format), ++wonSet_);
+            }
+            // Build 26568321: the G hold (Give_Up_Hold_Down_Timeline__FinishedFunc, Willie_BP.cpp:16950; Event_Give_Up_UI_Countdown,
+            // :16152) and the kneel check (:16953, :19508) key on the fighter's own "Match Won (Player)", which only the stock
+            // Minus_Enemy sets (blocked in a session). Keep it the same as the game mode's flag on my fighter.
+            bool wonOwn = false;
+            if (own && GetBool(own, "Match Won (Player)", wonOwn) && wonOwn != set) {
+                SetBool(own, "Match Won (Player)", set);
+                HSM_LOG("session: my fighter's Match Won (Player) %d -> %d (follows the game mode's Match Won) (%u)", int(wonOwn), int(set), ++wonOwnSet_);
             }
         }
         if (want.clearPlayerDed && GetBool(lastGameMode_, "Player DED", now) && now) {
@@ -7994,7 +7998,6 @@ private:
             p[kPinnedDeadWeight] = WeightScale(r.deadWeightPct);
             p[kPinnedWeaponWeight] = WeightScale(r.weaponWeightPct);
         }
-        p[kPinnedWeaponWeight] = kUnpinnedPhysics[kPinnedWeaponWeight];   // Half Sword 0.6.1.5 has no weapon mass fields (damage_pin.cpp)
         return p;
     }
     // Chaos runs on this host: its rounds draw the damage and the weights (ChaosRoundOf) and every fighter's role.
@@ -9835,7 +9838,7 @@ private:
         double yaw = 0;
         const FVector at = SidePoint(kBotTeam, e, yaw);
         abyssLastAt_ = now; abyssTried_ = true;          // one that could not be made waits the same gap
-        UObject* soul = adapter_.SpawnAbyssNpc(at, 0);    // in a career the passport is the soul's own; the tier is not read
+        UObject* soul = adapter_.SpawnAbyssNpc(at, 0, true);    // in a career the passport is the soul's own; the tier is not read
         if (!soul) { HSM_LOG("abyss: a soul could not be brought in (%d left on the level's list)", left); return; }
         spawnPace_.Note(now);
         ++abyssCame_;
@@ -12115,7 +12118,7 @@ private:
     UObject* winByWillie_ = nullptr;                 // the body WinByTick set the lose condition on (compared, never read through)
     uint8_t winByWas_ = 0;                           // that body's own lose condition before
     uint32_t nextPropsOff_ = 0;                      // PropsOffTick's next pass
-    uint32_t dedCleared_ = 0, wonSet_ = 0;         // TickStockFlags: times the game mode's flags were changed
+    uint32_t dedCleared_ = 0, wonSet_ = 0, wonOwnSet_ = 0;         // TickStockFlags: times the game mode's flags were changed
     bool giveUpWait_ = false;                        // G is held but there is nothing to give up yet (queued for respawn / round gap)
     MapResetGate mapGate_;                           // a queued map reset waits for the respawn and the drop clear
     // Progression vote (ProgVoteTick). Host: the engine and the options; every machine: the state it last heard.

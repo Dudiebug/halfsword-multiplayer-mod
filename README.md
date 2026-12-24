@@ -12,7 +12,6 @@ Online multiplayer for Half Sword in one drop-in DLL. No game files are changed;
 
 ## Contents
 
-- [Which version do I need?](#which-version-do-i-need)
 - [Install](#install)
 - [Features](#features)
 - [Settings](#settings)
@@ -28,8 +27,8 @@ It depends on the Half Sword branch you play in Steam (right-click Half Sword, P
 
 - **Default branch** runs Half Sword 0.6.1.5 (Steam build 24185754). Choose a release for this branch, such as
   [v0.9.3](../../releases/tag/v0.9.3).
-- **0.7 beta branch** runs Half Sword 0.7.0.x. Choose a release ending in `-hs07`. If none is available, use
-  [v0.9.1](../../releases/tag/v0.9.1).
+- **0.7 beta branch** runs Half Sword 0.7.0.x. Choose a release ending in `-hs07`, such as
+  [v0.9.3-hs07](../../releases/tag/v0.9.3-hs07).
 
 Each version only starts on its own branch of the game, and players on different branches cannot play together.
 
@@ -60,8 +59,8 @@ sent anywhere). The steps below do the same by hand.
    this.
 5. Start the game and click **MULTIPLAYER** on the main menu. `HSMMod.ini` is created next to the DLL on first run.
 
-Every player needs the same mod version and the same game build: keep Half Sword up to date in Steam on the branch your
-mod version is for ([Which version do I need?](#which-version-do-i-need)). On a game build the mod has not seen, it checks the game's code first: it starts when it finds everything it needs, and otherwise logs "staying vanilla" and does nothing. Players on different game builds cannot play together: the multiplayer page says to update Half Sword in Steam.
+Every player needs the same mod version and the same game build: keep Half Sword up to date in Steam (each release's notes
+name the Steam build it was checked on). On a game build the mod has not seen, it checks the game's code first: it starts when it finds everything it needs, and otherwise logs "staying vanilla" and does nothing. Players on different game builds cannot play together: the multiplayer page says to update Half Sword in Steam.
 
 ## Features
 
