@@ -28,8 +28,8 @@ It depends on the Half Sword branch you play in Steam (right-click Half Sword, P
 
 - **Default branch** runs Half Sword 0.6.1.5 (Steam build 24185754). Choose a release for this branch, such as
   [v0.9.3](../../releases/tag/v0.9.3).
-- **0.7 beta branch** runs Half Sword 0.7.0.x. Choose a release ending in `-hs07`. If none is available, use
-  [v0.9.1](../../releases/tag/v0.9.1).
+- **0.7 beta branch** runs Half Sword 0.7.0.x. Choose a release ending in `-hs07`, such as
+  [v0.9.3-hs07](../../releases/tag/v0.9.3-hs07).
 
 Each version only starts on its own branch of the game, and players on different branches cannot play together.
 
