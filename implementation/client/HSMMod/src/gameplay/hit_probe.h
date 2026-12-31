@@ -20,7 +20,7 @@ namespace hsm::game {
 
 class HitProbe {
 public:
-    void SetOn(bool on) { if (on_ && !on) tally_ = combat::ContactTally(); on_ = on; }   // consent gone: nothing kept
+    void SetOn(bool on) { if (on_ && !on) { tally_ = {}; budget_ = {}; census_.clear(); armor_.clear(); } on_ = on; }   // consent gone: nothing kept
     bool On() const { return on_; }
     void Clear();   // a level change: the old level's functions and components
 

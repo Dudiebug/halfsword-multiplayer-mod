@@ -12,6 +12,8 @@ namespace hsm::sync {
 struct V3 { double x = 0, y = 0, z = 0; };
 struct Q4 { double x = 0, y = 0, z = 0, w = 1; };   // unit quaternion (x, y, z, w), FQuat convention
 
+// Playback, capsule history and weapon identities share the sender's clock.
+inline constexpr double kPlayRestartBackMs = 2000.0;   // RESTART_BACK_MS, poseplay.rs:135
 constexpr int kPoseBones = 23;
 // Parents first. spine_01 has no physics body (it links pelvis and spine_02); every other bone is a body.
 constexpr std::array<const char*, kPoseBones> kPoseBoneNames = {

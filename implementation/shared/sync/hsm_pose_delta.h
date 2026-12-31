@@ -1,29 +1,33 @@
-// Pose delta coding (protocol rev 58, audit P1-5 part 2, docs/PLAN_NETCODE_OPT.md step 6).
+// Pose delta coding (protocol rev 60).
 //
 // A delta frame is a lossless transform of a key frame (sync/hsm_pose_codec.h, codec v4) against an earlier key frame of the
 // same stream that the receiver holds (its baseline): every integer field the key frame is made of is sent as the difference
-// from the baseline's, order-k Exp-Golomb, or as itself where the baseline has no such field. The receiver rebuilds the exact
-// key frame bytes (PoseDeltaToKey) and decodes those as before, so a delta changes the framing and never the pose: the same
+// from the baseline's, or as itself where the baseline has no such field. The receiver rebuilds the exact
+// key frame bytes (PoseKeyOf) and decodes those as before, so a delta changes the framing and never the pose: the same
 // key frame comes out of every path, which lets any machine's copy of a stream frame serve as a baseline for any other.
 //
 // Layout (payload of a Pose message, in place of the key frame): kPoseDeltaVersion, the baseline's time (u32, its stream
 // time), a check of the baseline (u16, PoseKeyCheck of its bytes: a receiver whose frame of that time is different drops the
 // delta instead of decoding a wrong pose), then a bit stream: the frame's age past the baseline, the header fields (step,
 // flags, grip: a "same" bit or the value; pelvis position as the difference of its float bit patterns; skeleton scale), then
-// each field in key-frame order.
+// the quaternion selectors and three rotation orders. A repeat after the step skips the rest. V7 uses
+// bounded Rice codes for child rotations and body velocities. The root and equipment keep Exp-Golomb.
 #pragma once
 #include "sync/hsm_pose_codec.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace hsm::sync {
 
-constexpr uint8_t kPoseDeltaVersion = 5;
+constexpr uint8_t kPoseDeltaVersion = 7;
 constexpr size_t kPoseDeltaHeaderBytes = 1 + 4 + 2;
 constexpr uint32_t kPoseDeltaMaxAgeMs = 500;   // a sender never codes against an older baseline (a receiver keeps kPoseRingMs)
 
@@ -31,10 +35,10 @@ namespace pdelta {
 
 // How a field travels in a delta frame.
 enum Kind : uint8_t {
-    kRaw,      // always as itself (quaternion largest index, hand and identity bits: a change of one changes what follows)
+    kRaw,      // quaternion largest index, hand and identity bits: a change of one changes what follows
     kSame,     // a bit: as the baseline's; else as itself (mask, class hash, object id)
-    kSigned,   // a two's complement field: Exp-Golomb of the zigzagged difference
-    kMu,       // an 8-bit mu-law code (sign + magnitude): Exp-Golomb of the difference of the signed magnitudes
+    kSigned,   // a two's complement field
+    kMu,       // an 8-bit mu-law code (sign + magnitude)
 };
 
 // Every field a v4 key frame can hold has a fixed slot, so a field of the frame finds the baseline's field of the same meaning.
@@ -51,7 +55,7 @@ constexpr uint16_t kSlotId = kSlotHead + kPoseWeapons * kHeadSlots;             
 constexpr uint16_t kSlotCount = kSlotId + 2 * kPoseWeapons;
 
 // Exp-Golomb orders, from tools/netbench/pose_bench.cpp on the 2026-11-05 recordings (baselines 3-12 frames old).
-constexpr unsigned kKRootQ = 6, kKChildQ = 6, kKVel = 3, kKWeaponVel = 4, kKOvr = 0, kKWeaponPos = 5, kKWeaponQ = 8, kKBlade = 0,
+constexpr unsigned kKWeaponVel = 4, kKOvr = 0, kKWeaponPos = 5, kKWeaponQ = 8, kKBlade = 0,
                    kKHeadPos = 5, kKHeadQ = 8, kKPelvis = 14, kKScale = 3, kKAge = 4;
 constexpr unsigned kMaxEgPrefix = 34;   // a longer run of ones is malformed (no field needs more than 33 bits)
 
@@ -88,10 +92,8 @@ inline bool GetWide(detail::BitReader& r, unsigned bits, uint64_t& v) {
 // Order-k Exp-Golomb, LSB-first: x = u + 2^k has n+1 bits (n >= k); n-k ones, a zero, then x's low n bits.
 inline void PutEg(detail::BitWriter& w, uint32_t u, unsigned k) {
     const uint64_t x = uint64_t(u) + (uint64_t(1) << k);
-    unsigned n = 0;
-    while ((x >> (n + 1)) != 0) ++n;
-    for (unsigned i = k; i < n; ++i) w.Put(1, 1);
-    w.Put(0, 1);
+    const unsigned n = unsigned(std::bit_width(x) - 1);
+    PutWide(w, (uint64_t(1) << (n - k)) - 1, n - k + 1);
     PutWide(w, x & ((uint64_t(1) << n) - 1), n);
 }
 inline bool GetEg(detail::BitReader& r, unsigned k, uint32_t& u) {
@@ -139,13 +141,13 @@ inline bool WalkFields(uint8_t flags, Src&& src) {
         for (uint16_t i = 0; i < 3; ++i) if (!F(uint16_t(slot + i), bits, kSigned, k, c)) return false;
         return true;
     };
-    if (!Quat(kSlotRoot, kRootQBits, kKRootQ)) return false;
-    for (int i = 1; i < kPoseBones; ++i) if (!Quat(uint16_t(kSlotChild + (i - 1) * 4), kChildQBits, kKChildQ)) return false;
+    if (!Quat(kSlotRoot, kRootQBits, 0)) return false;
+    for (int i = 1; i < kPoseBones; ++i) if (!Quat(uint16_t(kSlotChild + (i - 1) * 4), kChildQBits, 0)) return false;
     {
         uint16_t body = 0;
         for (int i = 0; i < kPoseBones; ++i) {
             if (!kPoseHasBody[i] || !kPoseSendsVel[i]) continue;
-            if (body >= kPoseSentVelBodies || !Vel(uint16_t(kSlotVel + body * 6), kKVel)) return false;
+            if (body >= kPoseSentVelBodies || !Vel(uint16_t(kSlotVel + body * 6), 0)) return false;
             ++body;
         }
     }
@@ -185,8 +187,12 @@ inline bool WalkFields(uint8_t flags, Src&& src) {
 // A key frame taken apart: its header bytes and its fields, with each slot's index into them (-1: not in this frame).
 struct PoseKeyFields {
     std::array<uint8_t, kPoseHeaderBytes> hdr{};
-    std::vector<pdelta::Field> f;
+    // At most one field per slot. Keep the used prefix inline so a newly
+    // acknowledged baseline needs just one allocation.
+    std::array<pdelta::Field, pdelta::kSlotCount> f;
+    size_t count = 0;
     std::array<int16_t, pdelta::kSlotCount> at{};
+    std::span<const pdelta::Field> Fields() const { return {f.data(), count}; }
     uint32_t Ts() const { return detail::ReadU32LE(hdr.data() + 1); }
     uint8_t Flags() const { return hdr[7]; }
     const pdelta::Field* Slot(uint16_t s) const { return at[s] < 0 ? nullptr : &f[size_t(at[s])]; }
@@ -203,16 +209,16 @@ inline uint16_t PoseKeyCheck(const uint8_t* d, size_t n) {
 inline bool ParsePoseKey(const uint8_t* d, size_t n, PoseKeyFields& out) {
     if (!d || n < kPoseHeaderBytes || d[0] != kPoseCodecVersion) return false;
     std::memcpy(out.hdr.data(), d, kPoseHeaderBytes);
-    out.f.clear();
+    out.count = 0;
     out.at.fill(-1);
     detail::BitReader r(d + kPoseHeaderBytes, n - kPoseHeaderBytes);
     size_t bits = 0;
     const bool ok = pdelta::WalkFields(out.hdr[7], [&](const pdelta::Field& f, uint32_t& v) {
         if (!r.Get(f.bits, v)) return false;
-        if (out.at[f.slot] >= 0) return false;
+        if (out.count >= out.f.size() || out.at[f.slot] >= 0) return false;
         pdelta::Field g = f; g.v = v;
-        out.at[f.slot] = int16_t(out.f.size());
-        out.f.push_back(g);
+        out.at[f.slot] = int16_t(out.count);
+        out.f[out.count++] = g;
         bits += f.bits;
         return true;
     });
@@ -228,12 +234,110 @@ inline bool ParsePoseKey(const uint8_t* d, size_t n, PoseKeyFields& out) {
 inline void WritePoseKey(const PoseKeyFields& k, std::vector<uint8_t>& out) {
     out.assign(k.hdr.begin(), k.hdr.end());
     detail::BitWriter w(out);
-    for (const pdelta::Field& f : k.f) w.Put(f.v, f.bits);
+    for (const pdelta::Field& f : k.Fields()) w.Put(f.v, f.bits);
     w.Finish();
 }
 
 namespace pdelta {
 inline bool SameCtx(const Field& a, const Field* b) { return b && b->ctx == a.ctx && b->bits == a.bits && b->kind == a.kind; }
+inline int32_t SignedValue(const Field& f) { return f.kind == kMu ? MuSigned(f.v) : SignExt(f.v, f.bits); }
+inline bool UsesRice(const Field& f) { return f.slot >= kSlotChild && f.slot < kSlotMask; }
+
+// The quotient is a run of ones. Ten ones escape to the absolute signed value.
+// A short code and its remainder fit in one Put, even for a 13-bit component.
+constexpr unsigned kRiceEscape = 10;
+inline void PutRice(detail::BitWriter& w, int32_t x, int32_t base, unsigned k, unsigned bits) {
+    const uint32_t u = ZigZag(x - base), q = u >> k;
+    if (q >= kRiceEscape) w.Put(((1u << kRiceEscape) - 1) | (uint32_t(x) << kRiceEscape), kRiceEscape + bits);
+    else w.Put(((1u << q) - 1) | (u << (q + 1)), q + 1 + k);
+}
+inline bool GetRice(detail::BitReader& r, int32_t base, unsigned k, unsigned bits, int32_t& x) {
+    detail::BitReader probe = r;
+    uint32_t v;
+    unsigned q = 0;
+    if (probe.Get(kRiceEscape, v)) q = unsigned(std::countr_one(v));
+    else {   // A short last code can have fewer than ten bits left.
+        probe = r;
+        do { if (!probe.Get(1, v)) return false; q += v; } while (v);
+    }
+    if (q == kRiceEscape) {
+        r = probe;
+        return r.GetI(bits, x) && (ZigZag(x - base) >> k) >= kRiceEscape;
+    }
+    if (!r.Get(q + 1 + k, v)) return false;
+    x = base + UnZigZag((q << k) | (v >> (q + 1)));
+    return x == SignExt(uint32_t(x), bits);
+}
+
+// Two XOR bits per bone. One bit says all selectors match. Otherwise a count
+// of 1..6 names the changed bones in order, and 7 carries the full 46 bits.
+static_assert(kPoseBones == 23 && kPoseSentVelBodies == 4);
+inline unsigned SelectorCount(uint64_t changes) {
+    return unsigned(std::popcount((changes | (changes >> 1)) & 0x5555555555555555ull));
+}
+inline void PutSelectors(detail::BitWriter& w, uint64_t changes) {
+    w.Put(changes == 0, 1);
+    if (!changes) return;
+    const unsigned count = SelectorCount(changes);
+    w.Put(std::min(count, 7u), 3);
+    if (count >= 7) { PutWide(w, changes, 2 * kPoseBones); return; }
+    while (changes) {
+        const unsigned shift = unsigned(std::countr_zero(changes)) & ~1u;
+        w.Put((shift / 2) | (uint32_t(changes >> shift) << 5), 7);
+        changes &= ~(3ull << shift);
+    }
+}
+inline bool GetSelectors(detail::BitReader& r, uint64_t& changes) {
+    uint32_t same, count;
+    changes = 0;
+    if (!r.Get(1, same)) return false;
+    if (same) return true;
+    if (!r.Get(3, count) || !count) return false;
+    if (count == 7) return GetWide(r, 2 * kPoseBones, changes) && SelectorCount(changes) >= 7;
+    uint32_t next = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t bone, diff;
+        if (!r.Get(5, bone) || bone < next || bone >= kPoseBones || !r.Get(2, diff) || !diff) return false;
+        changes |= uint64_t(diff) << (2 * bone);
+        next = bone + 1;
+    }
+    return true;
+}
+
+// The 23 rotations of four fields each always occupy the same slots. The three
+// blocks follow the torso, arms and legs. Choose k near log2(mean absolute change).
+constexpr unsigned RotationBlock(unsigned slot) { return slot < 9 * 4 ? 0 : slot < 17 * 4 ? 1 : 2; }
+struct RotationCode {
+    uint64_t changes = 0;
+    std::array<unsigned, 3> order{};
+    unsigned K(const Field& f) const {
+        if (f.slot >= kSlotMask) return f.k;
+        if (f.slot >= kSlotVel) {
+            // Body motion tracks the torso and arm orders. Offsets for pelvis, head and hands.
+            constexpr int offset[] = {0, 0, 0, -2, -2, 1,  0, 0, 0, 1, 1, 1,  1, 1, 1, 2, 2, 2,  1, 1, 1, 2, 2, 2};
+            const int k = int(std::min(5u, (order[0] + order[1]) / 4));
+            return unsigned(std::max(0, k + offset[f.slot - kSlotVel]));
+        }
+        const unsigned bone = f.slot / 4, component = f.slot % 4;
+        if (bone == 1) return 0;   // spine_01 has no physics body
+        if (bone < 17) return order[RotationBlock(f.slot)];
+        const int bias = component == 1 ? 1 : (component == 3 || bone == 18 || bone == 21 ? -1 : 0);
+        return unsigned(std::clamp(int(order[2]) + bias, 0, 13));
+    }
+};
+inline RotationCode Rotations(const PoseKeyFields& cur, const PoseKeyFields& base) {
+    RotationCode code;
+    for (unsigned i = 0; i < kSlotVel; i += 4) {
+        if (cur.f[i].v != base.f[i].v) { code.changes |= uint64_t(cur.f[i].v ^ base.f[i].v) << (i / 2); continue; }
+        for (unsigned j = i + 1; j < i + 4; ++j) {
+            const Field& a = cur.f[j];
+            code.order[RotationBlock(i)] += unsigned(std::abs(SignExt(a.v, a.bits) - SignExt(base.f[j].v, a.bits)));
+        }
+    }
+    constexpr unsigned counts[] = {27, 24, 18};
+    for (unsigned i = 0; i < 3; ++i) code.order[i] = std::bit_width(code.order[i] / counts[i]);
+    return code;
+}
 }  // namespace pdelta
 
 // cur against base (both whole key frames of one stream, base older): the delta payload, or false when it would not be
@@ -242,7 +346,7 @@ inline bool EncodePoseDelta(const PoseKeyFields& cur, size_t curKeyBytes, const 
                             std::vector<uint8_t>& out) {
     using namespace pdelta;
     const uint32_t ts = cur.Ts(), bts = base.Ts();
-    if (ts < bts || ts - bts > kPoseDeltaMaxAgeMs) return false;
+    if (ts < bts || ts - bts > kPoseDeltaMaxAgeMs || cur.count < kSlotVel || base.count < kSlotVel) return false;
     out.clear();
     out.push_back(kPoseDeltaVersion);
     detail::AppendU32LE(out, bts);
@@ -254,6 +358,10 @@ inline bool EncodePoseDelta(const PoseKeyFields& cur, size_t curKeyBytes, const 
         w.Put(0, 1); w.Put(v, bits);
     };
     Same(detail::ReadU16LE(cur.hdr.data() + 5), detail::ReadU16LE(base.hdr.data() + 5), 16);   // step
+    const bool repeat = std::equal(cur.hdr.begin() + 7, cur.hdr.end(), base.hdr.begin() + 7) &&
+        std::ranges::equal(cur.Fields(), base.Fields(), {}, &Field::v, &Field::v);
+    w.Put(repeat, 1);
+    if (repeat) { w.Finish(); return out.size() < curKeyBytes; }
     Same(cur.hdr[7], base.hdr[7], 8);                                                          // flags
     Same(detail::ReadU16LE(cur.hdr.data() + 8), detail::ReadU16LE(base.hdr.data() + 8), 16);   // grip
     for (int i = 0; i < 3; ++i) {                                                                  // pelvis, float bits
@@ -261,15 +369,16 @@ inline bool EncodePoseDelta(const PoseKeyFields& cur, size_t curKeyBytes, const 
         PutEg(w, ZigZag(int32_t(v - b)), kKPelvis);
     }
     PutEg(w, ZigZag(int32_t(detail::ReadU16LE(cur.hdr.data() + 22)) - int32_t(detail::ReadU16LE(base.hdr.data() + 22))), kKScale);
-    for (const Field& f : cur.f) {
+    const auto rotations = Rotations(cur, base);
+    PutSelectors(w, rotations.changes);
+    for (unsigned k : rotations.order) w.Put(k, 4);
+    for (const Field& f : cur.Fields()) {
+        if (f.slot < kSlotVel && f.kind == kRaw) continue;
         const Field* b = base.Slot(f.slot);
         if (f.kind == kRaw || !SameCtx(f, b)) { w.Put(f.v, f.bits); continue; }
-        switch (f.kind) {
-            case kSame: Same(f.v, b->v, f.bits); break;
-            case kSigned: PutEg(w, ZigZag(SignExt(f.v, f.bits) - SignExt(b->v, f.bits)), f.k); break;
-            case kMu: PutEg(w, ZigZag(MuSigned(f.v) - MuSigned(b->v)), f.k); break;
-            default: w.Put(f.v, f.bits); break;
-        }
+        if (f.kind == kSame) Same(f.v, b->v, f.bits);
+        else if (UsesRice(f)) PutRice(w, SignedValue(f), SignedValue(*b), rotations.K(f), f.bits);
+        else PutEg(w, ZigZag(SignedValue(f) - SignedValue(*b)), rotations.K(f));
     }
     w.Finish();
     return out.size() > kPoseDeltaHeaderBytes && out.size() < curKeyBytes;
@@ -298,66 +407,73 @@ inline bool DecodePoseDelta(const uint8_t* d, size_t n, const PoseKeyFields& bas
         if (same) { v = b; return true; }
         return r.Get(bits, v);
     };
-    out.hdr = base.hdr;
-    uint32_t step, flags, grip;
-    if (!Same(detail::ReadU16LE(base.hdr.data() + 5), 16, step) || !Same(base.hdr[7], 8, flags) ||
-        !Same(detail::ReadU16LE(base.hdr.data() + 8), 16, grip))
-        return false;
+    uint32_t step, flags, grip, repeat;
+    if (base.count < kSlotVel || age > UINT32_MAX - baseTs ||
+        !Same(detail::ReadU16LE(base.hdr.data() + 5), 16, step) || !r.Get(1, repeat)) return false;
     const uint32_t ts = baseTs + age;
-    std::vector<uint8_t> h;
-    h.push_back(kPoseCodecVersion);
-    detail::AppendU32LE(h, ts);
-    detail::AppendU16LE(h, uint16_t(step));
-    h.push_back(uint8_t(flags));
-    detail::AppendU16LE(h, uint16_t(grip));
+    auto put = [&](size_t pos, uint32_t value, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i) out.hdr[pos + i] = uint8_t(value >> (8 * i));
+    };
+    if (repeat) {
+        if (!r.Done()) return false;
+        out = base;
+        put(1, ts, 4);
+        put(5, step, 2);
+        return true;
+    }
+    if (!Same(base.hdr[7], 8, flags) || !Same(detail::ReadU16LE(base.hdr.data() + 8), 16, grip)) return false;
+    out.hdr[0] = kPoseCodecVersion;
+    put(1, ts, 4);
+    put(5, step, 2);
+    out.hdr[7] = uint8_t(flags);
+    put(8, grip, 2);
     for (int i = 0; i < 3; ++i) {
         uint32_t u;
         if (!GetEg(r, kKPelvis, u)) return false;
-        detail::AppendU32LE(h, detail::ReadU32LE(base.hdr.data() + 10 + 4 * i) + uint32_t(UnZigZag(u)));
+        put(10 + 4 * i, detail::ReadU32LE(base.hdr.data() + 10 + 4 * i) + uint32_t(UnZigZag(u)), 4);
     }
     {
         uint32_t u;
         if (!GetEg(r, kKScale, u)) return false;
-        const int32_t kq = int32_t(detail::ReadU16LE(base.hdr.data() + 22)) + UnZigZag(u);
+        const int64_t kq = int64_t(detail::ReadU16LE(base.hdr.data() + 22)) + UnZigZag(u);
         if (kq < 0 || kq > 0xFFFF) return false;
-        detail::AppendU16LE(h, uint16_t(kq));
+        put(22, uint16_t(kq), 2);
     }
-    std::memcpy(out.hdr.data(), h.data(), kPoseHeaderBytes);
-    out.f.clear();
+    RotationCode rotations;
+    if (!GetSelectors(r, rotations.changes)) return false;
+    for (auto& k : rotations.order) if (!r.Get(4, k)) return false;
+    out.count = 0;
     out.at.fill(-1);
     const bool ok = WalkFields(uint8_t(flags), [&](const Field& f, uint32_t& v) {
-        if (out.at[f.slot] >= 0) return false;
+        if (out.count >= out.f.size() || out.at[f.slot] >= 0) return false;
         const Field* b = base.Slot(f.slot);
-        if (f.kind == kRaw || !SameCtx(f, b)) {
+        if (f.slot < kSlotVel && f.kind == kRaw) {
+            if (!b) return false;
+            v = b->v ^ uint32_t((rotations.changes >> (f.slot / 2)) & 3u);
+        } else if (f.kind == kRaw || !SameCtx(f, b)) {
             if (!r.Get(f.bits, v)) return false;
+        } else if (f.kind == kSame) {
+            if (!Same(b->v, f.bits, v)) return false;
         } else {
-            uint32_t u;
-            switch (f.kind) {
-                case kSame: if (!Same(b->v, f.bits, v)) return false; break;
-                case kSigned: {
-                    if (!GetEg(r, f.k, u)) return false;
-                    const int64_t x = int64_t(SignExt(b->v, f.bits)) + UnZigZag(u);
-                    const int64_t lim = f.bits >= 32 ? (int64_t(1) << 31) : (int64_t(1) << (f.bits - 1));
-                    if (x < -lim || x >= lim) return false;
-                    v = uint32_t(int32_t(x)) & Mask(f.bits);
-                    break;
-                }
-                case kMu: {
-                    if (!GetEg(r, f.k, u)) return false;
-                    const int32_t x = MuSigned(b->v) + UnZigZag(u);
-                    if (x < -128 || x > 127) return false;
-                    v = MuCode(x);
-                    break;
-                }
-                default: return false;
+            const int32_t prev = SignedValue(*b);
+            int32_t x;
+            if (UsesRice(f)) {
+                if (!GetRice(r, prev, rotations.K(f), f.bits, x)) return false;
+            } else {
+                uint32_t u;
+                if (!GetEg(r, rotations.K(f), u)) return false;
+                const int64_t value = int64_t(prev) + UnZigZag(u), limit = int64_t(1) << (f.bits - 1);
+                if (value < -limit || value >= limit) return false;
+                x = int32_t(value);
             }
+            v = f.kind == kMu ? MuCode(x) : uint32_t(x) & Mask(f.bits);
         }
         Field g = f; g.v = v;
-        out.at[f.slot] = int16_t(out.f.size());
-        out.f.push_back(g);
+        out.at[f.slot] = int16_t(out.count);
+        out.f[out.count++] = g;
         return true;
     });
-    return ok;
+    return ok && r.Done();
 }
 
 // ---- stream bookkeeping ----------------------------------------------------------------------------------------------
@@ -379,13 +495,22 @@ public:
     void Clear() { e_.clear(); }
     // A new frame: kept if newer than the newest; older ones past kPoseRingMs go. A frame of the same time replaces it
     // (the sender's copy and a relayed copy are the same bytes).
-    void Push(uint32_t ts, std::vector<uint8_t> bytes) {
-        if (!e_.empty() && ts + kPoseRingMs < e_.back().ts) e_.clear();   // the stream's clock started again
+    void Push(uint32_t ts, std::span<const uint8_t> bytes) {
+        // An older key can arrive after its retention window. Only a playback clock restart invalidates newer baselines.
+        if (!e_.empty() && double(ts) + kPlayRestartBackMs < e_.back().ts) e_.clear();
         if (!e_.empty() && ts < e_.back().ts) return;
-        if (!e_.empty() && ts == e_.back().ts) e_.pop_back();
-        Entry n; n.ts = ts; n.check = PoseKeyCheck(bytes.data(), bytes.size()); n.bytes = std::move(bytes);
+        if (!e_.empty() && ts == e_.back().ts) {
+            if (std::equal(bytes.begin(), bytes.end(), e_.back().bytes.begin(), e_.back().bytes.end())) return;   // relaying the frame Receive just stored
+            e_.pop_back();
+        }
+        Entry n; n.ts = ts; n.check = PoseKeyCheck(bytes.data(), bytes.size());
+        n.bytes.swap(spare_);
+        n.bytes.assign(bytes.begin(), bytes.end());
         e_.push_back(std::move(n));
-        while (!e_.empty() && (e_.size() > kPoseRingMax || ts - e_.front().ts > kPoseRingMs)) e_.pop_front();
+        while (e_.size() > kPoseRingMax || ts - e_.front().ts > kPoseRingMs) {
+            spare_.swap(e_.front().bytes);
+            e_.pop_front();
+        }
     }
     const Entry* Find(uint32_t ts) const {
         for (auto it = e_.rbegin(); it != e_.rend(); ++it) {
@@ -398,6 +523,7 @@ public:
     size_t Size() const { return e_.size(); }
 private:
     std::deque<Entry> e_;
+    std::vector<uint8_t> spare_;   // storage from the last expired frame
 };
 
 // The rings of every fighter a machine streams or hears (kMaxWillies + 1 entities), each tied to its lease epoch: a new
@@ -425,7 +551,7 @@ private:
 
 // What the payload to one receiver is: the delta against the newest frame it acknowledged (ackTs, 0: none) when this machine
 // still holds that frame and the delta is smaller, else the key frame itself. Returns true for a delta.
-inline bool PosePayloadFor(const PoseKeyRing* ring, const PoseKeyFields& cur, const std::vector<uint8_t>& curKey, uint32_t ackTs,
+inline bool PosePayloadFor(const PoseKeyRing* ring, const PoseKeyFields& cur, std::span<const uint8_t> curKey, uint32_t ackTs,
                            std::vector<uint8_t>& out) {
     if (ring && ackTs) {
         if (const PoseKeyRing::Entry* b = ring->Find(ackTs)) {
@@ -433,7 +559,7 @@ inline bool PosePayloadFor(const PoseKeyRing* ring, const PoseKeyFields& cur, co
             if (base && EncodePoseDelta(cur, curKey.size(), *base, b->check, out)) return true;
         }
     }
-    out = curKey;
+    out.assign(curKey.begin(), curKey.end());
     return false;
 }
 
@@ -441,7 +567,7 @@ inline bool PosePayloadFor(const PoseKeyRing* ring, const PoseKeyFields& cur, co
 // the baseline for a delta). Missing: a delta whose baseline this machine does not hold, or holds different bytes of; the
 // caller drops the frame and asks the sender for a key frame (acknowledges 0).
 enum class PoseRebuild : uint8_t { Key, Delta, Missing, Bad };
-inline PoseRebuild PoseKeyOf(const uint8_t* d, size_t n, const PoseKeyRing* ring, std::vector<uint8_t>& key) {
+inline PoseRebuild PoseKeyOf(const uint8_t* d, size_t n, const PoseKeyRing* ring, std::vector<uint8_t>& key, PoseKeyFields& cur) {
     if (!d || n == 0) return PoseRebuild::Bad;
     if (d[0] == kPoseCodecVersion) { key.assign(d, d + n); return PoseRebuild::Key; }
     uint32_t baseTs;
@@ -449,11 +575,15 @@ inline PoseRebuild PoseKeyOf(const uint8_t* d, size_t n, const PoseKeyRing* ring
     if (!PeekPoseDelta(d, n, baseTs, check)) return PoseRebuild::Bad;
     const PoseKeyRing::Entry* b = ring ? ring->Find(baseTs) : nullptr;
     if (!b || b->check != check) return PoseRebuild::Missing;
-    PoseKeyFields cur;
     const PoseKeyFields* base = b->Fields();
     if (!base || !DecodePoseDelta(d, n, *base, cur)) return PoseRebuild::Bad;
     WritePoseKey(cur, key);
     return key.size() <= kPoseFrameMaxBytes ? PoseRebuild::Delta : PoseRebuild::Bad;
+}
+
+inline PoseRebuild PoseKeyOf(const uint8_t* d, size_t n, const PoseKeyRing* ring, std::vector<uint8_t>& key) {
+    PoseKeyFields cur;
+    return PoseKeyOf(d, n, ring, key, cur);
 }
 
 }  // namespace hsm::sync

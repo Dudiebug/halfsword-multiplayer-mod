@@ -47,7 +47,7 @@ inline MatchConfig Sanitize(MatchConfig c) {
         c.fuseS = uint8_t(std::clamp<int>(c.fuseS, kHideMinS, kHideMaxS));
         c.crossbows = 0;                                                                     // no Crossbows row
     }
-    if (c.damagePct != kDamageStock) c.damagePct = std::min(c.damagePct, kDamageMaxPct);
+    c.damagePct = SanitizeDamagePct(c.damagePct);
     c.boneFragilityPct = std::min(c.boneFragilityPct, kBoneFragilityMaxPct);
     c.deadWeightPct = std::min(c.deadWeightPct, kWeightMaxPct);
     c.weaponWeightPct = std::min(c.weaponWeightPct, kWeightMaxPct);
@@ -160,7 +160,7 @@ inline void KillLog::Forget(uint8_t entity) { last_.erase(entity); }
 inline void KillLog::ForgetAttacker(uint8_t entity) { std::erase_if(last_, [&](const auto& kv) { return kv.second.attacker == entity; }); }
 
 inline void Match::Start(const MatchConfig& cfg, const std::vector<FighterInfo>& fighters, uint32_t nowMs, const ScoreCarry& carry) {
-    cfg_ = Sanitize(cfg); fighters_.clear(); score_.clear(); bank_.clear(); winner_ = kNoWinner; endedPending_ = false; ResetModeState();
+    cfg_ = Sanitize(cfg); fighters_.clear(); gone_.clear(); score_.clear(); bank_.clear(); winner_ = kNoWinner; endedPending_ = false; ResetModeState();
     phase_ = MatchPhase::Idle;                          // the fighters below start the match, even where one was fought before
     if (carry.format == cfg_.format && !IsInfection(cfg_.format)) {   // a host migration: the old host's scores, kept under each player's id (Infection's are headcounts)
         for (const PlayerScore& p : carry.players) if (p.id) bank_[p.id] = p;
@@ -379,10 +379,14 @@ inline void Match::OnDeath(uint8_t victim, uint8_t killer, uint32_t nowMs) {
         if (!anyHumanAlive) { End(kBotTeam, nowMs); return; }
     }
     if (pvb) return;                                       // survival is endless: no score limit
+    if (phase_ == MatchPhase::SuddenDeath) {
+        const int leader = UniqueLeader();
+        if (leader != kNoWinner) End(leader, nowMs);
+        return;
+    }
     for (const auto& [key, s] : score_) {
         if (s >= int(cfg_.scoreLimit)) { End(key, nowMs); return; }
     }
-    if (phase_ == MatchPhase::SuddenDeath) { int leader = UniqueLeader(); if (leader != kNoWinner) End(leader, nowMs); }
 }
 
 inline bool Match::Forfeit(uint8_t entity, uint32_t nowMs) {
@@ -431,7 +435,7 @@ inline void Match::SeatPair(Events* ev) {
     for (auto& [e, f] : fighters_) {
         if (!f.human) continue;
         if ((e == a || e == b) && !gone_.count(e)) {
-            benched_.erase(e); f.alive = true;
+            benched_.erase(e); f.alive = true; f.spawnFailed = false;
             if (ev) ev->respawn.push_back(e);
         } else {
             if (ev && !benched_.count(e)) ev->bench.push_back(e);   // sits out from here: its body goes
@@ -617,7 +621,16 @@ inline Match::Events Match::Advance(uint32_t nowMs) {
     if (endedPending_) { ev.ended = true; endedPending_ = false; }    // before the rematch branch can return
     if (phase_ == MatchPhase::Countdown && elapsed >= kCountdownMs) {
         phase_ = MatchPhase::Live; phaseStart_ = nowMs; ev.live = true;
-        if (IsBotFormat(cfg_.format)) StartWave(nowMs, ev);
+        if (IsBotFormat(cfg_.format)) {
+            // A countdown fall bypasses OnDeath's live defeat check. A failed spawn may still be retrying.
+            bool hasHuman = false, canFight = false;
+            for (const auto& [e, f] : fighters_) if (f.human && !gone_.count(e)) {
+                hasHuman = true;
+                canFight = canFight || f.alive || f.spawnFailed;
+            }
+            if (hasHuman && !canFight) { ev.live = false; End(kBotTeam, nowMs); }
+            else StartWave(nowMs, ev);
+        }
     } else if (phase_ == MatchPhase::Live && IsInfection(cfg_.format) && cfg_.timeLimitS && elapsed >= uint32_t(cfg_.timeLimitS) * 1000u) {
         End(Score(kSurvivorTeam) > 0 ? kSurvivorTeam : kInfectedTeam, nowMs);                 // survivors still standing at the clock: they win
     } else if (phase_ == MatchPhase::Live && !IsHideSeek(cfg_.format) && cfg_.timeLimitS && elapsed >= uint32_t(cfg_.timeLimitS) * 1000u) {   // Hide and Seek: the clock is a round's (HideSeekGame), never the match's
@@ -627,7 +640,7 @@ inline Match::Events Match::Advance(uint32_t nowMs) {
     } else if (phase_ == MatchPhase::Results && elapsed >= resultsMs_) {
         score_.clear(); bank_.clear(); winner_ = kNoWinner; ResetModeState();
         std::erase_if(fighters_, [](const auto& kv) { return !kv.second.human; });   // last run's bots are gone
-        for (auto& [e, f] : fighters_) { f.alive = true; f.kills = 0; f.deaths = 0; }
+        for (auto& [e, f] : fighters_) { f.alive = !gone_.count(e); f.spawnFailed = false; f.kills = 0; f.deaths = 0; }
         RefreshInfectionScores();
         if (cfg_.format == Format::Duel && fighters_.size() > 2) cfg_.format = Format::LastManStanding;   // Duel is for 2: a third player joined
         if (IsQueueFormat(cfg_.format)) { bracketSeed_ = BracketMix(bracketSeed_ + 0x9E3779B9u); StartQueue(); }   // everybody in, a new order
@@ -642,14 +655,14 @@ inline Match::Events Match::Advance(uint32_t nowMs) {
     if (IsRoundFormat(cfg_.format)) {
         if (phase_ == MatchPhase::Countdown)                            // F2: a fall before the fight would never see a round reset
             for (auto& [e, f] : fighters_)
-                if (!f.alive && f.human && !gone_.count(e) && !benched_.count(e) && nowMs - f.diedAt >= 1000u) { f.alive = true; ev.respawn.push_back(e); }
+                if (!f.alive && !f.spawnFailed && f.human && !gone_.count(e) && !benched_.count(e) && nowMs - f.diedAt >= 1000u) { f.alive = true; ev.respawn.push_back(e); }
         if (roundOver_ && nowMs - roundEnd_ >= uint32_t(cfg_.respawnDelayS) * 1000u) {
             roundOver_ = false; roundWinner_ = 0; ++round_; ev.roundReset = true;
             if (IsQueueFormat(cfg_.format)) {               // the same two again, or the next pairing: the rest sit out
                 if (pairingOver_) { pairingOver_ = false; pairWins_.clear(); }
                 SeatPair(&ev);
             } else
-            for (auto& [e, f] : fighters_) { if (gone_.count(e) || benched_.count(e)) continue; f.alive = true; ev.respawn.push_back(e); }
+            for (auto& [e, f] : fighters_) { if (gone_.count(e) || benched_.count(e)) continue; f.alive = true; f.spawnFailed = false; ev.respawn.push_back(e); }
         }
         if (!roundOver_ && (!gone_.empty() || PairMissing()) && CombatPhase(phase_)) ResolveDuelRound(nowMs);   // the opponent left: the round is the survivor's
         return ev;
@@ -678,14 +691,20 @@ inline Match::Events Match::Advance(uint32_t nowMs) {
         return ev;
     }
     for (const auto& [e, f] : fighters_)
-        if (!f.alive && !f.oneLifeEliminated && f.human && !gone_.count(e) && (!IsInfection(cfg_.format) || f.team == kInfectedTeam || phase_ == MatchPhase::Countdown) && nowMs - f.diedAt >= uint32_t(cfg_.respawnDelayS) * 1000u)
+        if (!f.alive && !f.spawnFailed && !f.oneLifeEliminated && f.human && !gone_.count(e) && (!IsInfection(cfg_.format) || f.team == kInfectedTeam || phase_ == MatchPhase::Countdown) && nowMs - f.diedAt >= uint32_t(cfg_.respawnDelayS) * 1000u)
             ev.respawn.push_back(e);   // Infection: only the infected come back; a survivor who fell is out
     return ev;
 }
 
+inline void Match::PlayerSpawnFailed(uint8_t entity) {
+    auto it = fighters_.find(entity);
+    if (it != fighters_.end() && it->second.human) { it->second.alive = false; it->second.spawnFailed = true; }
+    RefreshInfectionScores();
+}
+
 inline void Match::MarkRespawned(uint8_t entity) {
     auto it = fighters_.find(entity);
-    if (it != fighters_.end() && !it->second.oneLifeEliminated) it->second.alive = true;
+    if (it != fighters_.end() && !it->second.oneLifeEliminated) { it->second.alive = true; it->second.spawnFailed = false; }
     RefreshInfectionScores();
 }
 
@@ -761,7 +780,7 @@ inline void Match::StartWave(uint32_t nowMs, Events& ev) {
 }
 inline void Match::ResetModeState() {
     wave_ = 0; remaining_ = 0; waveRank_ = 0; spawnOwed_ = 0; inBreak_ = false; clearedPending_ = false; breakStart_ = 0; skipVotes_.clear();
-    revive_.clear(); gone_.clear(); benched_.clear(); pair_[0] = pair_[1] = 0; pairWins_.clear(); pairingOver_ = false; bracket_ = Bracket{}; queue_ = KingQueue{}; roundOver_ = false; roundEnd_ = 0; roundWinner_ = 0; round_ = IsRoundFormat(cfg_.format) ? 1 : 0;
+    revive_.clear(); benched_.clear(); pair_[0] = pair_[1] = 0; pairWins_.clear(); pairingOver_ = false; bracket_ = Bracket{}; queue_ = KingQueue{}; roundOver_ = false; roundEnd_ = 0; roundWinner_ = 0; round_ = IsRoundFormat(cfg_.format) ? 1 : 0;
 }
 
 inline std::vector<int8_t> PartitionSides(const std::vector<Point3>& points, int teams) {

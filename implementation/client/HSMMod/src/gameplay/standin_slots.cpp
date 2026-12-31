@@ -1,5 +1,6 @@
 #include "gameplay/standin_slots.h"
 #include "gameplay/adapter.h"
+#include "gameplay/owner_sync.h"
 #include "combat/hsm_equip.h"
 #include "log.h"
 #include <algorithm>
@@ -39,16 +40,21 @@ UObject* ObjField(UObject* o, const char* name) { return o ? ObjectIn(Field<UObj
 
 // Willie_BP's slot variables and sheath constraints by slot (SheathSlots_Enum order: R 1, R 2, Back, L 1, L 2), each name
 // written out so tools/check_reflection.py sees it (as equip_sync.cpp).
-UObject* SlotActor(UObject* w, int slot) {
+int32_t SlotOffset(const UClass* cls, int slot) {
+    FProperty* p = nullptr;
     switch (slot) {
-        case 0: return ObjField(w, "Weapon Slot R 1");
-        case 1: return ObjField(w, "Weapon Slot R 2");
-        case 2: return ObjField(w, "Weapon Slot Back");
-        case 3: return ObjField(w, "Weapon Slot L 1");
-        case 4: return ObjField(w, "Weapon Slot L 2");
-        default: return nullptr;
+        case 0: p = FindProperty(cls, "Weapon Slot R 1"); break;
+        case 1: p = FindProperty(cls, "Weapon Slot R 2"); break;
+        case 2: p = FindProperty(cls, "Weapon Slot Back"); break;
+        case 3: p = FindProperty(cls, "Weapon Slot L 1"); break;
+        case 4: p = FindProperty(cls, "Weapon Slot L 2"); break;
     }
+    return p && PropertySize(p) == int32_t(sizeof(UObject*)) ? PropertyOffset(p) : -1;
 }
+UObject* SlotAt(UObject* w, int32_t off) {
+    return off < 0 ? nullptr : ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(w) + off));
+}
+UObject* SlotActor(UObject* w, int slot) { return w ? SlotAt(w, SlotOffset(ClassOf(w), slot)) : nullptr; }
 UObject* SlotConstraint(UObject* w, int slot) {
     switch (slot) {
         case 0: return ObjField(w, "Slot R 1 Constraint");
@@ -285,6 +291,33 @@ void LogSlots(UObject* willie) {
 }
 
 }  // namespace
+
+UObject* SheathOwners::Find(UObject* weapon) {
+    // Resolve stand-ins and slots only on the first weapon with no listed holder.
+    if (const StandIns* live = std::exchange(replicas_, nullptr))
+        for (uint8_t e = 1; e <= kMaxWillies; ++e) Add(live->ActorOf(e));
+    const UClass* last = nullptr;
+    std::array<int32_t, kEquipSlots> offsets;
+    for (const Ref& fighter : fighters_) {
+        if (!fighter.Current()) continue;
+        const UClass* cls = ClassOf(fighter.actor);
+        if (!cls) continue;
+        if (cls != last) {
+            for (int k = 0; k < kEquipSlots; ++k) offsets[k] = SlotOffset(cls, k);
+            last = cls;
+        }
+        for (int k = 0; k < kEquipSlots; ++k)
+            if (UObject* w = SlotAt(fighter.actor, offsets[k])) slots_.push_back({{w, IdentityOf(w)}, fighter, k});
+    }
+    fighters_.clear();
+    for (const auto& s : slots_) {
+        if (s.weapon.actor != weapon || !s.weapon.Current() || !s.fighter.Current()) continue;
+        // A slot can change during the pass. Its old value can also outlive its constraint.
+        UObject* fighter = s.fighter.actor;
+        if (SlotActor(fighter, s.index) == weapon && ComponentLive(SlotConstraint(fighter, s.index))) return fighter;
+    }
+    return nullptr;
+}
 
 void StandInSlots::Track(UObject* willie, double now) {
     if (willie == willie_ && ObjectIndex(willie) == index_) return;

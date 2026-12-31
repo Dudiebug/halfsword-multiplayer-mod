@@ -295,6 +295,7 @@ public:
 
     // A new stand-in (or the old one respawned): the next target places it again.
     void Reset() {
+        capsuleReady_ = false;
         placed_ = false;
         aim_.Reset();
         state_ = ServoState{};
@@ -309,6 +310,8 @@ public:
     // The stand-in was struck by something Step cannot see: yield for impactMs (ServoState::NotifyImpact).
     void NotifyImpact(double nowMs) { state_.NotifyImpact(nowMs, params_); }
     const ServoParams& Params() const { return params_; }
+    // A capsule teleport can carry the mesh. Initial placement and stream cuts must clear local bodies first.
+    bool CapsuleReady() const { return capsuleReady_; }
     // Rev 42 (competitive netcode Phase 2, [net] standin_lead_ms): sample the stream this far toward the present (the
     // pose player extrapolates past its newest frame, capped). 0: as before.
     void SetLeadMs(double ms) { leadMs_ = std::isfinite(ms) ? std::clamp(ms, 0.0, kPlayLeadMaxMs) : 0.0; }
@@ -326,6 +329,7 @@ public:
         lastCmd_ = FighterCommand{};                          // until a command is computed below
         if (!player.Sample(static_cast<int64_t>(std::llround(nowMs)), target, &s.info, leadMs_)) return s;
         s.have = true;
+        if (s.info.cut) capsuleReady_ = false;   // the new target has not passed placement checks yet
         s.pelvisErrUu = BoneError(now, target, kBonePelvis);
         if (s.pelvisErrUu < 0.0) return s;   // no pelvis read: nothing to place it by, and no frame to servo from
         const bool keep = PelvisNear(target.bones[kBonePelvis].pos, rules.avoid, kSnapClearUu) || (placed_ && s.pelvisErrUu < rules.keepUnderUu);
@@ -337,6 +341,8 @@ public:
             }
         } else if (state_.WantsSnap(nowMs, s.pelvisErrUu, params_) && !snapBlocked && !keep) {
             s.place = s.snap = true;
+        } else if (!capsuleReady_ && !keep && !snapBlocked) {
+            s.place = true;   // first clear target after a hold: move the mesh and clear velocities with the capsule
         }
         FighterNow body = now;
         if (s.place) {
@@ -344,6 +350,7 @@ public:
             ShiftFighterNow(body, s.shift);
             if (!placed_) aim_.Reset();
             placed_ = true;
+            capsuleReady_ = true;
             state_.ConfirmSnap();   // the pelvis is on its target now: any running error clock starts over
             state_.StartRamp(nowMs);
         }
@@ -377,7 +384,7 @@ private:
     ServoParams params_;
     bool useAcc_ = true;
     double leadMs_ = 0.0;
-    bool placed_ = false;
+    bool placed_ = false, capsuleReady_ = false;
     AimBuilder aim_;
     ServoState state_;
     double impactFreeMs_ = -1.0e300;                 // the next yield not before this (impactCooldownMs)

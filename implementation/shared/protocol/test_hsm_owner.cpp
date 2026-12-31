@@ -83,7 +83,7 @@ static void TestPoseIdentityBook() {
     PoseIdentityBook book;
     auto make = [&](uint8_t entity, uint8_t epoch, uint32_t ts) {
         f.tsMs = ts; m.entity = entity; m.epoch = epoch;
-        sync::EncodePoseInto(f, m.pose, &snd);
+        sync::EncodePoseInto(f, m.pose, snd.ForEpoch(epoch));
         return Encode(m);
     };
     PoseMsg out; PoseFrame d;
@@ -104,6 +104,24 @@ static void TestPoseIdentityBook() {
     CHECK(DecodePoseFrame(next.data(), next.size(), out, d, &book) && out.epoch == 2 && d.weapons[0].classHash == 0);
     next[4] = 4; next[5] = 1;
     CHECK(DecodePoseFrame(next.data(), next.size(), out, d, &book) && d.weapons[0].classHash == 0);
+    // Every pose in the opening burst must stand alone, even across lease wrap and a cold start at epoch zero.
+    f.weapons[0].objectId = 99;
+    snd = {};
+    CHECK(sync::kPoseIdentityOpening == 8);
+    for (uint8_t epoch : {0, 2, 255, 0}) {
+        for (unsigned i = 0; i < sync::kPoseIdentityOpening; ++i) {
+            const auto b = make(3, epoch, 2020 + i);
+            CHECK(DecodePoseFrame(b.data(), b.size(), out, d) && d.weapons[0].objectId == 99);
+        }
+        const auto bare = make(3, epoch, 2030);
+        CHECK(DecodePoseFrame(bare.data(), bare.size(), out, d) && d.weapons[0].objectId == 0);
+        // The opening burst must not postpone the normal refresh.
+        const unsigned refresh = sync::kPoseIdentityRepeat + sync::kPoseIdentityKeyEvery;
+        for (unsigned i = sync::kPoseIdentityOpening + 1; i <= refresh; ++i) {
+            const auto b = make(3, epoch, 2030 + i);
+            CHECK(DecodePoseFrame(b.data(), b.size(), out, d) && d.weapons[0].objectId == (i == refresh ? 99u : 0u));
+        }
+    }
     // The two-step decode touches the book only in its second step.
     PoseIdentityBook split;
     snd = sync::PoseIdentitySender{};   // a new stream starts with its identity
@@ -218,7 +236,7 @@ static void TestPoseCarriesVitals() {
     m.pose = sync::EncodePose(pf);
     VitalsMsg v = SomeVitals(); v.epoch = 3;
     const auto both = Encode(m, &v);
-    CHECK(both.size() == kPoseMsgHeaderBytes + m.pose.size() + kVitalsMsgBytes);
+    CHECK(both.size() == kPoseMsgHeaderBytes + m.pose.size() + 51 && kTrailerMaxBytes == 51);
     CHECK(Encode(v).size() == kVitalsMsgBytes);
     PoseMsg o; sync::PoseFrame f;
     CHECK(DecodePoseFrame(both.data(), both.size(), o, f) && o.entity == 9 && f.tsMs == 1234);
@@ -227,6 +245,46 @@ static void TestPoseCarriesVitals() {
     CHECK(PoseVitals(both.data(), both.size(), ov) && ov.entity == 9 && ov.health == 77.5f && ov.severed == 0x81);
     const auto plain = Encode(m);
     CHECK(DecodePoseFrame(plain.data(), plain.size(), o, f) && !PoseVitals(plain.data(), plain.size(), ov));
+    CHECK(PoseVitals(both.data(), both.size(), ov) && Encode(ov) == Encode(v));
+    CHECK(half::FromFloat(100.f) == kHalfHundred);
+    VitalsMsg sparse;
+    sparse.entity = m.entity; sparse.epoch = m.epoch;
+    sparse.health = sparse.consciousness = sparse.stamina = sparse.neckHealth = sparse.backHealth = 100;
+    sparse.partHealth.fill(100);
+    auto small = Encode(m, &sparse);
+    CHECK(small.size() == plain.size() + 5);
+    CHECK(PoseVitals(small.data(), small.size(), ov) && Encode(ov) == Encode(sparse));
+    small[plain.size() + 2] ^= 0x20;
+    CHECK(!DecodePoseEnvelope(small.data(), small.size(), o));
+    for (size_t n = plain.size() + 1; n < both.size(); ++n) CHECK(!DecodePoseEnvelope(both.data(), n, o));
+    for (unsigned bits = 0; bits < 128; ++bits) {
+        auto mixed = sparse;
+        for (unsigned j = 0; j < 7; ++j) if (bits & (1u << j)) mixed.partHealth[j] = float(j + 1);
+        mixed.severed = bits & 1 ? 0x80000001u : 0;
+        mixed.dislocated = bits & 2 ? 0x80000004u : 0;
+        mixed.noise = bits & 4 ? -0.f : .3f;
+        auto bytes = Encode(m, &mixed);
+        CHECK(PoseVitals(bytes.data(), bytes.size(), ov) && Encode(ov) == Encode(mixed));
+    }
+    // Pin all nineteen mask positions independently of the decoder.
+    float* fields[] = {&sparse.health, &sparse.consciousness, &sparse.stamina, &sparse.bleeding,
+        &sparse.partHealth[0], &sparse.partHealth[1], &sparse.partHealth[2], &sparse.partHealth[3],
+        &sparse.partHealth[4], &sparse.partHealth[5], &sparse.partHealth[6], &sparse.weaponSkill,
+        &sparse.noise, &sparse.light, &sparse.moveDislocation, &sparse.exhaustion, &sparse.neckHealth,
+        &sparse.backHealth, &sparse.noiseAgo};
+    for (unsigned i = 0; i < 19; ++i) {
+        const float original = *fields[i];
+        *fields[i] = 42.f;
+        const auto bytes = Encode(m, &sparse);
+        const size_t p = plain.size();
+        CHECK(bytes.size() == p + 7);
+        CHECK((uint32_t(bytes[p]) | uint32_t(bytes[p + 1]) << 8 | uint32_t(bytes[p + 2]) << 16) == (0xA00000u | (1u << i)));
+        CHECK(PoseVitals(bytes.data(), bytes.size(), ov) && Encode(ov) == Encode(sparse));
+        *fields[i] = original;
+    }
+    sparse.bleeding = std::numeric_limits<float>::infinity();
+    small = Encode(m, &sparse);
+    CHECK(!DecodePoseEnvelope(small.data(), small.size(), o));
     VitalsMsg other = v; other.entity = 8;   // another fighter's Vitals: refused
     auto b = Encode(m, &other); CHECK(!DecodePoseEnvelope(b.data(), b.size(), o));
     other = v; other.epoch = 4;              // another epoch: refused
@@ -343,6 +401,14 @@ static void TestBatch() {
     const size_t k = EncodeBatch(items, out);
     CHECK(k >= 1 && k <= items.size() && out.size() <= kMaxBatchBytes);
     size_t fit = 0, bytes = kBatchHeader; for (const auto& it : items) { if (bytes + 2 + it.size() > kMaxBatchBytes || fit == kMaxBatchItems) break; bytes += 2 + it.size(); ++fit; }
+    BatchView view;
+    CHECK(Decode(out.data(), out.size(), view) && view.count == fit);
+    for (size_t i = 0; i < view.count; ++i) {
+        CHECK(view.items[i].data() >= out.data() && view.items[i].data() + view.items[i].size() <= out.data() + out.size());
+        CHECK(std::equal(view.items[i].begin(), view.items[i].end(), items[i].begin(), items[i].end()));
+    }
+    CHECK(!Decode(out.data(), out.size() - 1, view) && view.count == 0);
+    CHECK(!Decode(nullptr, 10, view) && view.count == 0);
     CHECK(k == fit && out.size() == bytes);                     // the longest prefix that fits, no more and no less
     BatchMsg b;
     CHECK(Decode(out.data(), out.size(), b) && b.items.size() == k);

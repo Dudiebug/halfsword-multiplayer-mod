@@ -44,9 +44,18 @@ inline int PickCharacterFile(bool mainGood, bool prevGood) { return mainGood ? 0
 // results screen after an exit, the lobby after a fall) cannot overwrite it.
 class CharSaveOnce {
 public:
+    // Each host starts counting at one. A repeated Welcome from the same session keeps the save latch.
+    void SetHost(uint64_t host, uint32_t session) {
+        if (host == host_ && session == session_) return;
+        host_ = host;
+        session_ = session;
+        saved_ = 0;
+    }
     bool Take(uint16_t runSeq) { if (runSeq == 0 || runSeq == saved_) return false; saved_ = runSeq; return true; }
     uint16_t saved() const { return saved_; }
 private:
+    uint64_t host_ = 0;
+    uint32_t session_ = 0;
     uint16_t saved_ = 0;
 };
 

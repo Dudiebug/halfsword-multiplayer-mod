@@ -169,7 +169,32 @@ static void TestForget() {
     CHECK(g.Size() == 1);
 }
 
+static void TestFiredBolt() {
+    HitClaim shot = Blow(110.0, "spine_03", StrikeSource::Body);
+    shot.extraHighVelocity = true;
+    const HitClaim lodged = Stuck("spine_03", StrikeSource::Ammo);
+    ArmorGate g;
+    g.NoteBlow(shot, 0.0, 1000.0, kT);
+    CHECK(g.StuckHeld(lodged, kT + 100));
+    CHECK(!g.StuckHeld(Stuck(), kT + 100));   // a blade in the shooter's hand
+    g.NoteBlow(shot, 35.0, 1000.0, kT + 150);
+    CHECK(!g.StuckHeld(lodged, kT + 200));
+
+    ArmorGate unrelated;
+    HitClaim other = shot;
+    other.extraHighVelocity = false;
+    unrelated.NoteBlow(other, 0.0, 1000.0, kT);
+    other = shot;
+    other.striker = StrikerKind::Prop;
+    unrelated.NoteBlow(other, 0.0, 1000.0, kT);
+    other = shot;
+    other.source = StrikeSource::WeaponRight;
+    unrelated.NoteBlow(other, 0.0, 1000.0, kT);
+    CHECK(!unrelated.StuckHeld(lodged, kT + 100));
+}
+
 int main() {
+    TestFiredBolt();
     TestHeldBlowRefusesItsStuckBlade();
     TestCutBlowLetsItThrough();
     TestNoVerdictIsReplayed();

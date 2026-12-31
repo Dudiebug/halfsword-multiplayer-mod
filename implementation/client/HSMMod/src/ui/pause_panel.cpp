@@ -366,8 +366,15 @@ void TickModSettings(Session& session, const PausePanelWant& want) {
 
 }  // namespace
 
-bool PausePanelReady(bool onScreen) {
-    return g.ready && host.Alive() && (!onScreen || InViewport(host.Obj()));
+bool CancelPauseBinding() {
+    if (!g.voice.Binding()) return false;
+    g.voice.StopBinding();
+    HSM_LOG("pause: cancelled push-to-talk binding");
+    return true;
+}
+
+bool PausePanelReady() {
+    return g.ready && host.Alive() && InViewport(host.Obj());
 }
 
 std::optional<PauseButton> PausePanelTick(Session& session, const PausePanelWant& want) {
@@ -375,8 +382,14 @@ std::optional<PauseButton> PausePanelTick(Session& session, const PausePanelWant
         if (g.shown) Hide();
         return std::nullopt;
     }
-    if (!Attach()) return std::nullopt;
+    const bool attached = Attach();
     if (!want.open || want.hidden) { Hide(); return std::nullopt; }
+    if (!attached || !PausePanelReady()) {
+        // An open panel on a detached HUD still owns the cursor and blocks spectator keys.
+        HSM_LOG("pause: panel lost its HUD, returning input");
+        Hide();
+        return PauseButton::Resume;
+    }
     if (!g.shown) {
         g.shown = true;
         HitTestOn();

@@ -102,6 +102,16 @@ static void TestMaps() {
     LobbyLocal mod = InLobby(Format::Tournament);                          // a modded map is not an arena of the stock bracket either way
     LobbyModMap mm; mm.path = "/Game/Mods/X"; mm.display = "X"; mod.modMaps = {mm};
     for (const MapCard& m : BuildLobbyScene(mod).maps) if (m.modded) CHECK(m.allowed);   // custom maps are every format's (Zombies and Blossfechten aside)
+    LobbyLocal zombies = InLobby(Format::Zombies);
+    zombies.modMaps = {mm};
+    const LobbyScene z = BuildLobbyScene(zombies);
+    bool foundCustom = false, foundStock = false;
+    for (const MapCard& m : z.maps) {
+        if (!m.modded) { if (m.allowed && !kMaps[m.index].crypts) foundStock = true; continue; }
+        foundCustom = true;
+        CHECK(m.path == mm.path && !m.allowed && !m.enabled && !m.selected && m.reason == "Zombies needs a stock map");
+    }
+    CHECK(foundCustom && foundStock);
     LobbyScene t = BuildLobbyScene(InLobby(Format::Tournament));
     for (const MapCard& m : t.maps) if (!m.allowed) CHECK(m.reason == "Tournament needs an arena");
     CHECK(BrowserModes().size() == 21 && BrowserModes()[17] == "Crypt Royale" && BrowserModes()[18] == "Grave Robbers" && BrowserModes()[10] == "Tournament" && BrowserModes()[11] == "Blossfechten" && BrowserModes()[12] == "Chaos" && BrowserModes()[13] == "One crossbow" && BrowserModes()[14] == "Roulette" && BrowserModes()[15] == "Hide and seek" && BrowserModes()[16] == "Brawl");

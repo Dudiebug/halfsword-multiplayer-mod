@@ -8,6 +8,16 @@ static int g_fail = 0;
 using namespace hsm::combat;
 
 int main() {
+    CHECK(CheckPaintList(0, 0, false) == PaintListState::Ready);
+    CHECK(CheckPaintList(0, 2, true) == PaintListState::Ready);
+    CHECK(CheckPaintList(2, 2, true) == PaintListState::Ready);
+    CHECK(CheckPaintList(-1, 2, true) == PaintListState::Malformed);
+    CHECK(CheckPaintList(0, -1, false) == PaintListState::Malformed);
+    CHECK(CheckPaintList(2, 1, true) == PaintListState::Malformed);
+    CHECK(CheckPaintList(2, 2, false) == PaintListState::Malformed);
+    CHECK(CheckPaintList(1 << 20, 1 << 20, true) == PaintListState::Ready);
+    CHECK(CheckPaintList(1048577, 1048577, true) == PaintListState::Oversized);
+
     auto never = [](uint64_t) { return false; };
     auto always = [](uint64_t) { return true; };
     {   // a free piece waits the quiet time, then goes

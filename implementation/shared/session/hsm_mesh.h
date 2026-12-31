@@ -40,6 +40,9 @@ public:
     }
     // The host's table for this client is new (a Welcome, a PeerMap): the next TakeChange reports the mask again.
     void Invalidate() { sentAny_ = false; resend_ = true; }
+    void Forget(uint8_t slot) {
+        if (slot < kMaxFighters && seen_[slot]) { seen_[slot] = false; Invalidate(); }
+    }
     void Clear() { *this = MeshHearing{}; }
 private:
     uint32_t at_[kMaxFighters] = {};
@@ -113,7 +116,7 @@ public:
         std::vector<uint64_t> want;   // everyone the map names for this machine: allow each one (allowing twice is harmless)
         std::vector<uint64_t> drop;   // named before, not now: close their sessions
     };
-    Change Apply(const PeerMapMsg& m, uint8_t mySlot, uint64_t mySteam, uint64_t hostSteam) {
+    Change Apply(const PeerMapMsg& m, uint8_t mySlot, uint64_t mySteam, uint64_t hostSteam, MeshHearing* hearing = nullptr) {
         Change c;
         std::vector<PeerMapEntry> next;
         for (const PeerMapEntry& e : m.peers) {
@@ -121,8 +124,11 @@ public:
             if (std::any_of(next.begin(), next.end(), [&](const PeerMapEntry& x) { return x.slot == e.slot || x.steamId == e.steamId; })) continue;
             next.push_back(e); c.want.push_back(e.steamId);
         }
-        for (const PeerMapEntry& o : map_)
-            if (std::none_of(next.begin(), next.end(), [&](const PeerMapEntry& x) { return x.steamId == o.steamId; })) c.drop.push_back(o.steamId);
+        for (const PeerMapEntry& o : map_) {
+            const auto same = std::find_if(next.begin(), next.end(), [&](const PeerMapEntry& x) { return x.steamId == o.steamId; });
+            if (same == next.end()) c.drop.push_back(o.steamId);
+            if (hearing && (same == next.end() || same->slot != o.slot)) hearing->Forget(o.slot);
+        }
         map_ = std::move(next);
         std::erase_if(bound_, [&](const Link& b) { return !Has(b.steam); });
         return c;
@@ -166,14 +172,11 @@ public:
             if (std::any_of(bound_.begin(), bound_.end(), [&](const Link& b) { return b.steam == e.steamId; })) out.push_back(e.slot);
         return out;
     }
-    std::vector<uint32_t> Peers() const {
-        std::vector<uint32_t> out;
-        for (const Link& b : bound_) out.push_back(b.peer);
-        return out;
-    }
+    struct Link { uint64_t steam; uint32_t peer; };
+    // Read the live bindings. A separate send list can outlive a member's departure.
+    const std::vector<Link>& Peers() const { return bound_; }
     void Clear() { map_.clear(); bound_.clear(); }
 private:
-    struct Link { uint64_t steam; uint32_t peer; };
     std::vector<PeerMapEntry> map_;
     std::vector<Link> bound_;
 };
@@ -199,6 +202,11 @@ struct MeshMsgFacts {
     bool stripRequest = false;  // a PaintFx strip request (for another machine's fighter): those go through the host
 };
 
+// A client can also be simulating the fighter it grabbed. Entity zero means it simulates nobody.
+inline bool ClientOwnsVictim(uint8_t myEntity, uint8_t victim, const Holders& h) {
+    return myEntity != 0 && MayStream(uint8_t(myEntity - 1), victim, h);
+}
+
 // The host's sender checks, made by the receiver of a message that came straight from mesh peer fromSlot (the host makes
 // them for every relayed copy): the sender speaks only for its own fighter, a blow has a real victim that is not the
 // attacker, a claim the victim's owner replays (HitClaim, StuckBlade) only reaches that owner, and a HitFx (the cosmetic
@@ -211,7 +219,7 @@ inline bool MeshSenderOk(MsgType t, uint8_t fromSlot, const MeshMsgFacts& f, uin
     if (!blow) return true;
     if (!ValidEntity(f.victim) || f.victim == f.actor) return false;
     // The victim is mine to replay: my own fighter, or one held here (a hand-off).
-    const bool victimMine = ValidEntity(myEntity) && myEntity <= kMaxFighters && OwnerSlotOf(f.victim, h) == uint8_t(myEntity - 1);
+    const bool victimMine = ClientOwnsVictim(myEntity, f.victim, h);
     if (t == MsgType::HitClaim || t == MsgType::StuckBlade) return victimMine;
     if (t == MsgType::HitFx) return !victimMine;
     return true;

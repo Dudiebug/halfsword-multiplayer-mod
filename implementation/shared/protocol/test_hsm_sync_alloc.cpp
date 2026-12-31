@@ -1,6 +1,7 @@
 // Allocation budgets for the hot sync codecs. Packet contents and malformed inputs are covered by the owner,
 // pose-codec and lease suites; this catches accidental payload copies and per-byte vector growth returning.
 #include "hsm_owner.h"
+#include "sync/hsm_pose_delta.h"
 #include "session/hsm_lease.h"
 #include <cstdio>
 #include <cstdlib>
@@ -44,7 +45,33 @@ int main() {
     CHECK(admitted && accepted && envelope.pose.empty());
     CHECK(decoded.tsMs == frame.tsMs && decoded.stepUs == frame.stepUs && decodeAllocs == 0);
 
+    sync::PoseKeyRing ring;
+    ring.Push(frame.tsMs, pose.pose);
+    const auto* entry = ring.Newest();
+    Begin();
+    const auto* fields = entry->Fields();
+    const size_t baselineAllocs = End();
+    CHECK(fields && baselineAllocs <= 1);  // the fields are inline in the shared object
+    Begin();
+    CHECK(entry->Fields() == fields);
+    CHECK(End() == 0);
+    std::printf("allocations on first use of an acknowledged frame: %zu\n", baselineAllocs);
+
+    // After one second the oldest same-sized key supplies the next buffer.
+    // Count enough writes to include deque block allocations on each platform.
+    for (uint32_t i = 1; i < 200; ++i) ring.Push(frame.tsMs + i * 17, pose.pose);
+    Begin();
+    for (uint32_t i = 200; i < 1200; ++i) ring.Push(frame.tsMs + i * 17, pose.pose);
+    const size_t windowAllocs = End();
+    CHECK(windowAllocs < 1000);
+    CHECK(ring.Newest()->bytes == pose.pose);
+    std::printf("allocations for 1000 warm key inserts: %zu\n", windowAllocs);
+
     BodyStateMsg body; body.objId = MakeLevelPropId(1);
+    Begin();
+    const auto still = Encode(body);
+    CHECK(End() <= 1 && still.size() == 38);
+    body.vx = 1; body.wz = -1;
     Begin();
     const auto state = Encode(body);
     const size_t bodyAllocs = End();

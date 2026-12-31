@@ -131,6 +131,16 @@ static void TestGrows() {
 }
 
 static void TestWatch() {
+    // 144 Hz, with an unsigned millisecond clock wrapping halfway through the hold.
+    LinkWatch high;
+    uint32_t previous = 0u - 1000;
+    CHECK(high.Tick(7, 0));
+    for (uint32_t i = 1; i <= 288; ++i) {
+        const uint32_t now = (0u - 1000) + i * 1000 / 144;
+        CHECK(high.Tick(7, now - previous) == (i < 288));
+        previous = now;
+    }
+    CHECK(high.Tick(8, 1));
     LinkWatch w;
     CHECK(!w.live());
     CHECK(!w.Tick(0, 16));                // never written

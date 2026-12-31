@@ -46,11 +46,10 @@ struct StandInHand {                   // one hand of a stand-in, as the matcher
     double reattachMs = -1e18;         // the last time a weapon that left by itself was taken back
     double swapMs = -1e18;             // rev 52: the last swap to the weapon the pose names (SwapToNamed), at most every kSwapMinMs
     bool selfDropLogged = false;       // its first loss since the stand-in was bound (left by itself, or gone) is logged
-    // A lease change from the owner let this hand go (NoticeDrop) while the owner's pose still showed that hand in the
-    // episode that began at leaseLetGoPoseMs: until the pose moves on the hand takes nothing (it would take the weapon
-    // just dropped).
-    bool leaseLetGo = false;
+    // A renewed hold on the same weapon also needs a fresh hand sample.
+    uint64_t leaseLetGoId = 0;
     double leaseLetGoPoseMs = 0;
+    uint32_t leaseLetGoSampleMs = 0;
 };
 struct StandInHands {
     ue::UObject* willie = nullptr;

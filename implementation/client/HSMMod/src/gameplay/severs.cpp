@@ -513,19 +513,27 @@ void Severs::Replay(const SeverClaim& c, double nowMs, double arrivalMs) {
         return;
     }
     int64_t ownerNow = 0;
-    if (standIns_->OwnerClockNow(c.attacker, arrivalMs, ownerNow) && !combat::ClaimFresh(ownerNow - int64_t(c.attackerTsMs))) {
+    const int64_t age = standIns_->OwnerClockNow(c.attacker, arrivalMs, ownerNow) ? ownerNow - int64_t(c.attackerTsMs) : 0;
+    if (!combat::ClaimFresh(age)) {
         ++n_.stale;
         if (n_.stale <= 5)
             HSM_LOG("severs: dropped #%u from e%u: %lld ms old", c.claimId, c.attacker,
                     static_cast<long long>(ownerNow - int64_t(c.attackerTsMs)));
         return;
     }
-    Mine(c, nowMs, false);
+    ReplayBody body;
+    body.ExpireFrom(arrivalMs, age);
+    Mine(c, nowMs, false, body);
 }
 
-void Severs::Mine(const SeverClaim& c, double nowMs, bool retry) {
+void Severs::Mine(const SeverClaim& c, double nowMs, bool retry, ReplayBody body) {
     UObject* me = env_.ownedActor ? env_.ownedActor(c.victim) : nullptr;
     if (!me) {
+        if (!retry && env_.checkBody && env_.checkBody(c.victim, body, nowMs) == ReplayBody::State::Waiting) {
+            if (retry_.size() < kMaxRetries) retry_.push_back(Retry{c, body.untilMs, false, false, body, true});
+            else ++n_.retryLost;
+            return;
+        }
         ++n_.noVictim;   // between lives: the cut has nothing to land on
         return;
     }
@@ -538,7 +546,8 @@ void Severs::Mine(const SeverClaim& c, double nowMs, bool retry) {
         return;
     case Run::InProcess:
         if (!retry && retry_.size() < kMaxRetries) {
-            retry_.push_back(Retry{c, nowMs + kRetryMs, false, false});
+            body.untilMs = nowMs + kRetryMs;
+            retry_.push_back(Retry{c, body.untilMs, false, false, body});
             return;
         }
         [[fallthrough]];
@@ -555,9 +564,18 @@ void Severs::Mine(const SeverClaim& c, double nowMs, bool retry) {
 void Severs::RunRetries(double nowMs) {
     for (size_t i = 0; i < retry_.size();) {
         Retry& r = retry_[i];
+        if (r.body.actor) {
+            const auto state = env_.checkBody(r.claim.victim, r.body, nowMs);
+            if (state == ReplayBody::State::Waiting) { ++i; continue; }
+            if (state == ReplayBody::State::Lost) {
+                ++n_.retryLost;
+                retry_.erase(retry_.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+        }
         UObject* w = r.standIn ? standIns_->ActorOf(r.claim.victim) : (env_.ownedActor ? env_.ownedActor(r.claim.victim) : nullptr);
         bool busy = false;
-        if (w && nowMs < r.untilMs && GetBool(w, kInProcess, busy) && busy) {
+        if (!r.awaitingControl && w && nowMs < r.untilMs && GetBool(w, kInProcess, busy) && busy) {
             ++i;
             continue;
         }
@@ -570,6 +588,10 @@ void Severs::RunRetries(double nowMs) {
         // A stand-in shows a part natively only as late as a late claim may (the gore fallback shows it after that).
         if (take.standIn && nowMs - bitAtMs_[take.claim.victim][take.claim.part] > kLateShowMs) {
             ++n_.retryLost;
+            continue;
+        }
+        if (take.awaitingControl) {   // first native attempt. A busy cut can still retry once.
+            Mine(take.claim, nowMs, false, take.body);
             continue;
         }
         ++n_.retried;

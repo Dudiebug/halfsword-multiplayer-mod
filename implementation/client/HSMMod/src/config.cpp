@@ -102,7 +102,7 @@ constexpr char kDefaultIni[] =
     "claw_mirror=1\n"
     "; your class, picked in the multiplayer menu. It applies when you fight alone and in Classes lobbies.\n"
     "class=Fair\n"
-    "; 1: a class that uses Half Wolverine writes its parts into that mod's settings when the game starts, and yours come back when you pick another class; 0: leave its file alone\n"
+    "; 1: picking a class in the game or launcher sets its Half Wolverine parts, and picking one without them restores your settings; 0: leave its file alone\n"
     "class_wolverine=1\n"
     "; 1: when you pick a class, Half Wolverine is refreshed in place (UE4SS reloads its mods); 0: restart the game instead\n"
     "wolverine_refresh=1\n"
@@ -492,6 +492,7 @@ Config LoadConfig() {
     c.progressionVote = ReadString(ini, L"progression_vote", "1") != "0";
     c.progressionPayout = ReadString(ini, L"progression_payout", "1") != "0";
     c.progressionSave = ReadString(ini, L"progression_save", "1") != "0";
+    c.progressionBarrel = ReadString(ini, L"progression_barrel", "1") != "0";
     c.progressionSlot = session::ClampCareerSlot(std::atoi(ReadString(ini, L"progression_slot", "1").c_str()));
     c.progressionFightEnd = ReadString(ini, L"progression_fight_end", "1") != "0";
     c.progressionClaimG = ReadString(ini, L"progression_claim_g", "1") != "0";
@@ -674,6 +675,7 @@ Config LoadConfig() {
         if (CmdArg(cl, "hsmhost") || CmdArg(cl, "hsmport")) HSM_LOG("config: -hsmhost and -hsmport are ignored: direct IP was removed in 0.8.0");
         if (auto n = CmdArg(cl, "hsmname"); n && !n->empty()) c.playerName = n->substr(0, 32);
         if (auto b = CmdArg(cl, "hsmbuild")) c.buildName = *b;   // cleaned when it is published
+        c.launcherClassPick = LauncherClassPick(cl);
         if (auto m = CmdArg(cl, "hsmsync"); m && (*m == "host" || *m == "owner")) c.hostPhysics = *m == "host";
         if (auto k = CmdArg(cl, "hsmchatkey"); k && !ParseChatKey(*k, c.chatKey))
             HSM_LOG("config: -hsmchatkey=%s is not enter, t, y or u; ignored", k->c_str());

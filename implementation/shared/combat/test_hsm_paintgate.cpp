@@ -129,6 +129,25 @@ int main() {
         g.NoteArmour(1, 5900);   // a second change extends it
         CHECK(g.BloodHeld(1, 6500));
     }
+    {   // A wound waits for busy paint flags. Armour arrives before its retry.
+        Bench b;
+        PaintFxMsg wound;
+        wound.entity = 1;
+        wound.kind = FxKind::Wound;
+        CHECK(!b.hold.BlocksPaint(b.gate, wound, 0));
+        b.gate.NoteArmour(1, 10);
+        CHECK(b.hold.Push(Slot(1, 3), 10));
+        b.state[1] = kBusy;
+        b.now = 10;
+        b.Run(1010, 10);
+        CHECK(!b.gate.BloodHeld(1, 1010) && b.hold.BlocksPaint(b.gate, wound, 1010));
+        b.state[1] = kIdle;
+        b.Run(1270, 10);
+        CHECK(!b.hold.Waiting(1) && b.hold.BlocksPaint(b.gate, wound, 1270));
+        CHECK(!b.hold.BlocksPaint(b.gate, wound, 2270));
+        wound.entity = 2;
+        CHECK(!b.hold.BlocksPaint(b.gate, wound, 1270));
+    }
     {   // forget
         PaintGate g;
         g.NoteArmour(1, 0);

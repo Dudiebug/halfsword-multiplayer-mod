@@ -35,7 +35,25 @@ static void TestWrap() {
     CHECK(!r.Due(0xFFFFFFFFu) && !r.Due(0x2E7u) && r.Due(0x2E8u));
 }
 
+// The match can ask on every tick (FFA), or just once (a round reset).
+static void TestHostQueue() {
+    RespawnRetry r;
+    CHECK(r.CanQueue(true, 0) && !r.CanQueue(false, 0));
+    for (int i = 0; i < RespawnRetry::kMaxAttempts; ++i) {
+        const uint32_t now = uint32_t(i) * RespawnRetry::kRetryMs;
+        CHECK(r.CanQueue(true, now));
+        r.Begin();
+        const bool more = r.Failed(now);
+        CHECK(!r.CanQueue(true, now + 1));
+        CHECK(r.CanQueue(false, now + RespawnRetry::kRetryMs) == more);
+    }
+    CHECK(!r.CanQueue(true, 9000));
+    r.Reset();   // next round, travel or a bench
+    CHECK(!r.CanQueue(false, 10000) && r.CanQueue(true, 10000));
+}
+
 int main() {
+    TestHostQueue();
     TestSchedule(); TestBeginIdempotent(); TestWrap();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::puts("ok");

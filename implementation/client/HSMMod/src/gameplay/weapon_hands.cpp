@@ -404,20 +404,31 @@ void ObjectSync::MatchHand(uint8_t e, UObject* standIn, int h, std::array<UObjec
         ForgetHeld(e, standIn);
         return;
     }
-    // A hand a lease change let go of (NoticeDrop) takes nothing until the owner's pose for it moves on: the pose may still
-    // show the weapon just dropped, and the hand would pick it straight up again from where it lies.
-    if (sh.leaseLetGo) {
-        if (!f.havePose || pose.sinceMs != sh.leaseLetGoPoseMs) sh.leaseLetGo = false;
-        else if (act == sync::HandAct::Attach) return;
-    }
+    if (sh.leaseLetGoId && (!f.havePose || pose.sinceMs != sh.leaseLetGoPoseMs)) sh.leaseLetGoId = 0;
     if (act == sync::HandAct::None) return;
     if (pose.sinceMs != sh.episodeMs) { sh.episodeMs = pose.sinceMs; sh.backoffMs = kRetryMs; sh.retryMs = 0; }
     if (nowMs < sh.retryMs) return;
+    UObject* replacement = nullptr;
+    if (act == sync::HandAct::Attach && sh.leaseLetGoId) {
+        const uint64_t id = g_weaponPropId ? pose.objectId : 0;
+        const bool ownerHolds = ValidObjectId(id) && view_.Level(id) == LeaseLevel::Hold && view_.Streamer(id) == OwnerSlotOf(e);
+        replacement = ownerHolds ? ActorOf(id) : nullptr;
+        const auto named = sync::DecideIdAttach(id, replacement && IdOf(replacement) == id, replacement != nullptr,
+                                                replacement && ClassHashOf(replacement) == pose.classHash,
+                                                replacement && !ObjectField(replacement, 0));
+        if (!sync::MayTakeAfterDrop(sh.leaseLetGoId, id, ownerHolds, named, pose.sampleMs != sh.leaseLetGoSampleMs)) return;
+    }
     sh.retryMs = nowMs + sh.backoffMs;   // also after a success: a hand that keeps undoing it is not redone every frame
     sh.backoffMs = std::min(sh.backoffMs * 2, kRetryMaxMs);
     if (act == sync::HandAct::Attach) {
         if (env_.deadBones(e) & (1u << (h == 0 ? sync::kBoneHandR : sync::kBoneHandL))) return;   // that hand is cut off here
-        if (!Attach(e, standIn, h, pose, nowMs)) { ++n_.attachMiss; return; }
+        if (replacement) {
+            if (!TakeLoose(e, standIn, h, replacement)) { ++n_.attachMiss; return; }
+            HSM_LOG("props: stand-in of e%u hand %d took %016llx after the late release of %016llx", e, h,
+                    static_cast<unsigned long long>(pose.objectId), static_cast<unsigned long long>(sh.leaseLetGoId));
+            sh.leaseLetGoId = 0;
+            ++n_.byId;
+        } else if (!Attach(e, standIn, h, pose, nowMs)) { ++n_.attachMiss; return; }
         ++n_.attached;
         if (env_.handsChanged) env_.handsChanged(e);
     } else {
@@ -441,6 +452,7 @@ void ObjectSync::MatchHand(uint8_t e, UObject* standIn, int h, std::array<UObjec
 bool ObjectSync::SwapToNamed(uint8_t e, UObject* standIn, int h, StandInHand& sh, const StandIns::PoseHandView& pose, bool havePose, double nowMs) {
     if (!g_weaponPropId || !havePose || !pose.objectId || !sh.held || nowMs - sh.swapMs < kSwapMinMs) return false;
     UObject* named = ValidObjectId(pose.objectId) ? ActorOf(pose.objectId) : nullptr;
+    if (named == sh.held) return false;
     const sync::IdAttach ia = sync::DecideIdAttach(pose.objectId, ValidObjectId(pose.objectId), named != nullptr,
                                                    named && ClassHashOf(named) == pose.classHash, named && !ObjectField(named, 0));
     if (!sync::SwapToNamed(true, sh.heldClass, pose.classHash, named == sh.held, ia)) return false;
@@ -564,6 +576,26 @@ bool ObjectSync::Attach(uint8_t e, UObject* standIn, int h, const StandIns::Pose
             return moved;
         }
     }
+    // Rev 52: the pose names the weapon by object id. The actor under that id here, when it is free and of the pose's class, is
+    // the owner's weapon exactly; any other answer falls back to the class pick below, with the reason logged (rate limited).
+    if (g_weaponPropId && pose.objectId) {
+        UObject* a = ValidObjectId(pose.objectId) ? ActorOf(pose.objectId) : nullptr;
+        const bool free = a && !ObjectField(a, 0);
+        const sync::IdAttach ia = sync::DecideIdAttach(pose.objectId, ValidObjectId(pose.objectId), a != nullptr,
+                                                       a && ClassHashOf(a) == pose.classHash, free);
+        StandInHand scratchId;
+        StandInHand& ih = ValidEntity(e) ? standInHands_[e].hand[size_t(h)] : scratchId;
+        if (ia == sync::IdAttach::Take) {
+            ++n_.byId;
+            HSM_LOG("props: stand-in of e%u hand %d: weapon by id %016llx (class %08x), %s", e, h, (unsigned long long)pose.objectId, pose.classHash,
+                    ObjectName(a).c_str());
+            return TakeLoose(e, standIn, h, a);
+        } else if (++n_.idFallback, nowMs - ih.pickLogMs >= kPickLogMs) {
+            ih.pickLogMs = nowMs;
+            HSM_LOG("props: stand-in of e%u hand %d: id %016llx (class %08x) not used, %s; picking by class", e, h, (unsigned long long)pose.objectId, pose.classHash,
+                    ia == sync::IdAttach::NoActor ? "no such actor here" : ia == sync::IdAttach::WrongClass ? "that actor is of another class" : "that actor is held");
+        }
+    }
     if (nowMs - weaponsMs_ >= kWeaponsRefreshMs) {
         weaponsMs_ = nowMs;
         weapons_.clear();
@@ -589,30 +621,7 @@ bool ObjectSync::Attach(uint8_t e, UObject* standIn, int h, const StandIns::Pose
     int pick = -1;
     bool spawnRefused = false;   // weapon_refused_spawn: the guard's refusal has held for kRefusedSpawnMs
     bool refused = false;   // the guard refused an ambiguous pick: waits, and says so (the hand-spawn below is not for it)
-    // Rev 52: the pose names the weapon by object id. The actor under that id here, when it is free and of the pose's class, is
-    // the owner's weapon exactly; any other answer falls back to the class pick below, with the reason logged (rate limited).
-    UObject* idActor = nullptr;
-    if (g_weaponPropId && pose.objectId) {
-        UObject* a = ValidObjectId(pose.objectId) ? ActorOf(pose.objectId) : nullptr;
-        const bool free = a && !ObjectField(a, 0);
-        const sync::IdAttach ia = sync::DecideIdAttach(pose.objectId, ValidObjectId(pose.objectId), a != nullptr,
-                                                       a && ClassHashOf(a) == pose.classHash, free);
-        StandInHand scratchId;
-        StandInHand& ih = ValidEntity(e) ? standInHands_[e].hand[size_t(h)] : scratchId;
-        if (ia == sync::IdAttach::Take) {
-            idActor = a;
-            ++n_.byId;
-            HSM_LOG("props: stand-in of e%u hand %d: weapon by id %016llx (class %08x), %s", e, h, (unsigned long long)pose.objectId, pose.classHash,
-                    ObjectName(a).c_str());
-        } else if (++n_.idFallback, nowMs - ih.pickLogMs >= kPickLogMs) {
-            ih.pickLogMs = nowMs;
-            HSM_LOG("props: stand-in of e%u hand %d: id %016llx (class %08x) not used, %s; picking by class", e, h, (unsigned long long)pose.objectId, pose.classHash,
-                    ia == sync::IdAttach::NoActor ? "no such actor here" : ia == sync::IdAttach::WrongClass ? "that actor is of another class" : "that actor is held");
-        }
-    }
-    if (idActor) {
-        pick = -1;
-    } else if (g_weaponPickGuard) {
+    if (g_weaponPickGuard) {
         const sync::GuardedPick gp = sync::PickGuarded(loose, pose.classHash, pose.pos, pose.firstPos);
         pick = gp.index;
         StandInHand scratch;   // an entity out of range keeps no log clock
@@ -646,20 +655,23 @@ bool ObjectSync::Attach(uint8_t e, UObject* standIn, int h, const StandIns::Pose
     }
     // No copy of that class lies anywhere here (a prop the levels disagree on, a weapon this machine never spawned): once
     // the pose has shown it long enough that it is no round-start loadout still on its way, the hand gets one of its own.
-    if (pick < 0 && !idActor && !refused && loose.empty() && nowMs - pose.sinceMs >= kSpawnAfterMs && WeaponClassByHash(pose.classHash, nowMs))
+    if (pick < 0 && !refused && loose.empty() && nowMs - pose.sinceMs >= kSpawnAfterMs && WeaponClassByHash(pose.classHash, nowMs))
         return SpawnIntoHand(e, standIn, h, pose.classHash);
     if (spawnRefused && WeaponClassByHash(pose.classHash, nowMs)) {
         HSM_LOG("props: stand-in of e%u hand %d: pick of class %08x refused for %.0f ms (no copy near the owner's weapon, %zu loose of the class); it gets one of its own",
                 e, h, pose.classHash, nowMs - pose.sinceMs, loose.size());
         return SpawnIntoHand(e, standIn, h, pose.classHash);
     }
-    if (pick < 0 && !idActor) {
+    if (pick < 0) {
         if (!refused && n_.attachMiss < kLogFirst)
             HSM_LOG("props: stand-in of e%u hand %d: no loose weapon of the owner's class %s within %.0f uu here (%zu of that class loose)",
                     e, h, classNames_.Describe(pose.classHash).c_str(), sync::kAttachRadiusUu, loose.size());
         return false;
     }
-    UObject* w = idActor ? idActor : actors[size_t(pick)];
+    return TakeLoose(e, standIn, h, actors[size_t(pick)]);
+}
+
+bool ObjectSync::TakeLoose(uint8_t e, UObject* standIn, int h, UObject* w) {
     if (!TakeIntoHand(standIn, h, w)) {
         if (HandTornOff(standIn, h)) return false;   // the game's answer for a missing hand, said by HandTornOff
         HSM_LOG("props: stand-in of e%u did not take %s into hand %d", e, ObjectName(w).c_str(), h);
@@ -710,7 +722,7 @@ bool ObjectSync::SpawnIntoHand(uint8_t e, UObject* standIn, int h, uint32_t clas
         // of the mod's has frozen it, so no EnableSimulation here (unlike TakeIntoHand).
         if (HandTornOff(standIn, h)) return false;
         Call c(standIn, h == 0 ? "Set Up Right Hand Weapon" : "Set Up Left Hand Weapon");
-        c.set<UClass*>("Weapon Class", cls).set<bool>("Don't Save", true);
+        c.set<UClass*>("Weapon Class", cls);
         FProperty* passport = FindProperty(cls, "Weapon Passport");
         for (UObject* o : adapter_->WeaponActors()) {
             if (ClassHashOf(o) != classHash || !GripOf(o)) continue;

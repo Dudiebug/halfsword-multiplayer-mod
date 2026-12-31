@@ -28,6 +28,8 @@ static void TestEffective() {
     CHECK(EffectiveMap(Format::Duel, "map_arena_pit") == Idx("Pit"));                      // short name, any case
     CHECK(EffectiveMap(Format::Duel, "") == Idx("Alley"));                                 // no pick: first allowed
     CHECK(EffectiveMap(Format::Duel, "/Game/Maps/Abyss/Abyss_Map_Open_EA") == Idx("Alley"));  // pick not allowed
+    CHECK(EffectiveMap(Format::PitBridgeDuel, "Map_Arena_Yard") == Idx("Pit"));
+    CHECK(EffectiveMap(Format::LastManStanding, Gear::Crypts, "") == CryptsMapIndex());  // no such map on 0.6.1.5
     CHECK(EffectiveMap(Format::Zombies, "") == Idx("Abyss"));
     CHECK(EffectiveMap(Format::Zombies, "/Game/Maps/Arenas/Map_Arena_Yard") == Idx("Yard"));   // Zombies on any arena (#1349)
     CHECK(EffectiveMap(Format::FreeForAll, "/Game/Maps/Map_Hub_Tavern_Frank") == Idx("Alley"));   // not pickable

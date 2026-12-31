@@ -561,10 +561,12 @@ struct BlowKey {
     uint8_t attacker = 0, victim = 0;
     std::string strikeComponent;
     uint8_t bodyPart = kBodyPartOther;
+    StrikeSource source = StrikeSource::Body;   // both fists have a component named Sphere
     bool operator<(const BlowKey& o) const {
         if (attacker != o.attacker) return attacker < o.attacker;
         if (victim != o.victim) return victim < o.victim;
         if (bodyPart != o.bodyPart) return bodyPart < o.bodyPart;
+        if (source != o.source) return source < o.source;
         return strikeComponent < o.strikeComponent;
     }
 };
@@ -629,20 +631,33 @@ constexpr size_t kReplaysPerTick = 8;         // per victim
 constexpr size_t kMaxQueuedReplays = 64;      // per victim; more is a flood, dropped
 
 // Claims to replay, per victim in arrival order.
-class ReplayQueue {
+enum class ReplayState { Ready, Waiting, Lost };
+
+template<class T>
+class ReplayQueueFor {
 public:
-    bool Push(const HitClaim& c) {                       // false when the victim's queue is full (the claim is dropped)
-        std::deque<HitClaim>& q = queues_[c.victim];
+    template<class... Args>
+    bool Push(const HitClaim& c, const Args&... args) {                       // false when the victim's queue is full (the claim is dropped)
+        std::deque<T>& q = queues_[c.victim];
         if (q.size() >= kMaxQueuedReplays) return false;
-        q.push_back(c);
+        q.emplace_back(c, args...);
         return true;
     }
     // Up to maxPerVictim claims of every victim, each victim's in arrival order.
-    std::vector<HitClaim> Drain(size_t maxPerVictim = kReplaysPerTick) {
-        std::vector<HitClaim> out;
+    std::vector<T> Drain(size_t maxPerVictim = kReplaysPerTick) {
+        return DrainReady([](const T&) { return ReplayState::Ready; }, maxPerVictim);
+    }
+    // A waiting front item pauses only this victim's queue.
+    template<class Check>
+    std::vector<T> DrainReady(Check check, size_t maxPerVictim = kReplaysPerTick) {
+        std::vector<T> out;
         for (auto it = queues_.begin(); it != queues_.end();) {
-            std::deque<HitClaim>& q = it->second;
-            for (size_t n = 0; n < maxPerVictim && !q.empty(); ++n) {
+            std::deque<T>& q = it->second;
+            for (size_t n = 0; n < maxPerVictim && !q.empty();) {
+                const auto state = check(q.front());
+                if (state == ReplayState::Waiting) break;
+                if (state == ReplayState::Lost) { q.pop_front(); continue; }
+                ++n;
                 out.push_back(std::move(q.front()));
                 q.pop_front();
             }
@@ -657,8 +672,9 @@ public:
     void Forget(uint8_t victim) { queues_.erase(victim); }
 
 private:
-    std::map<uint8_t, std::deque<HitClaim>> queues_;
+    std::map<uint8_t, std::deque<T>> queues_;
 };
+using ReplayQueue = ReplayQueueFor<HitClaim>;
 
 // ---------------------------------------------------------------- serialisation
 // Follows hsm_protocol.h's Writer/Reader: little-endian, bounded strings, decoders validate

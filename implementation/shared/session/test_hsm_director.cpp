@@ -3,6 +3,7 @@
 // for every announced non-own entity once its loadout arrived, replace it when the loadout changes, and forget
 // everything on a level change. Blob ids encode the slot and keep only the newest version.
 #include "session/hsm_director.h"
+#include "session/hsm_spawn.h"
 #include <cstdio>
 
 static int g_fail = 0;
@@ -31,6 +32,42 @@ static void TestBlobStore() {
     CHECK(s.Put(MakeBlobId(3, 2), {7}));
     CHECK(s.AtLeast(MakeBlobId(3, 1)) && *s.AtLeast(MakeBlobId(3, 1)) == V({7}));
     CHECK(s.AtLeast(MakeBlobId(3, 2)) && !s.AtLeast(MakeBlobId(3, 3)) && !s.AtLeast(MakeBlobId(4, 1)) && !s.AtLeast(0));
+}
+
+static void TestJoinBlobs() {
+    HostDirector d;
+    BlobStore host;
+    const uint32_t me = MakeBlobId(0, 2), player = MakeBlobId(kMaxFighters - 1, 3);
+    const uint32_t first = MakeBlobId(kMaxFighters, 4), last = MakeBlobId(kMaxWillies - 1, 5);
+    CHECK(host.Put(me, {1}) && host.Put(player, {2}) && host.Put(first, {3}) && host.Put(last, {4}));
+    auto bot = [&](uint8_t e, uint32_t id) {
+        Spawn s = Sp(e, id); s.kind = EntityKind::Bot; s.ownerSlot = 0xFF; d.MarkSpawned(s);
+    };
+    auto kits = [&]() {
+        V got;
+        d.ForEachJoinBlob(host, [&](uint32_t id, const V& bytes) {
+            CHECK(host.Get(id) == &bytes);
+            got.push_back(bytes.front());
+        });
+        return got;
+    };
+    CHECK(kits() == V({1, 2}));
+    bot(kMaxFighters + 1, first); bot(kMaxWillies, last);
+    CHECK(kits() == V({1, 2, 3, 4}));
+    d.Forget(kMaxFighters + 1);
+    CHECK(kits() == V({1, 2, 4}));
+    bot(kMaxFighters + 1, 0);                         // export failed on slot reuse
+    CHECK(kits() == V({1, 2, 4}));
+    bot(kMaxFighters + 1, last);                      // another bot's id
+    CHECK(kits() == V({1, 2, 4}));
+    bot(kMaxFighters + 1, first);
+    const uint32_t next = MakeBlobId(kMaxFighters, 5);
+    CHECK(host.Put(next, {5}));
+    CHECK(kits() == V({1, 2, 4}));                    // old life has no exact kit
+    bot(kMaxFighters + 1, next);
+    CHECK(kits() == V({1, 2, 5, 4}));
+    d.OnLevel(true, 0, 1);
+    CHECK(kits() == V({1, 2}));
 }
 
 static void TestHostSpawnsAfterReadyAndBlob() {
@@ -102,6 +139,16 @@ static void TestRejoinRespawnsAfterForget() {
     CHECK(d.Due(60100) == V({1}) && d.BlobFor(1) == MakeBlobId(1, 2));
     d.MarkSpawned(Sp(2, MakeBlobId(1, 2)));
     CHECK(d.Due(60101).empty() && d.Live(2) && d.Live(1));          // the host's fighter is untouched
+
+    // Same process reconnects. UploadLoadout skips the identical bytes.
+    d.OnReady(1, 3, 60200);
+    d.Forget(2); d.OnJoin(1, 67000);
+    CHECK(d.ReadySeq(1) == 0 && d.Due(67000).empty());
+    d.OnReady(1, 3, 67100);
+    CHECK(d.Due(67100) == V({1}) && d.BlobFor(1) == MakeBlobId(1, 2));
+    d.OnLeave(1);
+    d.OnJoin(1, 67200); d.OnReady(1, 3, 67300);
+    CHECK(!d.BlobFor(1) && d.Due(67300).empty());                  // another player must send their own kit
 }
 
 static void TestEarlyReadySurvivesLevelLoad() {
@@ -189,8 +236,61 @@ static void TestClientWorldBlobWait() {
     w.MarkCreated(2, true); CHECK(w.MarkLost(2)); CHECK(w.StandInsDue(have).empty());
 }
 
+// Slot 1 is blocked, so the host takes slot 2. The first guest gets slot 3 on the wire but its
+// stand-in failed on the host. The next guest starts at slot 3 and must leave it for the retry.
+static void TestMissingFighterReservesSpawn() {
+    HostDirector d;
+    const Point3 c{}, host = SpreadSlot(c, 2, kMinFighterGapCm);
+    auto yes = [](const Point3&, const Point3&) { return true; };
+    const Point3 guest = StandableSpotSpaced(c, {host}, 2, kMinFighterGapCm, {}, yes, {c});
+    Spawn sp = Sp(2, 0); sp.x = float(guest.x); sp.y = float(guest.y);
+    d.MarkSpawned(sp);
+    std::vector<Point3> taken{host};
+    if (const Spawn* r = d.ReservedSpawn(2, false)) taken.push_back({r->x, r->y, r->z});
+    const Point3 next = StandableSpotSpaced(c, taken, 3, kMinFighterGapCm, {}, yes, {c});
+    CHECK(FlatDist2(next, guest) >= kMinFighterGapCm * kMinFighterGapCm - 1e-6);
+    CHECK(!d.ReservedSpawn(2, true));                           // down or benched
+    sp.x = 800; ++sp.life; d.MarkSpawned(sp);                  // a new life replaces the old position
+    CHECK(d.ReservedSpawn(2, false) && d.ReservedSpawn(2, false)->x == 800);
+    d.Forget(2);                                              // rejoin
+    CHECK(!d.ReservedSpawn(2, false));
+    d.MarkSpawned(sp); d.OnLevel(true, 0, 1);
+    CHECK(!d.ReservedSpawn(2, false));
+    sp.kind = EntityKind::Bot; d.MarkSpawned(sp);
+    CHECK(!d.ReservedSpawn(2, false));
+}
+
+static void TestLateObserver() {
+    HostDirector d;
+    d.OnJoin(0, 0);
+    d.OnJoin(1, 0);
+    d.OnLevel(true, 1, 7);
+    CHECK(!d.OnReady(1, 7, 2, 7));    // no live streams need a refresh
+    Spawn sp;
+    sp.entity = 1;
+    d.MarkSpawned(sp);
+    CHECK(!d.OnReady(1, 7, 3, 7));    // a repeated load confirmation
+    CHECK(!d.OnReady(9, 7, 3, 7));    // unknown slot
+    d.OnJoin(2, 4);
+    CHECK(!d.OnReady(2, 6, 5, 7));
+    CHECK(d.OnReady(2, 7, 6, 7));     // a spectator who will never be spawned
+    CHECK(!d.OnReady(2, 6, 7, 7) && d.ReadySeq(2) == 7);
+    CHECK(!d.OnReady(2, 7, 8, 7));    // stale packets cannot rearm a refresh
+    d.OnJoin(2, 9);
+    sp.entity = 3;
+    d.MarkSpawned(sp);                // a slow reconnect spawned through the timeout
+    CHECK(d.OnReady(2, 7, 10 + HostDirector::kReadyTimeoutMs, 7));
+    CHECK(d.OnReady(2, 8, 11 + HostDirector::kReadyTimeoutMs, 8));
+    d.OnLevel(true, 12 + HostDirector::kReadyTimeoutMs, 8);
+    d.MarkSpawned(sp);
+    CHECK(!d.OnReady(2, 8, 13 + HostDirector::kReadyTimeoutMs, 8));
+    CHECK(!d.OnReady(2, 0, 14 + HostDirector::kReadyTimeoutMs, 0));
+}
+
 int main() {
-    TestBlobIds(); TestBlobStore(); TestHostSpawnsAfterReadyAndBlob(); TestReadyTimeoutAndLevelReset(); TestLeaveAndLateJoin(); TestRejoinRespawnsAfterForget(); TestEarlyReadySurvivesLevelLoad(); TestClientWorld(); TestClientWorldLost(); TestClientWorldBlobWait();
+    TestLateObserver();
+    TestMissingFighterReservesSpawn();
+    TestBlobIds(); TestBlobStore(); TestJoinBlobs(); TestHostSpawnsAfterReadyAndBlob(); TestReadyTimeoutAndLevelReset(); TestLeaveAndLateJoin(); TestRejoinRespawnsAfterForget(); TestEarlyReadySurvivesLevelLoad(); TestClientWorld(); TestClientWorldLost(); TestClientWorldBlobWait();
     std::printf(g_fail ? "%d FAILED\n" : "all director tests passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

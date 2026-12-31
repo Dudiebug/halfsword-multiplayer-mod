@@ -1933,7 +1933,7 @@ void FixClassPick(Session& session) {
     const std::optional<std::string> moved = ClassFallback(picked, session.HasWolverine(), session.ClassesOff());
     if (!moved) return;
     HSM_LOG("classes: %s can't fight with the mods that are on; moved to %s", picked.c_str(), moved->c_str());
-    session.SetClassName(*moved);
+    session.SetClassName(*moved, false);   // changing the selection here must leave the player's Half Wolverine file alone
 }
 
 void DrawModeVote(game::Lobby& lobby, const LobbyScene& scene) {
@@ -2280,7 +2280,8 @@ void PaintStart() {
     g.start.face.Color(mp::Mix(style::kMenuAccent, style::kMenuAccentInk, g.start.glow * kStartGlow));
 }
 
-void ClosePage() {
+void ClosePage(game::Lobby& lobby) {
+    lobby.CancelLaunchJoin();
     g.panelOpen = false; g.panel.Show(false); g.notice.Show(false); g.voice.StopBinding(); g.drops.Close("page");
 }
 
@@ -2382,7 +2383,7 @@ void HandleClicks(Session& session) {
         HSM_LOG("ui: first MULTIPLAYER click: asking about help improve the mod (off until answered)");
         return;
     }
-    if (openClicked) { if (g.panelOpen) ClosePage(); else openPage(); }
+    if (openClicked) { if (g.panelOpen) ClosePage(lobby); else openPage(); }
     if (!g.panelOpen) { SetLobbyTyping(false); g.reportTyping = false; return; }
     const LobbyScene& s = g.scene;
     bool acted = false;
@@ -2397,7 +2398,7 @@ void HandleClicks(Session& session) {
     // The footer.
     // The bottom-left button: BACK TO MAIN MENU closes the page; BACK TO LOBBY (LIST) closes SETTINGS or the class page, over either.
     if (act(Clicked(g.close.card), !FooterFor(s.in, ViewOf(s)).back.empty())) {
-        if (ViewOf(s) == PageView::List) { ClosePage(); return; }
+        if (ViewOf(s) == PageView::List) { ClosePage(lobby); return; }
         g.settingsShown = false; g.classShown = false; g.voice.StopBinding();
     }
     if (act(Clicked(g.settingsOpen.card), !g.settingsShown)) { g.settingsShown = true; g.classShown = false; }   // a second click does not close it: BACK does
@@ -2525,7 +2526,7 @@ void HandleClicks(Session& session) {
         Paint(g.classUnrestricted.card);
     }
     if (ClassesOpen(s) && g.className) {
-        const std::string picked = session.ClassName();
+        std::string picked = session.ClassName();
         const bool unrestricted = session.ClassesUnrestricted(), wolverine = session.HasWolverine();
         g.classFrame++;
         // The mods that are on decide what can fight, so it opens on those.
@@ -2558,7 +2559,15 @@ void HandleClicks(Session& session) {
         if (g.classNew.card) {
             g.classNew.card.button.Show(g.classTab == kClassTabCustom);
             if (act(Clicked(g.classNew.card), g.classTab == kClassTabCustom)) {
-                if (session.NewClass()) { g.classNameBox.Clear(); g.classNameBox.Focus(); g.classNameFor = session.ClassName(); g.classNameNote = "Name your class, then change its stats."; }
+                if (session.NewClass()) {
+                    picked = session.ClassName();
+                    g.classDeleteArmed = false;
+                    g.classNameFor = picked;
+                    g.classNameNote = "Name your class, then change its stats.";
+                    if (g.classNameRow) g.classNameRow.Show(true);
+                    g.classNameBox.Clear();
+                    g.classNameBox.Focus();
+                }
                 else g.classTabNote.Set("All your class slots are used. Delete one first.");
             }
             Paint(g.classNew.card);

@@ -100,19 +100,47 @@ int main() {
     CHECK(mp.SlotOfPeer(7) == 0xFF && mp.SlotOfPeer(8) == 0xFF && mp.SlotOfPeer(99) == 0xFF);   // unnamed peers, the host, strangers
     CHECK(mp.Peers().size() == 2 && mp.Named() == 2);
     PeerMapMsg b2; b2.peers = {pe(3, 33), pe(4, 44)};                  // slot 1 left, slot 4 joined
-    c = mp.Apply(b2, 2, 22, 10);
+    MeshHearing received;
+    received.Note(1, 1000); received.Note(3, 1000);
+    uint32_t reported = 0;
+    CHECK(received.TakeChange(1000, &reported) && reported == 10);
+    c = mp.Apply(b2, 2, 22, 10, &received);
+    CHECK(received.TakeChange(1010, &reported) && reported == 8);   // slot 3 unchanged
+    CHECK(!received.Heard(1, 1010));
     CHECK(c.want.size() == 2 && c.drop.size() == 1 && c.drop[0] == 11);
     CHECK(mp.SlotOfPeer(5) == 0xFF && mp.SlotOfPeer(6) == 3 && mp.Peers().size() == 1);   // the dropped peer streams no more
     mp.Bind(44, 9); CHECK(mp.SlotOfPeer(9) == 4 && mp.IsBound(44));
     PeerMapMsg b3; b3.peers = {pe(3, 55)};                             // slot 3's player was replaced
-    c = mp.Apply(b3, 2, 22, 10);
+    c = mp.Apply(b3, 2, 22, 10, &received);
+    CHECK(received.TakeChange(1020, &reported) && !reported);   // slot 3 has a new owner
+    received.Note(3, 1030);
+    CHECK(received.Heard(3, 1030));
+    received.Forget(3);
+    CHECK(received.TakeChange(1031, &reported) && !reported);
+    {
+        MeshPeers other;
+        other.Apply(a, 2, 22, 10);
+        received.Note(1, 1100); received.Note(3, 1100);
+        PeerMapMsg swapped; swapped.peers = {pe(3, 11), pe(1, 33)};
+        CHECK(other.Apply(swapped, 2, 22, 10, &received).drop.empty());
+        CHECK(received.Mask(1110) == 0);   // same transport peers, different slots
+    }
     CHECK(c.drop.size() == 2 && c.want.size() == 1 && c.want[0] == 55);
     CHECK(mp.SlotOfPeer(6) == 0xFF);                                   // the old player's peer does not inherit slot 3
     mp.Bind(55, 12); CHECK(mp.SlotOfPeer(12) == 3);
     mp.ForgetPeer(12); mp.Bind(55, 14); CHECK(mp.SlotOfPeer(12) == 0xFF && mp.SlotOfPeer(14) == 3);   // the old peer's late Disconnected
     mp.ForgetPeer(14); mp.Bind(55, 12);
     mp.Forget(55); CHECK(mp.SlotOfPeer(12) == 0xFF && mp.Has(55) && !mp.IsBound(55));   // member left: named, to be allowed again
+    CHECK(mp.Peers().empty());
     mp.Bind(55, 13); CHECK(mp.SlotOfPeer(13) == 3);
+    const auto& direct = mp.Peers();
+    CHECK(direct.size() == 1 && direct[0].peer == 13 && direct[0].steam == 55);
+    mp.ForgetPeer(12);   // late disconnect from the previous binding
+    CHECK(direct.size() == 1 && direct[0].peer == 13);
+    mp.Forget(55);
+    CHECK(direct.empty() && mp.Named() == 1);
+    mp.Bind(55, 14);
+    CHECK(direct.size() == 1 && direct[0].peer == 14);
     PeerMapMsg dup; dup.peers = {pe(1, 11), pe(1, 12), pe(3, 11)};     // a map naming a slot or a Steam ID twice keeps the first
     c = mp.Apply(dup, 2, 22, 10); CHECK(c.want.size() == 1 && c.want[0] == 11);
     mp.Apply(PeerMapMsg{}, 2, 22, 10); CHECK(mp.Named() == 0 && mp.Peers().empty());

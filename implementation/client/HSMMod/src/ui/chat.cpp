@@ -15,7 +15,6 @@ namespace hsm::ui {
 using namespace hsm::ue;
 namespace {
 
-constexpr uint32_t kRepeatDelayMs = 400, kRepeatEveryMs = 60;
 constexpr uint32_t kPendingMs = 5000;                          // how long ChatOpenWith waits for the chat to be openable
 constexpr int kZOrder = 60;
 constexpr float kWidth = 620;                                  // the panel's width: longer lines wrap
@@ -35,8 +34,6 @@ struct Widgets {
     Text idle;
 } w;
 
-struct Key { bool down = false; uint32_t heldSince = 0, lastRepeat = 0; };
-
 struct Data {
     std::deque<ChatEntry> lines;
     std::deque<std::string> outgoing;
@@ -45,9 +42,8 @@ struct Data {
     std::function<void(bool)> capture;
     std::function<bool()> paused;
     int openVk = VK_RETURN;
-    int swallowVk = 0;                      // the letter key that opened the chat, not typed until it is let go of
     bool stale = true;                      // keys were not read (another window in front, no HUD): Drain before Poll
-    Key keys[256];
+    ChatKeyState keys[256];
     bool hudShown = false; uint32_t hudAt = 0;   // the match HUD's last state, and when it came up (the idle hint)
     uint32_t typingAt = 0;                  // the caret's phase: when the line opened or was last typed into
     bool refused = false; uint32_t refusedAt = 0;   // the last Enter was refused by the rate limiter ("slow down")
@@ -141,13 +137,7 @@ bool Foreground() {
 // key's GetAsyncKeyState: bit 15 down now, bit 0 pressed since the key was last asked, so a tap shorter than a frame
 // (pressed and released between two polls, which a 20 fps frame makes common) still fires once (0.8.0-pre7, #65).
 bool Fires(int vk, SHORT state, uint32_t now, bool allowRepeat) {
-    Key& k = d.keys[vk];
-    if (!(state & 0x8000)) { const bool tapped = (state & 1) && !k.down; k.down = false; return tapped; }
-    if (!k.down) { k.down = true; k.heldSince = k.lastRepeat = now; return true; }
-    if (!allowRepeat) return false;
-    if (uint32_t(now - k.heldSince) < kRepeatDelayMs || uint32_t(now - k.lastRepeat) < kRepeatEveryMs) return false;
-    k.lastRepeat = now;
-    return true;
+    return d.keys[vk].Fires((state & 0x8000) != 0, (state & 1) != 0, now, allowRepeat);
 }
 bool Fires(int vk, uint32_t now, bool allowRepeat) { return Fires(vk, GetAsyncKeyState(vk), now, allowRepeat); }
 
@@ -218,9 +208,9 @@ int Drain() {
     int taps = 0;
     for (int vk = 0x08; vk <= 0xFE; ++vk) {
         const SHORT st = GetAsyncKeyState(vk);
-        d.keys[vk] = Key{};
-        d.keys[vk].down = (st & 0x8000) != 0;
-        if ((st & 1) && !d.keys[vk].down) ++taps;
+        const bool down = (st & 0x8000) != 0;
+        d.keys[vk].Drain(down);
+        if ((st & 1) && !down) ++taps;
     }
     return taps;
 }
@@ -233,6 +223,11 @@ void DrainOnOpen(const char* how) {
     HSM_LOG("chat: opened by %s; %d key(s) pressed before it opened were dropped, not typed", how, taps);
 }
 
+// ChatRuns can stay true between HUDs. Only start a line on a live screen. A line already open follows the respawn.
+bool ChatInputReady() {
+    return host.Alive() && w.column && w.inputBox && w.draft && InViewport(host.Obj());
+}
+
 void Poll(uint32_t now) {
     if (!d.session.typing()) {
         const bool fired = Fires(d.openVk, now, false);
@@ -242,7 +237,7 @@ void Poll(uint32_t now) {
             HSM_LOG("chat: the chat key was pressed with a menu open; said so once, no chat");
         }
         if (!fired || menu) return;
-        if (d.openVk != VK_RETURN) d.swallowVk = d.openVk;
+        if (!ChatInputReady()) { HSM_LOG("chat: input box off screen, keyboard left with the game"); return; }
         Feed(d.openVk == VK_RETURN ? hsm::ChatEvent::Enter : hsm::ChatEvent::OpenKey, now);
         if (d.session.typing()) DrainOnOpen("key");
         return;
@@ -258,10 +253,6 @@ void Poll(uint32_t now) {
     const bool ctrl = ((st[VK_CONTROL] | st[VK_LCONTROL] | st[VK_RCONTROL]) & 0x8000) && !(st[VK_RMENU] & 0x8000);
     for (int vk = 0x08; vk <= 0xFE; ++vk) {
         if (vk == VK_RETURN || vk == VK_ESCAPE) continue;
-        if (vk == d.swallowVk) {   // held since it opened the chat: typed only once pressed again
-            if (!(st[vk] & 0x8000)) { d.swallowVk = 0; d.keys[vk].down = false; }
-            continue;
-        }
         if (!Fires(vk, st[vk], now, !(ctrl && vk == 'V'))) continue;   // a held Ctrl+V pastes once
         if (ctrl) { if (vk == 'V') Paste(now); continue; }
         if (vk == VK_BACK) { Feed(hsm::ChatEvent::Backspace, now); continue; }
@@ -284,7 +275,7 @@ void GiveUpPending(const char* why) {
 void OpenPending(uint32_t now) {
     if (uint32_t(now - d.pendingAt) > kPendingMs) { GiveUpPending("gave up"); return; }
     if (d.session.typing()) { d.pending = false; return; }
-    if (d.paused && d.paused()) return;
+    if ((d.paused && d.paused()) || !ChatInputReady()) return;
     d.pending = false;
     d.session.ForgetDraft();   // the prefilled line is the whole line, not added to what a pause kept
     Feed(hsm::ChatEvent::OpenKey, now, std::string(), "text prefilled");
@@ -295,7 +286,7 @@ void Draw(const ChatScene& s) {
     // Within 100 ms while a line is being typed: a respawn mid-line took the box away for up to a second (#65).
     if (host.Follow(s.visible, w.built, d.session.typing() ? 100 : 1000, d.tavern && s.visible) == hsm::ui::HudHost::Step::Changed) w = Widgets{};
     if (!host.Obj()) {
-        // In the Tavern with nothing to sit on: the chat takes keys and sends, but shows nothing. Said every 30 s.
+        // In the Tavern the chat waits for a screen to draw on. Log the wait every 30 s.
         if (d.tavern && s.visible && uint32_t(NowMs() - d.tavernWarnAt) > 30000) {
             d.tavernWarnAt = NowMs();
             HSM_LOG("chat: in the Tavern, but neither UI_HUD nor the Tavern's screen is on screen; nothing to draw the chat on yet");
@@ -354,8 +345,6 @@ void ChatTick(const HudScene& m, bool tavern) {
     if (!Foreground() || !m.visible) {
         // Keys are read only while the game window is foreground and the overlay is active; a line being typed is dropped
         // and the keyboard given back.
-        for (Key& k : d.keys) k.down = false;
-        d.swallowVk = 0;
         d.stale = true;
         d.menuNote.Reset();
         if (d.session.typing()) Feed(!Foreground() ? hsm::ChatEvent::FocusLost : hsm::ChatEvent::HudHidden, now);
@@ -413,7 +402,6 @@ void ChatDrop(const char* why) {
     d.stale = true;   // no ChatTick this frame (no session): the keys go unread
     d.session.ForgetDraft();   // what a pause kept belongs to this match
     if (!d.session.typing()) return;
-    d.swallowVk = 0;
     Feed(hsm::ChatEvent::HudHidden, NowMs(), std::string(), why);
 }
 

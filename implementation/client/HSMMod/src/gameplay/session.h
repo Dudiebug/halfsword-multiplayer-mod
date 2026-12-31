@@ -34,7 +34,7 @@ public:
     virtual bool TakeLobbyPage() = 0;                                // back in the main menu from a match with the lobby kept (BACK TO LOBBY): the lobby page is to open, once
     virtual std::string CryptsStatus() = 0;                          // Crypts (#3199): this machine's gather line, as the pill reads it; empty: no gather
     virtual std::string ClassName() const = 0;                       // the class picked in the menu (match/hsm_class.h)
-    virtual void SetClassName(const std::string& name) = 0;          // also written back to HSMMod.ini
+    virtual void SetClassName(const std::string& name, bool picked = true) = 0;          // also written back to HSMMod.ini
     virtual hsm::ClassSheet ClassValue() const = 0;                       // what the picked class is
     virtual void SetCustomClass(const hsm::ClassSheet& sheet) = 0;        // changes the picked slot; also written back
     virtual std::string ClassLabel(const std::string& name) const = 0;    // a class as it reads on screen: the player's name for a slot, if it has one

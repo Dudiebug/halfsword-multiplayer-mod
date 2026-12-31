@@ -96,6 +96,9 @@ public:
     bool Waiting(uint8_t entity) const {
         return std::any_of(e_.begin(), e_.end(), [entity](const Held& h) { return h.m.entity == entity; });
     }
+    bool BlocksPaint(const PaintGate& gate, const PaintFxMsg& m, double nowMs) const {
+        return (m.kind == FxKind::Blood || m.kind == FxKind::Wound) && (gate.BloodHeld(m.entity, nowMs) || Waiting(m.entity));
+    }
     void Forget(uint8_t entity) {
         e_.erase(std::remove_if(e_.begin(), e_.end(), [entity](const Held& h) { return h.m.entity == entity; }), e_.end());
     }

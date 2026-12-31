@@ -28,6 +28,22 @@ int main() {
     CHECK(ClaimValuesSane(c));
     c.cuttingPower = 5000; c.hitImpulse.x = 1e6; c.location.x = 40;
     CHECK(ClaimValuesSane(c));
+    // A lodged blade or bolt can deal more than the generic scalar limit on 0.7.
+    for (const auto source : {combat::StrikeSource::WeaponRight, combat::StrikeSource::Ammo}) {
+        combat::HitClaim hit, decoded;
+        hit.attacker = 1; hit.victim = 2; hit.hitBone = "head";
+        hit.striker = combat::StrikerKind::Stuck; hit.source = source;
+        hit.rawDamage = combat::kMaxStuckRawDamage;
+        Writer w;
+        combat::PutClaim(w, hit);
+        Reader r(w.buf.data(), w.buf.size());
+        CHECK(combat::GetClaim(r, decoded));
+        CHECK(ClaimValuesSane(decoded));
+        decoded.rawDamage += 1;
+        CHECK(!ClaimValuesSane(decoded));
+        decoded.rawDamage = -1;
+        CHECK(!ClaimValuesSane(decoded));
+    }
     const auto with = [](auto set) { combat::HitClaim h; set(h); return ClaimValuesSane(h); };
     CHECK(!with([](combat::HitClaim& h) { h.cuttingPower = 1e30; }));
     CHECK(!with([](combat::HitClaim& h) { h.rawDamage = -1e30; }));

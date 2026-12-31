@@ -90,6 +90,22 @@ inline PauseScreen PauseScreenOf(std::string_view cls) {
     return PauseScreen::None;
 }
 
+// Only Settings opened by the mod panel can return to it. Decide on Back, when the HUD may have changed.
+class PauseSettingsVisit {
+public:
+    enum class State : uint8_t { Closed, Waiting, Panel, Stock };
+    void Begin() { state_ = State::Waiting; }
+    void Close() { state_ = State::Closed; }
+    bool Active() const { return state_ != State::Closed; }
+    State state() const { return state_; }
+    bool OnBack(bool panelReady) {
+        if (state_ == State::Waiting) state_ = panelReady ? State::Panel : State::Stock;
+        return state_ == State::Panel;
+    }
+private:
+    State state_ = State::Closed;
+};
+
 // Who owns the Esc key in a multiplayer session match. The game's own Esc pause toggle is blocked there, so the key is the
 // mod's: it opens the mod's pause panel, unless something else on screen already uses Esc. The caller fills the context
 // (the busy flags OR'd with their value one tick earlier, so the press that closes the chat or a screen does not also open
@@ -97,6 +113,9 @@ inline PauseScreen PauseScreenOf(std::string_view cls) {
 // not log.
 struct EscContext {
     bool sessionMatch = false;     // joined a session and on a match level (the game's own pause toggle is blocked there)
+    bool panelReady = true;        // the mod pause panel is on screen
+    bool stockPauseOpen = false;   // a fallback menu remains open through the next HUD swap
+    bool spectatorWithoutPawn = false;  // no Willie to handle the game's Esc action
     bool dropdownOpen = false;     // a dropdown list is open (ui/dropdown.cpp): Esc closes the list and nothing else
     bool chatOpen = false;         // a chat line is being typed: Esc cancels it
     bool textFocused = false;      // some other text box has the keyboard (report box, lobby password): Esc leaves it
@@ -114,10 +133,12 @@ enum class EscOwner : uint8_t {
     Lobby,       // the multiplayer page closes itself
     Settings,    // the game's settings screen goes back (to the pause class, which the Construct hook swallows)
     ClosePanel,  // the pause panel closes: resume
+    OpenStockMenu,  // a spectator with neither a HUD nor a local pawn needs the stock pause screen
     OpenPanel,   // the pause panel opens
 };
 inline EscOwner EscOwnerOf(const EscContext& c) {
-    if (!c.sessionMatch) return EscOwner::Game;
+    if (!c.sessionMatch || c.stockPauseOpen) return EscOwner::Game;
+    if (!c.panelReady && !c.spectatorWithoutPawn) return EscOwner::Game;
     if (c.dropdownOpen) return EscOwner::Dropdown;
     if (c.chatOpen) return EscOwner::Chat;
     if (c.textFocused) return EscOwner::TextBox;
@@ -125,7 +146,7 @@ inline EscOwner EscOwnerOf(const EscContext& c) {
     if (c.lobbyPage) return EscOwner::Lobby;
     if (c.settingsScreen) return EscOwner::Settings;
     if (c.panelOpen) return EscOwner::ClosePanel;
-    return EscOwner::OpenPanel;
+    return c.panelReady ? EscOwner::OpenPanel : EscOwner::OpenStockMenu;
 }
 // The log line for one Esc press, "pause: Esc -> <this>". Game has no line: the mod does nothing then.
 inline const char* EscOwnerText(EscOwner o) {
@@ -137,6 +158,7 @@ inline const char* EscOwnerText(EscOwner o) {
         case EscOwner::Lobby: return "multiplayer page (it closes)";
         case EscOwner::Settings: return "game settings screen (it goes back)";
         case EscOwner::ClosePanel: return "mod panel closes";
+        case EscOwner::OpenStockMenu: return "stock menu (spectating without a fighter or HUD)";
         case EscOwner::OpenPanel: return "mod panel";
         default: return "";
     }

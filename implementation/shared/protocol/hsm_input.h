@@ -7,6 +7,9 @@
 
 namespace hsm {
 
+constexpr uint32_t kMoveKeyMask = (1u << uint32_t(Action::KeyForward)) | (1u << uint32_t(Action::KeyBack)) |
+                                  (1u << uint32_t(Action::KeyLeft)) | (1u << uint32_t(Action::KeyRight));
+
 // Keep the input stream warm before a possible hand-off, and until an active hand-off has returned even if the
 // option was disabled meanwhile. Owner mode without hand-off has no remote consumer; capture still drains locally.
 inline bool InputStreamNeeded(bool hostPhysics, bool handOffEnabled, bool handed) {
@@ -106,6 +109,12 @@ public:
         toggles_[size_t(a)] = uint8_t((toggles_[size_t(a)] + 1) & 15);
         buttons_ = pressed ? (buttons_ | bit) : (buttons_ & ~bit);
     }
+    // An input source can go away without sending its final zeros. Keep sequence and edge counters live.
+    void ReleaseControls(bool keepLook) {
+        for (size_t i = 0; i < kAxisCount; ++i)
+            if (!keepLook || !IsLookAxis(Axis(i))) axes_[i] = 0.f;
+        for (size_t i = 0; i < kActionCount; ++i) OnAction(Action(i), false);
+    }
     // Builds the next frame and resets accumulated deltas.
     InputFrame Take(uint32_t timeMs) {
         InputFrame f; f.seq = ++seq_; f.clientTimeMs = timeMs; f.axes = axes_; f.buttons = buttons_; f.toggles = toggles_;
@@ -199,6 +208,7 @@ public:
             if (s.skip[i]) ++skipped_;
             quietMs_[i] = s.axes[i] == 0.f ? std::min(quietMs_[i] + dtMs, 1e6f) : 0.f;
         }
+        const bool hadMoveKey = (applied_ & kMoveKeyMask) != 0;
         // One edge a game frame per action, in order (press, release, press...): a tap shorter than a frame still shows for
         // one. The held mask is the truth: edges that would leave an action other than the mask says are dropped, and an
         // action that differs with no edge left is set right at once (the first frame, a flood past the count).
@@ -219,6 +229,14 @@ public:
                 if (s.skip[axis]) --skipped_;
                 s.skip[axis] = false;
                 quietMs_[axis] = 0.f;
+            }
+        }
+        // Stopping the last WASD timeline leaves its direction in Movement Input Vector.
+        // Give the game a neutral Move sample even if the analog axes have been quiet (#4865).
+        if (hadMoveKey && !(applied_ & kMoveKeyMask) && !s.axes[size_t(Axis::MoveForward)] && !s.axes[size_t(Axis::MoveRight)]) {
+            for (Axis move : {Axis::MoveForward, Axis::MoveRight}) {
+                if (s.skip[size_t(move)]) --skipped_;
+                s.skip[size_t(move)] = false;
             }
         }
         return s;

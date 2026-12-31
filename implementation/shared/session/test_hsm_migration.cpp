@@ -9,6 +9,10 @@ using S = MigrationStep;
 
 int main() {
     const uint64_t oldH = 100, me = 200, other = 300;
+    CHECK(ReturnToCareerHub(true, true, false));   // ordinary fights and errands, including a lone survivor
+    CHECK(!ReturnToCareerHub(false, true, false));  // already in the Tavern
+    CHECK(!ReturnToCareerHub(true, false, false));
+    CHECK(!ReturnToCareerHub(true, true, true));
     HostMigration m;
     CHECK(!m.Active() && m.Tick(oldH, me, true, true, 0) == S::Idle);
 
@@ -21,8 +25,10 @@ int main() {
     CHECK(m.Tick(me, me, true, true, 3000) == S::BecomeHost);
     CHECK(m.newHost() == me && m.step() == S::Hosting);
     CHECK(m.Tick(me, me, true, true, 3100) == S::Hosting);             // returned once
+    CHECK(m.DeferLevel(0) && !m.DeferLevel(1));   // early Hello, then an explicit host travel
     CHECK(!m.StartDue(3000 + kMigrationStartDelayMs - 1));
     CHECK(m.StartDue(3000 + kMigrationStartDelayMs) && !m.Active());
+    CHECK(!m.DeferLevel(0));   // refused reopen: the host may now replay its running level
     CHECK(!m.StartDue(9000000));
 
     // another member is promoted

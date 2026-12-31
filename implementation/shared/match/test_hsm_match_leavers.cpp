@@ -21,6 +21,32 @@ static void TestDuelCountdownDeath() {
     ev = m.Tick(5000); CHECK(ev.live && m.phase() == MatchPhase::Live);
 }
 
+static void TestRematchAbsence() {
+    Match m;
+    m.Start(Cfg(Format::FreeForAll, 1), {{1, kNoTeam, true}, {2, kNoTeam, true}, {3, kNoTeam, true}}, 0);
+    m.Tick(5000);
+    CHECK(m.Leave(3, 5500));
+    m.OnDeath(2, 1, 6000);
+    CHECK(m.Tick(16000).rematch);
+    CHECK(m.Gone(3) && !m.Alive(3) && m.Alive(2));
+    m.Return(3);
+    CHECK(!m.Gone(3));
+    m.Tick(21000);
+    m.MarkRespawned(3);
+    CHECK(m.Leave(3, 21500));
+    m.Start(Cfg(Format::FreeForAll, 1), Two(), 22000);
+    CHECK(!m.Gone(3));
+
+    m.Start(Cfg(Format::LastManStanding, 1), {{1, kNoTeam, true}, {2, kNoTeam, true}, {3, kNoTeam, true}}, 0);
+    m.Tick(5000);
+    CHECK(m.Leave(3, 5500));
+    m.OnDeath(2, 1, 6000);
+    CHECK(m.Tick(16000).rematch);
+    m.Tick(21000);
+    m.OnDeath(1, 2, 22000);
+    CHECK(m.winner() == 2 && !m.Alive(3));
+}
+
 static void TestDuelLeave() {
     Match m; m.Start(Cfg(Format::Duel, 2, 3), Two(), 0);
     m.Tick(5000);
@@ -84,6 +110,11 @@ static void TestTradeKill() {
     m.OnDeath(1, 2, 6000);                                  // ... and 2 kills back in the same tick
     CHECK(m.phase() == MatchPhase::SuddenDeath && m.winner() == Match::kNoWinner);
     CHECK(m.Score(1) == 1 && m.Score(2) == 1);
+    const auto back = m.Tick(11000);
+    CHECK(back.respawn.size() == 2);
+    for (auto e : back.respawn) m.MarkRespawned(e);
+    m.OnDeath(1, 2, 12000);
+    CHECK(m.Score(2) == 2 && m.phase() == MatchPhase::Results && m.winner() == 2);
     Match n; n.Start(Cfg(Format::FreeForAll, 1), Two(), 0);
     n.Tick(5000);
     n.OnDeath(2, 1, 6000);
@@ -131,6 +162,19 @@ static void TestRejoinWaitsForRespawn() {
 
 int main() {
     TestRejoinWaitsForRespawn();
+    TestRematchAbsence();
+    for (Format mode : {Format::PlayersVsBots, Format::Zombies}) {
+        Match m;
+        m.Start(Cfg(mode, 1), Two(), 0);
+        m.OnDeath(1, 0, 4800);
+        m.OnDeath(2, 0, 4900);
+        auto ev = m.Tick(5000);
+        CHECK(ev.ended && !ev.waveStarted && !ev.live && m.winner() == kBotTeam);
+        m.Start(Cfg(mode, 1), Two(), 0);
+        m.OnDeath(1, 0, 4800);
+        m.PlayerSpawnFailed(2);
+        CHECK(m.Tick(5000).live);
+    }
     TestDuelCountdownDeath(); TestDuelLeave(); TestLeaveThenReturn(); TestLeaveOutsideCombat();
     TestSurvivalLastHumanLeaves(); TestRemoveClearsScore(); TestKillLogForget(); TestTradeKill();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }

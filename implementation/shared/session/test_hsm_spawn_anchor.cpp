@@ -41,6 +41,16 @@ int main() {
     for (AnchorKind k : {AnchorKind::PlayerStart, AnchorKind::Spawner, AnchorKind::Navmesh, AnchorKind::Floor, AnchorKind::Origin})
         CHECK(StandOffsetFor(k, 150) == kStandDefaultCm);
 
+    std::optional<double> height;
+    int attempts = 0;
+    auto measure = [&]() -> std::optional<double> {
+        if (++attempts == 1) return std::nullopt;
+        return 117.0;
+    };
+    CHECK(SpawnStandHeight(height, measure) == kStandDefaultCm && !height);
+    CHECK(SpawnStandHeight(height, measure) == 117 && height);
+    CHECK(SpawnStandHeight(height, measure) == 117 && attempts == 2);
+
     // The source order, and that a later source is only read when the earlier ones were empty.
     Calls n;
     a = SearchAnchor(Make(n, spawners, starts, Point3{1, 1, 1}, Point3{2, 2, 2}), false);

@@ -1,4 +1,6 @@
 #include "gameplay/owner_sync.h"
+#include "gameplay/weapon_hands.h"
+#include "session/hsm_object.h"
 #include "sync/hsm_gore.h"
 #include "log.h"
 #include "session/hsm_authority.h"
@@ -65,7 +67,7 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
         if (nowMs >= o.nextPoseMs) {
             o.nextPoseMs = std::max(o.nextPoseMs + (e > kMaxFighters ? kBotPoseEveryMs : kPoseEveryMs), nowMs);
             sync::PoseFrame f;
-            if (o.rig.Bind(w) && o.rig.Read(ts, stepUs, &f, nullptr)) {
+            if (o.rig.Bind(w) && o.rig.Read(ts, stepUs, &f, nullptr, sync::kPoseSendsVel)) {
                 if (weaponIdOf_)
                     for (int wi = 0; wi < sync::kPoseWeapons; ++wi)
                         if (f.weapons[wi].present) f.weapons[wi].objectId = weaponIdOf_(o.rig.HeldWeaponActor(wi));
@@ -94,12 +96,12 @@ void OwnerStreams::Tick(Adapter& adapter, double nowMs, float dt, const std::vec
                     o.havePelvis = false;
                 } else {
                     const FVector at = adapter.ActorLocation(w);
-                    PoseMsg m;
+                    PoseMsg& m = o.pose;
                     m.entity = e;
                     m.epoch = epochOf_ ? epochOf_(e) : 0;
                     m.rootX = float(at.x); m.rootY = float(at.y); m.rootZ = float(at.z);
                     m.yawDeg = float(adapter.ActorYaw(w));
-                    sync::EncodePoseInto(f, m.pose, &o.ids);   // rev 57: a weapon's identity only on a change and every half second
+                    sync::EncodePoseInto(f, m.pose, o.ids.ForEpoch(m.epoch));
                     // Rev 56: a due Vitals rides in this pose's datagram (no packet of its own).
                     VitalsMsg v;
                     const bool withVitals = nowMs >= o.nextVitalsMs && adapter.ReadVitals(w, e, v);
@@ -166,6 +168,11 @@ void StandIns::OnPose(const PoseMsg& m, const sync::PoseFrame& frame, double now
     Slot& s = slots_[m.entity];
     EnsureFeed(s);
     if (!s.feed->player.Push(frame, std::llround(nowMs))) { ++s.feed->rejected; return; }
+    // A cut or sender restart resets the capsule and both hands to the same clock.
+    if (s.feed->player.size() == 1) {
+        s.feed->root.Reset();
+        s.feed->haveHands = false;
+    }
     s.feed->root.Push(frame.tsMs, V3{m.rootX, m.rootY, m.rootZ}, m.yawDeg);
     ++s.feed->poses;
     if (!s.feed->slowSet) { s.feed->slow = sync::SlowSenderMeter(m.entity > kMaxFighters ? kBotPoseEveryMs : kPoseEveryMs); s.feed->slowSet = true; }
@@ -181,8 +188,12 @@ void StandIns::OnPose(const PoseMsg& m, const sync::PoseFrame& frame, double now
             uint64_t objId = 0;
             V3 pos{};
             for (const sync::WeaponSample& w : frame.weapons)
-                if (w.present && w.hand == h) { cls = w.classHash ? w.classHash : 1; pos = w.pos; objId = w.objectId; }
-            if (!s.feed->haveHands || cls != s.feed->handClass[h]) {
+                if (w.present && w.hand == h) {
+                    cls = w.classHash ? w.classHash : 1;
+                    pos = w.pos;
+                    objId = hands::g_weaponPropId && ValidObjectId(w.objectId) ? w.objectId : 0;
+                }
+            if (!s.feed->haveHands || sync::HandWeaponChanged(s.feed->handClass[h], s.feed->handObjId[h], cls, objId)) {
                 s.feed->handPrevClass[h] = s.feed->haveHands ? s.feed->handClass[h] : 0;
                 s.feed->handSinceMs[h] = nowMs;
                 s.feed->handFirstPos[h] = pos;
@@ -194,6 +205,14 @@ void StandIns::OnPose(const PoseMsg& m, const sync::PoseFrame& frame, double now
         s.feed->handTs = frame.tsMs;
         s.feed->haveHands = true;
     }
+}
+
+bool StandIns::OnPoseVitals(const PoseMsg& m, uint32_t tsMs, const VitalsMsg& v) {
+    if (!ValidEntity(m.entity) || v.entity != m.entity || v.epoch != m.epoch) return false;
+    Slot& s = slots_[m.entity];
+    if (!s.feed || !s.feed->player.AcceptVitals(tsMs)) return false;
+    OnVitals(v);
+    return true;
 }
 
 void StandIns::OnVitals(const VitalsMsg& v) {
@@ -286,6 +305,7 @@ bool StandIns::PoseHandInfo(uint8_t entity, int hand, PoseHandView& out) const {
     if (!f || !f->haveHands) return false;
     out.classHash = f->handClass[size_t(hand)];
     out.prevClassHash = f->handPrevClass[size_t(hand)];
+    out.sampleMs = f->handTs;
     out.sinceMs = f->handSinceMs[size_t(hand)];
     out.pos = f->handPos[size_t(hand)];
     out.firstPos = f->handFirstPos[size_t(hand)];
@@ -477,11 +497,11 @@ void StandIns::TickOne(Adapter& adapter, uint8_t entity, Slot& s, double nowMs, 
         double yaw = 0.0;
         // A dead owner's capsule stays where they stood (or fell from); the stand-in's goes with the body instead, so
         // nothing that aims at the actor (lock-on, AI) aims at an empty spot.
-        const bool haveRoot = !a.deadShown && !a.downShown && s.feed->root.At(st.info.playTsMs, root, yaw);
-        a.rig.PlaceCapsule(haveRoot ? root : target.bones[sync::kBonePelvis].pos, haveRoot ? &yaw : nullptr);
+        const bool haveRoot = !a.deadShown && !a.downShown && s.feed->root.At(st.info.shownTsMs, root, yaw);
+        if (a.driver.CapsuleReady()) a.rig.PlaceCapsule(haveRoot ? root : target.bones[sync::kBonePelvis].pos, haveRoot ? &yaw : nullptr);
         a.lastTargetPelvis = target.bones[sync::kBonePelvis].pos;
         a.haveTarget = true;
-        a.shownTs = st.info.playTsMs;
+        a.shownTs = st.info.shownTsMs;
         a.haveShown = true;
     }
     // A blade of mine lodged in this stand-in (stuck bones are among held): a teleport of the body would yank it, my hand

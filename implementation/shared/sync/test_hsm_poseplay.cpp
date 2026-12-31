@@ -399,6 +399,7 @@ static void TestLossExtrapolatesThenHoldsThenStale() {
         if (!info.extrapolated) break;
     }
     CHECK(!info.extrapolated);  // settled into Hold
+    CHECK(info.shownTsMs == uint32_t(std::llround(lastTs + kPlayExtrapMs)));
     CHECK(!info.stale);
 
     double now = now0 + 100.0;
@@ -412,6 +413,7 @@ static void TestLossExtrapolatesThenHoldsThenStale() {
         }
     }
     CHECK(stale);
+    CHECK(info.shownTsMs == uint32_t(std::llround(lastTs)));
 }
 
 // New: dedicated, minimal check of the 1000 ms stale threshold's boundary.
@@ -643,6 +645,51 @@ static bool SameGripState(const GripState& a, const GripState& b) {
            a.masterStroke == b.masterStroke && a.twoHanded == b.twoHanded && a.offSearching == b.offSearching;
 }
 
+static void TestVitalsInPoseOrder() {
+    PosePlayer pp;
+    PoseFrame out;
+    auto push = [&](uint32_t ts, int64_t rx) { return pp.Push(LinearFrame(ts, 0, V3{}, V3{}), rx); };
+    CHECK(!pp.AcceptVitals(3000));
+    CHECK(push(3000, 3010) && pp.AcceptVitals(3000));
+    CHECK(push(3167, 3177));   // no trailer
+    CHECK(pp.Sample(3300, out));
+    CHECK(!push(3067, 3301) && pp.AcceptVitals(3067));   // late body, freshest health
+    CHECK(!pp.AcceptVitals(3067) && !pp.AcceptVitals(3000) && !pp.AcceptVitals(3200));
+    CHECK(push(3800, 3810));   // gap cut, same sender clock
+    CHECK(!pp.AcceptVitals(3000) && pp.AcceptVitals(3800));
+    CHECK(push(1000, 3820) && pp.AcceptVitals(1000));   // clock restart
+    pp.Reset();
+    CHECK(push(0, 3830) && pp.AcceptVitals(0) && !pp.AcceptVitals(0));
+}
+
+// A delayed pre-cut frame can arrive in the same batch or just after the new pose was shown.
+static void TestCutRejectsEarlierPose() {
+    for (bool gap : {false, true}) for (bool shown : {false, true}) {
+        PosePlayer pp;
+        pp.SetRebuildVelocities(true);
+        PoseFrame out{};
+        SampleInfo info{};
+        CHECK(pp.Push(LinearFrame(10000, 0, V3{}, V3{}), 10032));
+        CHECK(pp.Sample(10032, out, &info));
+        const uint32_t ts = gap ? 10700 : 10034;
+        const V3 pos{gap ? 50.0 : 1000.0, 0, 0};
+        PoseFrame old = LinearFrame(ts - 17, 0, V3{}, V3{});
+        old.grip.offhand = true;
+        CHECK(pp.Push(LinearFrame(ts, 0, pos, V3{}), ts + 32));
+        if (shown) CHECK(pp.Sample(ts + 32, out, &info) && info.cut);
+        CHECK(!pp.Push(old, ts + 36));
+        CHECK(pp.j95Ms() == 21);  // its time still contributes 17 + 4 ms of jitter
+        CHECK(pp.Sample(ts + 40, out, &info) && info.cut == !shown);
+        CHECK(out.bones[kBoneHandR].pos.x == pos.x && !out.grip.offhand);
+        CHECK(pp.Push(LinearFrame(ts + 34, 0, pos, V3{}), ts + 66));
+        CHECK(pp.Push(LinearFrame(ts + 17, 0, pos, V3{}), ts + 67));
+        CHECK(pp.Push(LinearFrame(1000, 0, V3{}, V3{}), ts + 68));  // sender restart
+        CHECK(pp.size() == 1);
+        pp.Reset();
+        CHECK(pp.Push(old, ts + 69));
+    }
+}
+
 static void TestGripCarriedThroughPlayback() {
     PosePlayer pp;
     const V3 pos0{10.0, -5.0, 2.0}, vel{37.5, -12.25, 6.0};
@@ -713,6 +760,31 @@ static void TestFlailHeadThroughPlayback() {
         prevNo.weapons[0].hasHead = false;
         ppdetail::ExtrapolateFrame(newest, prevNo, 20.0, 0.0, out, mode);
         CHECK(out.weapons[0].hasHead && Dist3(out.weapons[0].head.pos, newest.weapons[0].head.pos) == 0.0);
+        CHECK(Dist3(out.weapons[0].head.vel, headVel) < 1e-9);
+        ppdetail::ExtrapolateFrame(newest, prevNo, kPlayExtrapMs, 0.0, out, mode);
+        CHECK(Dist3(out.weapons[0].head.vel, V3{}) == 0 && Dist3(out.weapons[0].head.angVelDeg, V3{}) == 0);
+        ppdetail::ExtrapolateFrame(newest, prevNo, kPlayExtrapMs + 1, 0.0, out, mode);
+        CHECK(mode == ppdetail::Mode::Hold && Dist3(out.weapons[0].head.vel, V3{}) == 0);
+        CHECK(Dist3(out.weapons[0].head.angVelDeg, V3{}) == 0);
+    }
+    for (uint32_t span : {0u, 270u, 271u}) {
+        PosePlayer pp;
+        const PoseFrame newest = frame(18, true);
+        if (span) {
+            PoseFrame prev = frame(2, true);
+            prev.tsMs = newest.tsMs - span;
+            CHECK(pp.Push(prev, prev.tsMs));
+        }
+        CHECK(pp.Push(newest, newest.tsMs));
+        PoseFrame out;
+        SampleInfo info;
+        CHECK(pp.Sample(std::llround(newest.tsMs + pp.delayMs() + 20), out, &info));
+        CHECK(!info.stale && info.extrapolated == (span == 270) && out.weapons[0].hasHead);
+        const BoneSample& h = out.weapons[0].head;
+        CHECK(Dist3(h.vel, span == 270 ? headVel : V3{}) < 1e-9);
+        CHECK(Near(h.angVelDeg.z, span == 270 ? 90.0 : 0.0));
+        if (span != 270) CHECK(Dist3(h.pos, newest.weapons[0].head.pos) == 0);
+        CHECK(pp.Sample(newest.tsMs + 1001, out, &info) && info.stale);
     }
     {   // the whole player: the head comes out with its frames' motion, finite
         PosePlayer pp;
@@ -866,11 +938,13 @@ static void TestRebuildNewestAfterShortStall() {
     ppdetail::RebuildVelocities(&a, e, nullptr);
     CHECK(Near(e.bones[b].vel.x, 100.0));   // 20 uu / 0.2 s
     PoseFrame m = e;
-    m.bones[b].vel = V3{};
+    m.bones[b].angVelDeg = V3{0, 10, 0};
+    m.bones[kBoneHandR].vel = V3{30, 0, 0};
     PoseFrame n = e;
     n.tsMs = 1400;
     ppdetail::RebuildVelocities(&a, m, &n);   // inside the buffer: both sides 200 ms away, nothing to rebuild from
-    CHECK(m.bones[b].vel.x == 0.0);
+    CHECK(m.bones[b].vel.x == 0.0 && m.bones[b].angVelDeg.y == 0.0);
+    CHECK(m.bones[kBoneHandR].vel.x == 30.0);
 }
 
 // The ping rises by 100 ms and stays there: the frames now come in behind the time already shown, and each is still the newest.
@@ -910,6 +984,8 @@ int main() {
     TestLossExtrapolatesThenHoldsThenStale();
     TestStaleAfter1000ms();
     TestTeleportCutsHistoryAndSnaps();
+    TestVitalsInPoseOrder();
+    TestCutRejectsEarlierPose();
     TestLongGapStartsOver();
     TestFirstSampleReportsCutTrue();
     TestSenderRestartResetsBuffer();
@@ -925,6 +1001,17 @@ int main() {
     TestPlayTimeIsReportedUnrounded();
     TestBlendSlotsIncludeFlailHeads();
     TestRebuildNewestAfterShortStall();
+    {
+        PosePlayer player;
+        PoseFrame out{};
+        CHECK(player.Push(LinearFrame(1000, 1000, V3{}, V3{100, 0, 0}), 1030));
+        SampleInfo first{};
+        CHECK(player.Sample(1030, out, &first));
+        CHECK(first.shownTsMs == 1000);
+        CHECK(player.Sample(1300, out, &first));
+        CHECK(first.shownTsMs == 1000 && first.playTsMs > 1000);
+        CHECK(out.bones[0].vel.x == 0.0 && out.weapons[0].vel.x == 0.0);
+    }
 
     if (g_fail == 0) {
         std::printf("test_hsm_poseplay: all passed\n");

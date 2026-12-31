@@ -3,8 +3,7 @@
 // Pure: no engine types, no allocation, no exceptions -- the game-thread side (standin_gore.h) owns one
 // GoreTracker per stand-in entity and turns its GoreActions into engine calls.
 //
-// Severed-part bits are Enum_DismembermentPart values 0..14, the same numbering as hsm::kCombatPartBits /
-// combat_sync.cpp's kPartBones (session/hsm_combat.h, implementation/client/HSMMod/src/gameplay/combat_sync.cpp).
+// Severed-part bits use Enum_DismembermentPart values 0..14, as in session/hsm_combat.h.
 // Not included from here: sync/ must not depend on session/, so kGoreSeveredBits duplicates that constant
 // and must be kept in sync with it by hand.
 //
@@ -168,8 +167,7 @@ public:
         return out;
     }
 
-    // The game's own cut already played on this stand-in for `part` (session.cpp's sever-claim replay, not the
-    // legacy host CombatEvent/ApplyDismember path, which never runs in owner sync and replays nothing anyway).
+    // The game's own cut already played on this stand-in via the sever claim.
     // Cancels this part's pending grace timer so the fallback never fires for it, and remembers that for any
     // later OnVitals so a part reported severed only after its native cut cannot restart one either. Out-of-
     // range parts are ignored like everywhere else in this header.

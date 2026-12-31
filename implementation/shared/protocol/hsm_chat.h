@@ -232,6 +232,28 @@ private:
 // takes the keyboard from the game (UI-only input mode, as the game's own menus do) and gives it back on every way out.
 // ChatSession decides when; the client only polls keys into events and applies the capture it reports.
 
+// On focus or chat entry ignore keys already held until release, including their repeats.
+class ChatKeyState {
+public:
+    void Drain(bool down) { down_ = waitForRelease_ = down; }
+    bool Fires(bool down, bool tapped, uint32_t now, bool allowRepeat) {
+        if (!down) {
+            const bool fire = tapped && !down_;
+            down_ = waitForRelease_ = false;
+            return fire;
+        }
+        if (!down_) { down_ = true; heldSince_ = lastRepeat_ = now; return true; }
+        if (waitForRelease_ || !allowRepeat) return false;
+        if (uint32_t(now - heldSince_) < kRepeatDelayMs || uint32_t(now - lastRepeat_) < kRepeatEveryMs) return false;
+        lastRepeat_ = now;
+        return true;
+    }
+private:
+    static constexpr uint32_t kRepeatDelayMs = 400, kRepeatEveryMs = 60;
+    bool down_ = false, waitForRelease_ = false;
+    uint32_t heldSince_ = 0, lastRepeat_ = 0;
+};
+
 // The key that opens the chat (HSMMod.ini [net] chat_key, -hsmchatkey=): Enter by default, as no fight action is bound to
 // it; T is very likely the game's Talk.
 enum class ChatKey : uint8_t { Enter, T, Y, U };

@@ -83,6 +83,11 @@ static void TestOwnBeforeSave() {
 }
 
 int main() {
+    // The fast read used each frame and a full lobby read must agree, including malformed Steam rows.
+    CHECK(SanitizeDamagePct(-1) == 0 && SanitizeDamagePct(0) == 0);
+    CHECK(SanitizeDamagePct(350) == 350 && SanitizeDamagePct(1000) == 1000);
+    CHECK(SanitizeDamagePct(1001) == 1000 && SanitizeDamagePct(65534) == 1000);
+    CHECK(SanitizeDamagePct(65535) == kDamageStock && SanitizeDamagePct(65536) == kDamageStock);
     CHECK(std::string(DamageCacheField(GameLine::V0615)) == "Damagr Rste Var" && std::string(DamageCacheField(GameLine::V07)) == "Damagr Rate Var");
     TestRangeFromSlider();
     TestStepStopsAtStock();

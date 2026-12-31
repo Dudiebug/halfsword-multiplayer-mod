@@ -26,6 +26,18 @@ namespace hsm {
 
 constexpr uint32_t kLoadoutChangeGapMs = 5000;
 
+// A missing pawn and an ordinary respawn use the same kit. Own and Fists use the player's
+// upload even when the last Spawn still names a generated kit. Fists strips it at spawn.
+inline bool HostDealsLoadout(Gear gear) { return gear != Gear::Own && gear != Gear::Fists; }
+// FlushRoles already broadcasts the match settings before a spawn when the roles changed.
+inline bool NeedsJoinGearInfo(Gear gear, MatchPhase phase, uint32_t blobId, bool rolesDirty) {
+    return HostDealsLoadout(gear) && phase != MatchPhase::Idle && blobId && !rolesDirty;
+}
+inline const std::vector<uint8_t>* ClientSpawnLoadout(Gear gear, const std::vector<uint8_t>& upload, const std::vector<uint8_t>* assigned) {
+    if (upload.empty() || (HostDealsLoadout(gear) && assigned)) return assigned;
+    return &upload;
+}
+
 // The first four come from the rule; TooSoon (the rate limit) and BadBlob (the passport failed its check) from the host's other checks.
 enum class LoadoutVerdict : uint8_t { RespawnNow, AtNextRespawn, NotOwnGear, InFight, TooSoon, BadBlob };
 constexpr uint8_t kLoadoutVerdictCount = 6;

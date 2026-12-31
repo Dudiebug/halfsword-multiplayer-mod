@@ -40,6 +40,30 @@ static void TestPropStateRoundTrip() {
     CHECK(o.wx == 0.f && o.wy == 30.f && o.wz == -10.f);
 }
 
+static void TestBodyVelocityFlags() {
+    for (unsigned flags = 0; flags < 4; ++flags) {
+        BodyStateMsg m = SomeState();
+        if (flags & 1) m.vx = m.vy = m.vz = 0;
+        if (flags & 2) m.wx = m.wy = m.wz = 0;
+        auto b = Encode(m);
+        CHECK(b.size() == 62u - 12 * ((flags & 1) + (flags >> 1)));
+        CHECK(b[13] == (m.lessee | (flags << 6)));
+        BodyStateMsg o = SomeState();
+        CHECK(Decode(b.data(), b.size(), o) && o.lessee == m.lessee && Encode(o) == b);
+        CHECK(o.vx == m.vx && o.vy == m.vy && o.vz == m.vz && o.wx == m.wx && o.wy == m.wy && o.wz == m.wz);
+        for (size_t n = 0; n < b.size(); ++n) CHECK(!Decode(b.data(), n, o));
+        b.push_back(0); CHECK(!Decode(b.data(), b.size(), o)); b.pop_back();
+        b[13] ^= 0x40; CHECK(!Decode(b.data(), b.size(), o));
+        b[13] = uint8_t(kMaxFighters | (flags << 6)); CHECK(!Decode(b.data(), b.size(), o));
+    }
+    BodyStateMsg m, o;
+    m.objId = MakeLevelPropId(1);
+    m.vy = -0.f; m.wx = 1e-20f;
+    const auto b = Encode(m);
+    CHECK(b.size() == 62 && Decode(b.data(), b.size(), o) && std::signbit(o.vy) && o.wx == m.wx);
+    m.lessee = 0xC0; CHECK(Encode(m).empty());
+}
+
 static void TestPropStateRejects() {
     auto bad = [](BodyStateMsg m) { const auto b = Encode(m); BodyStateMsg o; return !Decode(b.data(), b.size(), o); };
     BodyStateMsg m = SomeState();
@@ -856,7 +880,7 @@ static void TestLeaseCapPerSlot() {
 int main() {
     TestDropIdentity(); TestMintDropPropId(); TestDropEpoch(); TestDropSignature(); TestDropSignatureFirstGrantOnly(); TestLeaseSeqCurrent(); TestResolveDropNow(); TestPropStreamDue(); TestPropStreamCadence();
     TestDropNoticed(); TestDropNoticedFollowsTheTable(); TestContactClaimant(); TestIslandSource();
-    TestPropStateRoundTrip(); TestPropStateRejects();
+    TestPropStateRoundTrip(); TestBodyVelocityFlags(); TestPropStateRejects();
     TestPropLeaseRoundTrip(); TestPropLeaseRejects(); TestPropIdBoundsOnDecode(); TestRequestFreeIsNoOp();
     TestGrantWhenFree(); TestTouchVsTouchFirstWins(); TestHoldBeatsTouch(); TestHoldVsHoldFirstWins();
     TestRenewAndUpgrade(); TestLapseAtExactly3sBoundary(); TestRelease(); TestEntityLeft();

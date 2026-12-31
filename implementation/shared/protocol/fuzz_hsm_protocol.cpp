@@ -221,6 +221,8 @@ std::vector<std::vector<uint8_t>> Seeds() {
         s.push_back(Encode(ack));
     }
     VitalsMsg vm; vm.entity = 2; vm.flags = 2; vm.health = 50; vm.partHealth[3] = 9; vm.severed = 4; s.push_back(Encode(vm));
+    s.push_back(Encode(pm, &vm));
+    VitalsMsg defaults; defaults.entity = pm.entity; s.push_back(Encode(pm, &defaults));
     combat::HitClaim hc; hc.claimId = 3; hc.victimLife = 2; hc.attacker = 1; hc.victim = 2; hc.hitBone = "head"; hc.strikeComponent = "Blade";
     hc.source = combat::StrikeSource::WeaponRight; hc.hasHitBox = true; hc.hitBoxExtent = sync::V3{ 5, 5, 5 };
     s.push_back(Encode(HitClaimMsg{ hc })); s.push_back(Encode(HitFxMsg{ hc }));
@@ -242,6 +244,8 @@ std::vector<std::vector<uint8_t>> Seeds() {
     gm.hands[0].bone = "lowerarm_l"; gm.hands[0].grip = sync::V3{ 1.5, -2.25, 10 }; s.push_back(Encode(gm));
     BodyStateMsg ps; ps.objId = MakeDropPropId(3, 1, 5); ps.lessee = 2; ps.senderTimeMs = 77; ps.px = 120; ps.pz = 40;
     ps.rot = PackQuat(0, 0, 0.3f, 0.95f); ps.vx = 300; ps.wz = 720; s.push_back(Encode(ps));
+    { BodyStateMsg compact = ps; compact.wz = 0; s.push_back(Encode(compact));
+        compact.vx = 0; s.push_back(Encode(compact)); compact.wy = 1; s.push_back(Encode(compact)); }
     PropLeaseMsg pl; pl.propId = ps.objId; pl.action = LeaseAction::Grant; pl.level = LeaseLevel::Touch; pl.slot = 2; s.push_back(Encode(pl));
     PropLeaseMsg lv; lv.propId = MakeLevelPropId(3); lv.action = LeaseAction::Request; lv.level = LeaseLevel::Hold; lv.slot = 1; s.push_back(Encode(lv));
     BodyStateMsg pe = ps; pe.objId = MakeDropPropId(uint8_t(kMaxWillies), 0, 127, 0xFFFFFFFFu); s.push_back(Encode(pe));   // the top drop epoch

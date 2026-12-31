@@ -3,6 +3,7 @@
 #include "combat/hsm_ue_map.h"
 #include "match/hsm_bite.h"
 #include "match/hsm_strip.h"
+#include "session/hsm_death_feedback.h"
 #include "log.h"
 #include "ue/script_hook.h"
 #include "util/hsm_sanitize.h"
@@ -71,6 +72,12 @@ uint8_t Byte(UObject* willie, const char* name) {
     const uint8_t* p = Field<uint8_t>(willie, name);
     return p ? *p : 0;
 }
+bool PaintEnabled0615(UObject* self, UObject* mesh) {
+    bool disabled = false;
+    return GetBool(self, "Force Disable Vertex Paint", disabled) && !disabled &&
+           InObjectArray(mesh) && !IsGarbage(mesh) && !Adapter::BeingDestroyed(mesh);
+}
+
 bool Flag(UObject* willie, const char* name) {
     bool v = false;
     return GetBool(willie, name, v) && v;
@@ -157,7 +164,15 @@ bool FxSync::Start(Adapter& adapter, StandIns& standIns, Env env) {
     standIns_ = &standIns;
     env_ = std::move(env);
     boxClass_ = FindClass("BoxComponent");
-    int n = ObserveScript(kHookOwner, "Willie_BP_C", "Get Damage", {}, [this](ScriptCall& c) { OnGetDamage(c); });
+    ScriptPost beforeDamage;
+    if constexpr (kGameLine == GameLine::V0615) {
+        beforeDamage = [this](ScriptCall& c) {
+            if (!active_) return;
+            const uint8_t e = env_.ownedEntity(c.self());
+            if (e && e <= kMaxWillies) damageWounds_[e].Before(c.self(), Field<double>(c.self(), "Latest Damage Raw"));
+        };
+    }
+    int n = ObserveScript(kHookOwner, "Willie_BP_C", "Get Damage", std::move(beforeDamage), [this](ScriptCall& c) { OnGetDamage(c); });
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Spawn Blood", [this](ScriptCall& c) { OnSpawnBlood(c); });
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Box Vertex Paint", {}, [this](ScriptCall& c) { OnBoxVertexPaint(c); });
     n += ObserveScript(kHookOwner, "Willie_BP_C", "Helmet Muffle Voice", [this](ScriptCall& c) { OnVoice(c); });
@@ -201,9 +216,21 @@ void FxSync::OnGetDamage(ScriptCall& c) {
     const uint8_t entity = env_.ownedEntity(self);
     if (!entity) return;
     double drs = 0;
-    if (!c.get("Damage Raw Scaled", drs) || !(drs > 0)) return;
+    c.get("Damage Raw Scaled", drs);
+    bool wound = true;
+    if constexpr (kGameLine == GameLine::V0615) {
+        wound = entity <= kMaxWillies && damageWounds_[entity].After(self, Field<double>(self, "Latest Damage Raw"), drs);
+    }
+    if (!(drs > 0)) return;
     SendHitSound(entity, self, c, drs);
-    if (Flag(self, "Force Disable Vertex Paint")) return;
+    if constexpr (kGameLine == GameLine::V0615) {
+        UObject* mesh = nullptr;
+        if (!wound || !c.get("Hit Mesh", mesh) || !PaintEnabled0615(self, mesh)) {
+            if (n_.paintGated++ < kLogFirst)
+                HSM_LOG("fx: skipped Get Damage wound on e%u (scaled %.1f, fresh paint marker %d)", entity, drs, int(wound));
+            return;
+        }
+    } else if (Flag(self, "Force Disable Vertex Paint")) return;
     FName bone{};
     c.get("Bone", bone);
     UObject* box = nullptr;
@@ -276,6 +303,10 @@ void FxSync::OnBoxVertexPaint(ScriptCall& c) {
     UObject* self = c.self();
     const uint8_t entity = env_.ownedEntity(self);
     if (!entity) return;
+    if constexpr (kGameLine == GameLine::V0615) {
+        UObject* mesh = nullptr;
+        if (!c.get("Hit Primitive Component", mesh) || !PaintEnabled0615(self, mesh)) return;
+    }
     if (!combat::BoxVertexPaintRuns(Flag(self, "Invulnerable"), Flag(self, "Dismemberment In Process"), Flag(self, "Armor Swap In Process"),
                                     Flag(self, "Setup Armor in Process"), Flag(self, "Hat Not Removable 2"))) {
         if (n_.paintGated++ < kLogFirst)
@@ -627,7 +658,9 @@ void FxSync::Refuse(const char* why, const PaintFxMsg& m, uint64_t& counter) {
 }
 
 void FxSync::Forget(uint8_t entity) {
-    if (entity <= kMaxWillies) { crossbows_[entity] = {}; crossbowOwed_[entity] = {}; }
+    if (entity <= kMaxWillies) {
+        crossbows_[entity] = {}; crossbowOwed_[entity] = {}; damageWounds_[entity] = {};
+    }
     limiter_.Forget(entity);
     rxLimiter_.Forget(entity);
     gate_.Forget(entity);
@@ -655,15 +688,15 @@ void FxSync::Apply(const PaintFxMsg& m) {
         return;
     }
     // Blood and wound paint start the tasks that read the armour piece being swapped: dropped for a second after a change.
-    if ((m.kind == FxKind::Blood || m.kind == FxKind::Wound) && (gate_.BloodHeld(m.entity, now) || armourHeld_.Waiting(m.entity))) {
+    if (armourHeld_.BlocksPaint(gate_, m, now)) {
         ++n_.skipped;
         return;
     }
     ApplyNow(m);
 }
 
-void FxSync::Tick() {
-    CrossbowTick();
+void FxSync::Tick(combat::BoltSamples* probe) {
+    CrossbowTick(probe);
     CrossbowOwedTick();
     if (!woundRetry_.empty()) {
         std::vector<Held> todo;
@@ -680,7 +713,7 @@ void FxSync::Tick() {
                             now - h.since, static_cast<unsigned long long>(n_.woundGaveUp));
                 continue;
             }
-            ApplyNow(h.m);
+            Apply(h.m);   // Armour may have changed while the wound waited for the paint flags.
         }
     }
     if (!active_) return;
@@ -756,7 +789,7 @@ bool FxSync::ReadCrossbow(UObject* crossbow, combat::CrossbowState& out) {
 
 // The owner's side: each fighter simulated here, each hand that holds a crossbow. A crossbow first seen in a hand (picked
 // up, given, a new fighter, a hand-off) only sets the baseline; the stand-in's own catch-up covers what it missed.
-void FxSync::CrossbowTick() {
+void FxSync::CrossbowTick(combat::BoltSamples* probe) {
     if (!active_ || !env_.ownedActor || !adapter_) return;
     for (uint8_t e = 1; e <= kMaxWillies; ++e) {
         UObject* willie = env_.ownedActor(e);
@@ -771,6 +804,8 @@ void FxSync::CrossbowTick() {
             w.state = now;
             if (action == combat::CrossbowAction::Bolt) LogBolt(true, e, hand, w);
             else if (lost) LogBolt(false, e, hand, w);
+            else if (probe && action == combat::CrossbowAction::Shoot && probe->Take(combat::BoltSamples::Release))
+                LogRelease(e, w);
             if (!action || !limiter_.Allow(e, FxKind::Crossbow, SteadyNowMs())) continue;
             PaintFxMsg m;
             m.entity = e;
@@ -813,6 +848,24 @@ UObject* RootOf(UObject* actor) {
     return r.invoke() ? r.get<UObject*>("ReturnValue") : nullptr;
 }
 }  // namespace
+
+// A loaded string went slack. This is a sample after the event, possibly after the first contact.
+void FxSync::LogRelease(uint8_t e, const CrossbowWatch& w) {
+    UObject* bolt = adapter_->StillValid(w.bolt, w.boltIndex) && !IsGarbage(w.bolt) ? w.bolt : nullptr;
+    UObject* root = bolt ? RootOf(bolt) : nullptr;
+    double speed = -1;
+    if (root) {
+        Call v(root, "GetPhysicsLinearVelocity");
+        if (v.setName("BoneName", FName{}).invoke()) {
+            const FVector u = v.get<FVector>("ReturnValue");
+            speed = std::sqrt(u.x * u.x + u.y * u.y + u.z * u.z);
+        }
+    }
+    UObject* holder = bolt ? adapter_->FighterOf(bolt) : nullptr;
+    HSM_LOG("bolt: release obj %d e%u credit e%u sim %d bodycoll %d speed %.0f cm/s", w.boltIndex, e,
+            holder && env_.ownedEntity ? env_.ownedEntity(holder) : 0, root ? Simulates(root) : -1,
+            root ? ChannelResponse(root, kBodyCollisionCh) : -1, speed);
+}
 
 void FxSync::LogBolt(bool seated, uint8_t e, int hand, CrossbowWatch& w) {
     const double now = SteadyNowMs();
@@ -879,8 +932,9 @@ bool FxSync::LoadBolt(UObject* crossbow, UObject* standIn) {
     if (!load.valid()) return false;
     if (UObject** q = Field<UObject*>(standIn, "Attached Bolt Quiver"); q && *q)
         if (int32_t* n = Field<int32_t>(*q, "Projectile Count"); n && *n < 1) *n = 1;
-    Call(crossbow, "Event Add Bolt").invoke();
-    return load.invoke();
+    if (!Call(crossbow, "Event Add Bolt").invoke()) return false;
+    UObject* bolt = ObjectIn(Field<UObject*>(crossbow, "Loaded Ammo"));
+    return bolt && !IsGarbage(bolt) && load.invoke();
 }
 
 UObject* FxSync::StandInCrossbow(UObject* standIn, int hand) {
@@ -905,10 +959,17 @@ void FxSync::ApplyCrossbow(const PaintFxMsg& m, UObject* standIn) {
         return;
     }
     if (m.entity <= kMaxWillies) crossbowOwed_[m.entity].owed = false;   // this report is newer than the kept one
-    const std::vector<combat::CrossbowStep> steps = combat::PlanCrossbowReplay(s, action);
-    const bool ok = RunCrossbowSteps(x, standIn, steps);
+    const auto now = combat::CrossbowReplayNow(s, action);
+    const auto steps = combat::PlanCrossbowReplay(s, now);
+    if (!RunCrossbowSteps(x, standIn, steps)) { Count(false, m); return; }
+    if (now != action) {   // Event Load Bolt seats the bolt after two delays (Crossbow_Light.cpp:92, 274, 297).
+        UObject* bolt = ObjectIn(Field<UObject*>(x, "Loaded Ammo"));
+        if (m.entity > kMaxWillies || !bolt || IsGarbage(bolt)) { Count(false, m); return; }
+        crossbowOwed_[m.entity] = {true, hand, m.seq, SteadyNowMs(), combat::CrossbowAfter(action),
+                                   {standIn, ObjectIndex(standIn)}, {x, ObjectIndex(x)}, {bolt, ObjectIndex(bolt)}};
+        return;
+    }
     ++n_.crossbowReplayed;
-    if (!ok) { Count(false, m); return; }
     ++n_.applied;
     if (n_.crossbowReplayed <= kLogFirst * 3)
         HSM_LOG("fx: replayed #%u crossbow %s on the stand-in of e%u (%zu step(s), was string %d bolt %d)", m.seq,
@@ -925,12 +986,28 @@ void FxSync::CrossbowOwedTick() {
         if (now - o.since > kCrossbowOwedMs) {
             o.owed = false;
             if (++crossbowOwedLapsed_ <= kLogFirst)
-                HSM_LOG("fx: kept crossbow #%u on e%u dropped: its stand-in held no crossbow for %.0f ms", o.seq, e, now - o.since);
+                HSM_LOG("fx: kept crossbow #%u on e%u dropped after %.0f ms waiting for %s", o.seq, e, now - o.since,
+                        o.bow.obj ? "the bolt to seat" : "the crossbow");
             continue;
         }
         UObject* standIn = standIns_->ActorOf(e);
         UObject* x = standIn ? StandInCrossbow(standIn, o.hand) : nullptr;
         combat::CrossbowState s;
+        if (o.bow.obj) {
+            const bool same = standIn == o.shooter.obj && adapter_->StillValid(standIn, o.shooter.index) &&
+                              x == o.bow.obj && adapter_->StillValid(x, o.bow.index) && ReadCrossbow(x, s) &&
+                              ObjectIn(Field<UObject*>(x, "Loaded Ammo")) == o.bolt.obj &&
+                              adapter_->StillValid(o.bolt.obj, o.bolt.index) && !IsGarbage(o.bolt.obj);
+            const auto next = combat::ResumeCrossbowShot(s, same);
+            if (next == combat::PendingShot::Wait) continue;
+            o.owed = false;   // consume before Event Shoot, even if the call fails
+            if (next == combat::PendingShot::Drop) { ++n_.skipped; continue; }
+            if (!RunCrossbowSteps(x, standIn, {combat::CrossbowStep::Shoot})) { ++n_.failed; continue; }
+            ++n_.applied;
+            if (++n_.crossbowReplayed <= kLogFirst * 3)
+                HSM_LOG("fx: replayed #%u crossbow shoot on the stand-in of e%u after its bolt seated (%.0f ms)", o.seq, e, now - o.since);
+            continue;
+        }
         if (!x || !ReadCrossbow(x, s)) continue;
         o.owed = false;
         const std::vector<combat::CrossbowStep> steps = combat::PlanCrossbowReconcile(s, o.target);
@@ -945,18 +1022,17 @@ void FxSync::CrossbowOwedTick() {
 
 bool FxSync::RunCrossbowSteps(UObject* x, UObject* standIn, const std::vector<combat::CrossbowStep>& steps) {
     ScriptHookBypass bypass;   // our own calls
-    bool ok = true;
     for (combat::CrossbowStep step : steps) {
         switch (step) {
             case combat::CrossbowStep::LoadString: {
-                ok &= SetBool(x, "String Loaded", true);   // 0.6.1.5 has no Event Load String: the game sets the flag itself (Crossbow_Light.cpp:253, 339)
+                if (!SetBool(x, "String Loaded", true)) return false;   // 0.6.1.5 has no Event Load String
                 break;
             }
-            case combat::CrossbowStep::LoadBolt: ok &= LoadBolt(x, standIn); break;
-            case combat::CrossbowStep::Shoot: ok &= Call(x, "Event Shoot").invoke(); break;
+            case combat::CrossbowStep::LoadBolt: if (!LoadBolt(x, standIn)) return false; break;
+            case combat::CrossbowStep::Shoot: if (!Call(x, "Event Shoot").invoke()) return false; break;
         }
     }
-    return ok;
+    return true;
 }
 
 // The owner's cue on the stand-in's own Voice Audio, then its Helmet Muffle Voice (the low-pass a helmet puts on it).
@@ -964,6 +1040,9 @@ void FxSync::ApplyVoice(const PaintFxMsg& m, UObject* standIn) {
     // M1: only a stock cue name is ever looked up (the lookup scans every loaded object). A name that did not resolve is
     // remembered for a minute, and new names are scanned for at most 4 a second, so a peer cannot turn messages into scans.
     if (!combat::ValidVoiceCueName(m.bone)) { Refuse("voice cue name", m, n_.badName); Count(false, m); return; }
+    // Reliable voice cues can arrive after the owner's death on the pose channel, even before DED is copied.
+    const VitalsMsg* v = standIns_->Vitals(m.entity);
+    if (v && death::SkipReplicaLoop(m.bone, v->flags)) { ++n_.skipped; return; }
     UObject* const* audio = Field<UObject*>(standIn, "Voice Audio");
     // Clamp rate to safe range
     double rate = Clamp(m.rate, kVoiceRateMin, kVoiceRateMax);

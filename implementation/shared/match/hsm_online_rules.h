@@ -7,8 +7,10 @@
 #include "match/hsm_build_card.h"
 #include "match/hsm_class.h"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <optional>
@@ -232,8 +234,8 @@ inline std::vector<std::string> CheckClassValue(std::string_view value, std::str
     return out;
 }
 
-// One setting in an INI's text, every other byte kept. A section or key it doesn't have is added.
-inline std::string IniWithValue(std::string_view text, std::string_view section, std::string_view key, std::string_view value) {
+// Change one setting, adding it if missing. A missing value removes just that setting's line.
+inline std::string IniWithValue(std::string_view text, std::string_view section, std::string_view key, std::optional<std::string_view> value) {
     const std::string nl = text.find("\r\n") != std::string_view::npos ? "\r\n" : "\n";
     const auto trim = [](std::string_view s) {
         while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
@@ -254,18 +256,20 @@ inline std::string IniWithValue(std::string_view text, std::string_view section,
         } else if (in && !line.empty() && line.front() != ';' && line.front() != '#') {
             const size_t eq = line.find('=');
             if (eq != std::string_view::npos && trim(line.substr(0, eq)) == key) {
+                if (!value) return std::string(text.substr(0, at)) + std::string(text.substr(next));
                 const size_t valueAt = text.find('=', at) + 1;
                 size_t from = valueAt;
                 while (from < end && (text[from] == ' ' || text[from] == '\t')) ++from;
                 size_t to = end;
                 while (to > from && (text[to - 1] == '\r' || text[to - 1] == ' ' || text[to - 1] == '\t')) --to;
-                return std::string(text.substr(0, from)) + std::string(value) + std::string(text.substr(to));
+                return std::string(text.substr(0, from)) + std::string(*value) + std::string(text.substr(to));
             }
         }
         at = next;
     }
-    const std::string add = std::string(key) + " = " + std::string(value) + nl;
-    if (after != std::string_view::npos) return std::string(text.substr(0, after)) + add + std::string(text.substr(after));
+    if (!value) return std::string(text);
+    const std::string add = std::string(key) + " = " + std::string(*value) + nl;
+    if (after != std::string_view::npos) return std::string(text.substr(0, after)) + (text[after - 1] == '\n' ? "" : nl) + add + std::string(text.substr(after));
     std::string out(text);
     if (!out.empty() && out.back() != '\n') out += nl;
     return out + nl + head + nl + add;
@@ -416,6 +420,22 @@ template <class F> void ForEachIniSetting(std::string_view ini, F&& f) {
 }
 }  // namespace online_detail
 
+// A missing lock marker alone cannot prove that this is the player's file.
+enum class HseBackupAction { Keep, Restore, Own };
+inline HseBackupAction HseBackupFor(std::string_view ini, uint64_t expected, std::string_view backup) {
+    if (ini.empty() || ini.size() != expected || ini.find('\0') != std::string_view::npos) return HseBackupAction::Keep;
+    if (ini == backup) return HseBackupAction::Own;
+    ini = online_detail::WithoutBom(ini);
+    unsigned keys = 0;
+    std::string_view menu;
+    online_detail::ForEachIniSetting(ini, [&](std::string_view section, std::string_view key, std::string_view value, size_t, size_t) {
+        if (section == "[Keybinds]" && key == "toggle_gui_key") { ++keys; menu = value; }
+    });
+    if (keys != 1) return HseBackupAction::Keep;
+    if (HseIniFromLock(ini)) return HseBackupAction::Restore;
+    return menu == std::to_string(HseMenuKey(ini)) ? HseBackupAction::Own : HseBackupAction::Keep;
+}
+
 // HSE's file for the start of a game: each setting HseStartTurnsOff false, every other byte kept, a UTF-8 mark gone.
 inline std::string HseStartOffIni(std::string_view ini) {
     ini = online_detail::WithoutBom(ini);
@@ -443,9 +463,10 @@ inline std::vector<std::string> HseStartOffProblems(std::string_view ini) {
     return out;
 }
 
-// Half Wolverine's file with a class's parts in it. It reads the file once when the game starts, so this is written before then.
-inline std::string WolverineFileFor(std::string_view text, const ClassSheet& c) {
-    const struct { const char* section; const char* key; const char* value; } set[] = {
+// These are the only settings a class writes and can put back.
+struct WolverineSetting { const char* section; const char* key; const char* value; };
+inline std::array<WolverineSetting, 7> WolverineSettings(const ClassSheet& c) {
+    return {{
         {"Healing", "Mode", c.heal == ClassHeal::Logan ? "Logan" : c.heal == ClassHeal::Weathered ? "Weathered" : "Off"},
         {"Body", "Skeleton", c.metalSkeleton ? "Adamantium" : "Bone"},
         {"Body", "Claws", c.metalClaws ? "Adamantium" : "Bone"},
@@ -453,9 +474,23 @@ inline std::string WolverineFileFor(std::string_view text, const ClassSheet& c) 
         {"Muscle mass", "Enabled", c.muscle ? "On" : "Off"},
         {"Strength", "Enabled", "Off"},
         {"ScentTrail", "Enabled", "false"},
-    };
+    }};
+}
+inline std::string WolverineFileFor(std::string_view text, const ClassSheet& c) {
     std::string out(text);
-    for (const auto& s : set) out = IniWithValue(out, s.section, s.key, s.value);
+    for (const auto& s : WolverineSettings(c)) out = IniWithValue(out, s.section, s.key, s.value);
+    return out;
+}
+// With no other edits, restore the exact original, including any sections the class added. Otherwise leave the player's
+// key bindings, comments and other changes where they are. An ambiguous restore keeps both files for recovery.
+inline std::optional<std::string> RestoreWolverineFile(std::string_view text, std::string_view own) {
+    if (WolverineFileFor(text, {}) == WolverineFileFor(own, {})) return std::string(own);
+    std::string out(text);
+    for (const auto& s : WolverineSettings({})) {
+        const auto old = RuleIniValue(own, s.section, s.key);
+        out = IniWithValue(out, s.section, s.key, old);
+        if (RuleIniValue(out, s.section, s.key) != old) return std::nullopt;
+    }
     return out;
 }
 // Half Wolverine's file gives this class's parts, and nothing the rules refuse.

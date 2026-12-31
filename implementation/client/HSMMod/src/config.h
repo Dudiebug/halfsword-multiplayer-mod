@@ -187,6 +187,9 @@ struct Config {
     // when it ends. The player's own single-player save is never touched. 0: the session plays on the career in memory
     // and nothing it does is kept (the behaviour up to 0.8.0-pre27). Each machine's own setting, under [net].
     bool progressionSave = true;
+    // Host only. Keep the Innkeeper's Cellar objective on an ordinary multiplayer career trip.
+    // Set progression_barrel=0 under [net] to use the previous arena fallback.
+    bool progressionBarrel = true;
     // true (default): a Progression co-op fight's end does to this machine's career what the stock end screens would have
     // (session/hsm_career.h, ProgressionResult 69): the game's own capture (each limb heals 10, between 25 and 100; a clean
     // win keeps the gear held and worn), on a win the whole purse and half of it as reputation, a Tourney won ranks up, and
@@ -296,13 +299,14 @@ struct Config {
     bool loadoutTrial = false;
     bool hideTestMaps = true; // hide_test_maps: leave maps named "test" out of the custom map list
     std::string className;    // class=: the class picked in the mods menu; empty or Fair: the game's own fighter
-    bool classWolverine = true;   // class_wolverine=0: don't write a class's parts into Half Wolverine's settings at start
+    bool classWolverine = true;   // class_wolverine=0: leave Half Wolverine's settings alone
     std::string classCustom[kCustomClassSlots];   // class_custom1=..: the Forge's slots (match/hsm_class.h)
     bool wolverineRefresh = true;   // wolverine_refresh=: when a class changes Half Wolverine's settings, reload UE4SS's mods in place. 0: restart instead
     std::string classCustomName[kCustomClassSlots];   // class_custom1_name=..: what the player called it; checked wherever it's read
     bool clawMirror = true;   // claw_mirror=0: don't draw Half Wolverine's claws on other players' fighters, or tell them about yours
     int buildCardKey = 'K';   // build_card_key=: brings cards back, holds them, steps through them, sends them away. One letter, or F1 to F12.
     std::string buildName;
+    bool launcherClassPick = false;   // a class chosen for this launch only
     // true: armour swapped out while paint tasks still read it is destroyed later (the T5 crash); paint_defer=0 turns it off.
     bool paintDefer = true;
     // true: a mesh the game merges at run time (loose armour) keeps its vertex copy (gameplay/mesh_merge.h, #855); armor_mesh_copy=0: stock.

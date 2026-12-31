@@ -25,6 +25,16 @@ static void TestKept() {
     c = DropCandidate{}; c.levelStart = true; CHECK(ClearableDrop(c) == DropVerdict::KeepLevel);
 }
 
+static void TestSheatheAndDrop() {
+    DropCandidate c;
+    c.inSheath = true;  // #4938: the hand let go into a slot and the weapon no longer lists a holder
+    CHECK(ClearableDrop(c) == DropVerdict::KeepSheathed);
+    c.levelStart = true; CHECK(ClearableDrop(c) == DropVerdict::KeepSheathed);
+    c.hasParent = c.inHand = true; CHECK(ClearableDrop(c) == DropVerdict::KeepHeld);
+    c.hasParent = c.inHand = c.inSheath = false; CHECK(ClearableDrop(c) == DropVerdict::KeepLevel);
+    c.levelStart = false; CHECK(ClearableDrop(c) == DropVerdict::Clear);
+}
+
 static void TestParentBeatsLevel() {
     DropCandidate c; c.levelStart = true; c.hasParent = true;           // a level weapon someone holds: held, never counted as level
     CHECK(ClearableDrop(c) == DropVerdict::KeepSheathed);
@@ -86,7 +96,7 @@ static void TestClearableProp() {
 
 int main() {
     TestClearMask(); TestClearWire(); TestClearableProp();
-    TestDrops(); TestKept(); TestParentBeatsLevel(); TestLevelRest();
+    TestDrops(); TestKept(); TestSheatheAndDrop(); TestParentBeatsLevel(); TestLevelRest();
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::printf("ok\n");
     return 0;

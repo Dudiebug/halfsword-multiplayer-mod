@@ -9,6 +9,8 @@
 #include "session/hsm_lobby_strand.h"
 #include "session/hsm_modpack.h"
 #include "steam/steam_api.h"
+#include "steam/hsm_license.h"
+#include <map>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -21,7 +23,7 @@ constexpr int kMaxLobbyMembers = 20;  // players: == kMaxPlayers (session/hsm_ro
 #ifdef HSM_TESTBENCH
 constexpr const char* kModVersion = "0.8.0-test";
 #else
-constexpr const char* kModVersion = "0.9.3";   // bump with every release tag
+constexpr const char* kModVersion = "0.9.4-beta4";   // bump with every release tag
 #endif
 // This mod's build: kModVersion, the git describe build.sh passed and the DLL file's hash (session/hsm_build.h). Players
 // compare it.
@@ -94,6 +96,7 @@ public:
     void Host(steam::LobbyType type, bool server = false);   // server: role=server, one member more (hsm_srv=1)
     void Join(steam::SteamId lobby, const std::string& password = std::string());   // password: for a locked lobby (kept for this lobby only)
     void Leave();
+    void CancelLaunchJoin() { CheckLaunchJoin(true); }
     void Invite();
     bool SendChat(const std::string& text);        // to every member (Steam lobby chat); false: not in a lobby or Steam refused
     void SetType(steam::LobbyType type);
@@ -137,6 +140,11 @@ public:
     void SetListDistance(LobbyDistance d);           // how far the next RefreshList asks Steam to look
     // Match settings (lobby data, host writes) and teams (own pick in member data, host moves in lobby data).
     MatchConfig config() const;
+    // Per-frame checks read only their own live Steam rows. config() uses the same readers.
+    uint8_t ClassPower() const;
+    uint16_t DamagePct() const;
+    uint8_t BoneFragilityPct() const;
+    uint8_t DeadWeightPct() const;
     void SetConfig(const MatchConfig& c);
     std::string MapPick() const;                    // host's chosen level (package path), empty until picked
     void SetMapPick(const std::string& path);
@@ -168,6 +176,7 @@ public:
 
     State state() const { return state_; }
     bool IsHost() const { return state_ == State::InLobby && owner_ == steam::MySteamId(); }
+    bool Verified(steam::SteamId id) const;
     bool InLobby() const { return state_ == State::InLobby; }
     bool Joining() const { return state_ == State::Joining; }   // Join asked Steam, the lobby not entered yet
     bool ServerLobby() const;                       // a role=server lobby: the owner is the server, not a player
@@ -181,6 +190,13 @@ public:
 
 private:
     void Enter(steam::SteamId lobby);
+    bool LocalLicense();
+    void SyncLicenses(steam::SteamId lobby);
+    void LicenseTick();
+    void ReleaseLicense(steam::SteamId id, steam::License& p);
+    std::map<steam::SteamId, steam::License> licenses_;
+    bool verifyingHost_ = false;
+    uint64_t nextLicenseCheck_ = 0;
     void RefreshMembers();
     void TickModeVote();
     std::vector<ModeCard> CurrentModes() const;
@@ -219,7 +235,9 @@ private:
     std::vector<LobbyMember> members_;
     std::vector<LobbyListing> listings_;
     std::string status_ = "Steam not ready";
+    void CheckLaunchJoin(bool cancel = false);
     bool launchChecked_ = false;
+    uint64_t launchUntil_ = 0, nextLaunchCheck_ = 0;
 };
 
 }  // namespace hsm::game

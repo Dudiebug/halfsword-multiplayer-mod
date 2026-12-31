@@ -14,6 +14,7 @@ namespace hsm::game {
 
 using namespace hsm::ue;
 using combat::DcdInputs;
+using combat::BoltSamples;
 using combat::HitClaim;
 using combat::StrikeSource;
 using combat::Xform;
@@ -124,16 +125,37 @@ void Claims::Stop() {
 }
 
 void Claims::Tick(double nowMs) {
+    if (audit_) bolts_.tickMs = nowMs;   // use the pump's clock for all probe work this tick
     if (!active_) return;
     limiter_.NewTick();
     ++frame_;
-    for (const HitClaim& c : queue_.Drain()) ReplayNow(c, nowMs);
+    auto ready = queue_.DrainReady([&](QueuedHit& c) {
+        if (!c.body.actor) return ReplayBody::State::Ready;
+        const auto state = env_.checkBody(c.victim, c.body, nowMs);
+        if (state == ReplayBody::State::Lost) ++n_.dropped;
+        return state;
+    });
+    // A previous blow can change the body while the batch is being replayed.
+    for (QueuedHit& c : ready) {
+        if (c.body.actor && env_.checkBody(c.victim, c.body, nowMs) != ReplayBody::State::Ready) { ++n_.dropped; continue; }
+        ReplayNow(c, nowMs);
+    }
     for (const sync::RemoteWriteMsg& m : pushes_.Drain(SteadyNowMs())) {
         if (!env_.sendRemote) break;
         env_.sendRemote(m);
         if (++pushesSent_ <= kLogFirst)
             HSM_LOG("claims: push e%u -> e%u bone %s, %.0f kg cm/s", m.from, m.target, sync::kPoseBoneNames[m.bone], sync::RemoteLen(m.vec));
     }
+}
+
+// The weapon's own ComponentHit callback, before the game checks impulse, sheath and damage settings.
+void Claims::ProbeBoltContact(UObject* weapon, UObject* victim, uint8_t attacker) {
+    if (!audit_ || !standIns_ || bolts_.Full(BoltSamples::Contact) || !bolts_.contacts.Take(bolts_.tickMs)) return;
+    bool ammo = false;
+    if (!GetBool(weapon, "Is Ammo", ammo) || !ammo) return;
+    const uint8_t target = standIns_->EntityOf(victim);
+    if (target && bolts_.Take(BoltSamples::Contact))
+        HSM_LOG("bolt: contact obj %d e%u -> e%u", ObjectIndex(weapon), attacker, target);
 }
 
 // ---------------------------------------------------------------- the hooks (game thread, inside the VM)
@@ -189,6 +211,10 @@ bool Claims::OnDealComplexDamage(ScriptCall& c) {
                        : prop.toucher                                                        ? prop.toucher
                        : env_.myEntity                                                       ? env_.myEntity()
                                                                                              : 0;
+        bool high = false;
+        if (audit_ && !bolts_.Full(BoltSamples::Damage) && bolts_.damage.Take(bolts_.tickMs) &&
+            c.getBool("Extra High Velocity", high) && high && bolts_.Take(BoltSamples::Damage))
+            HSM_LOG("bolt: damage entry obj %d e%u -> e%u", comp ? ObjectIndex(OuterOf(comp)) : -1, attacker, victim);
         if (!attacker || attacker == victim) {
             c.ZeroOutputs();
             ++n_.blockedStandIn;
@@ -290,6 +316,8 @@ void Claims::SendPending(ScriptCall& c) {
     HitClaim& claim = p.claim;
     claim.claimId = ++nextClaimId_[claim.attacker];
     env_.send(claim);
+    if (audit_ && claim.extraHighVelocity && bolts_.Take(BoltSamples::Impact))
+        HSM_LOG("bolt: submitted impact #%u e%u -> e%u damage out %.2f", claim.claimId, claim.attacker, claim.victim, damage);
     ++n_.sent;
     if (p.prop) ++n_.propSent;
     if (n_.sent <= kLogFirst || (p.prop && n_.propSent <= kLogFirst)) {
@@ -378,6 +406,8 @@ void Claims::OnStuckDamage(ScriptCall& c, UObject* standIn, uint8_t victim) {
     claim.striker = combat::StrikerKind::Stuck;
     claim.rawDamage = std::fmin(raw, combat::kMaxStuckRawDamage);
     env_.send(claim);
+    if (audit_ && source == StrikeSource::Ammo && bolts_.Take(BoltSamples::Lodged))
+        HSM_LOG("bolt: submitted lodged #%u obj %d e%u -> e%u", claim.claimId, ObjectIndex(OuterOf(comp)), attacker, victim);
     if (source == StrikeSource::Ammo && ++n_.boltSent <= kLogFirst)
         HSM_LOG("claims: bolt of e%u lodged in e%u (bone %s), sent as a stuck claim", attacker, victim, claim.hitBone.c_str());
     if (++n_.stuckSent <= kLogFirst)
@@ -508,6 +538,7 @@ void Claims::MakeClaim(ScriptCall& c, UObject* standIn, uint8_t victim, uint8_t 
     combat::BlowKey key;
     key.attacker = attacker;
     key.victim = victim;
+    key.source = source;
     key.strikeComponent = ObjectName(comp);
     key.bodyPart = combat::BodyPartOfBone(in.hitBone);
     const uint32_t ts = streams_->ClockMs(SteadyNowMs());
@@ -544,9 +575,9 @@ void Claims::Replay(const HitClaim& c, double nowMs, double arrivalMs) {
     }
     // If the game crashes on this blow, the crash log names who it came from.
     NoteLastBlow(c.attacker, static_cast<int>(c.striker), static_cast<int>(c.source), c.strikeComponent.c_str(), c.hitBone.c_str());
-    int64_t ownerNow = 0;
+    int64_t ownerNow = 0, age = 0;
     if (standIns_->OwnerClockNow(c.attacker, arrivalMs, ownerNow)) {   // its age when it came in: a long frame here does not make it old
-        const int64_t age = ownerNow - int64_t(c.attackerTsMs);
+        age = ownerNow - int64_t(c.attackerTsMs);
         if (!combat::ClaimFresh(age)) {
             ++n_.stale;
             if (n_.stale <= 5) HSM_LOG("claims: dropped #%u from e%u: %lld ms old", c.claimId, c.attacker, static_cast<long long>(age));
@@ -555,8 +586,11 @@ void Claims::Replay(const HitClaim& c, double nowMs, double arrivalMs) {
     } else {
         ++n_.ageUnknown;   // no pose from that attacker yet: its clock cannot be estimated; accepted
     }
+    ReplayBody body;
+    body.ExpireFrom(arrivalMs, age);
+    if (env_.checkBody && env_.checkBody(c.victim, body, nowMs) == ReplayBody::State::Lost) { ++n_.noVictim; return; }
     const size_t waiting = queue_.Size(c.victim);
-    if (!queue_.Push(c)) {
+    if (!queue_.Push(c, body)) {
         ++n_.dropped;
         if (n_.dropped <= 3)
             HSM_LOG("claims: dropped #%u from e%u: %zu replays already queued for e%u", c.claimId, c.attacker, waiting, c.victim);
@@ -635,6 +669,8 @@ void Claims::ReplayNow(const HitClaim& c, double nowMs) {
     }
     NotePassed(victim, c, before);
     const double damage = out.damage;
+    if (audit_ && c.extraHighVelocity && bolts_.Take(BoltSamples::Replay))
+        HSM_LOG("bolt: replayed impact #%u e%u -> e%u damage out %.2f", c.claimId, c.attacker, c.victim, damage);
     if (env_.armorGate) {
         armorGate_.NoteBlow(c, out.cutRate, out.density, nowMs);
         if (out.density > 0.0 && c.cuttingPower > 0.0 && !(out.cutRate > 0.0) && ++n_.armorStopped <= kLogFirst)
@@ -689,6 +725,8 @@ void Claims::ReplayStuck(const HitClaim& c, double nowMs) {
     }
     NotePassed(victim, c, before);
     recent_[c.victim] = Recent{c.attacker, nowMs};
+    if (audit_ && c.source == StrikeSource::Ammo && bolts_.Take(BoltSamples::ReplayLodged))
+        HSM_LOG("bolt: replayed lodged #%u e%u -> e%u damage out %.2f", c.claimId, c.attacker, c.victim, damage);
     if (++n_.stuckReplayed <= kLogFirst)
         HSM_LOG("claims: replayed #%u e%u -> e%u stuck blade '%s' in bone %s: raw damage %.1f cut %.2f%s box %d: damage out %.2f", c.claimId,
                 c.attacker, c.victim, c.strikeComponent.c_str(), c.hitBone.c_str(), c.rawDamage, c.cuttingPower,
@@ -893,10 +931,10 @@ void Claims::NoteClash(uint8_t defender, UObject* theirWeapon) {
             if (double* tonus = Field<double>(standIn, "All Body Tonus")) *tonus = combat::ParryTonus(v->health, v->consciousness, (v->flags & 1) != 0);
 }
 
-uint8_t Claims::RecentAttacker(uint8_t victim, double nowMs) const {
+uint8_t Claims::RecentAttacker(uint8_t victim, double nowMs, double afterMs) const {
     if (!ValidEntity(victim)) return 0;
     const Recent& r = recent_[victim];
-    return r.attacker && nowMs - r.atMs <= kRecentAttackerMs ? r.attacker : 0;
+    return r.attacker && r.atMs > afterMs && nowMs - r.atMs <= kRecentAttackerMs ? r.attacker : 0;
 }
 
 // M7: the FName pool never shrinks, so a bone name from the wire is interned only when it is a plain bone name (letters,

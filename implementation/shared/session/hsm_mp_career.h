@@ -69,7 +69,7 @@ public:
         return loaded_ ? CareerStep::Save : CareerStep::None;
     }
     CareerStep HubLoaded() const { return loaded_ ? CareerStep::Keep : CareerStep::None; }
-    CareerStep SessionOver() const { return loaded_ ? CareerStep::Save : CareerStep::None; }
+    CareerStep SessionOver() { return Travel(false, false); }   // a failed load can retry on the next join
     // The game's Delete Save in a session (the Tavern's DELETE SAVE, UI_DeleteSave_Confirm): it is the multiplayer career that
     // goes, never the player's own save (the report: the button did nothing in a session, the call was blocked). With no
     // career held (progression_save=0, or none loaded) the call stays blocked: the player's own save is not deleted either.
@@ -92,8 +92,7 @@ private:
     int slot_ = 1;
 };
 
-// Where a career being loaded comes from. exists: HSMMP_Progression.sav is there; readable: its bytes could be read;
-// valid: they read as a career save (hsm_gvas.h CheckCareerSave).
+// ReadAll reports success for a missing file. A failed open also leaves exists false, so check the read result first.
 enum class CareerSource : uint8_t {
     File,           // the career on file
     Fresh,          // no career yet: a new one (the Tavern starts with character creation)
@@ -101,8 +100,8 @@ enum class CareerSource : uint8_t {
     Refuse,         // a file that could not be read: no career this time, so the next save cannot overwrite it
 };
 inline CareerSource CareerSourceFor(bool exists, bool readable, bool valid) {
-    if (!exists) return CareerSource::Fresh;
     if (!readable) return CareerSource::Refuse;
+    if (!exists) return CareerSource::Fresh;
     return valid ? CareerSource::File : CareerSource::FreshSetAside;
 }
 

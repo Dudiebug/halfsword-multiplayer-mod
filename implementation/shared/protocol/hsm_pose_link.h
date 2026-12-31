@@ -16,9 +16,11 @@
 #include "hsm_protocol.h"
 #include "sync/hsm_pose_delta.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -34,23 +36,35 @@ struct PoseAckMsg {
     std::vector<Entry> entries;
 };
 inline std::vector<uint8_t> Encode(const PoseAckMsg& m) {
-    Writer w; w.header(MsgType::PoseAck);
-    const size_t n = m.entries.size() < kPoseAckMax ? m.entries.size() : kPoseAckMax;
+    const size_t n = std::min(m.entries.size(), kPoseAckMax);
+    Writer w; w.buf.reserve(5 + 6 * n); w.header(MsgType::PoseAck);
     w.u8(uint8_t(n));
     for (size_t i = 0; i < n; ++i) { w.u8(m.entries[i].entity); w.u8(m.entries[i].epoch); w.u32(m.entries[i].ts); }
-    return w.buf;
+    return std::move(w.buf);
 }
 inline bool Decode(const uint8_t* d, size_t n, PoseAckMsg& m) {
     Reader r(d, n); MsgType t; if (!r.header(t) || t != MsgType::PoseAck) return false;
     const size_t count = r.u8();
     if (!r.ok() || count == 0 || count > kPoseAckMax) return false;
     m.entries.clear();
+    m.entries.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         PoseAckMsg::Entry e; e.entity = r.u8(); e.epoch = r.u8(); e.ts = r.u32();
         if (e.entity == 0 || e.entity > kMaxWillies) return false;
         m.entries.push_back(e);
     }
     return r.done();
+}
+
+// After envelope and sender checks. The host can relay the next owner's identity burst
+// before the reliable lease arrives. Keep just that identity separately. Acknowledging
+// those frames early lets one delayed old pose evict a baseline we promised to keep.
+// A mesh sender only has authority for the installed epoch and gets no pending book.
+inline bool AdmitPoseEpoch(const uint8_t* d, const PoseMsg& m, uint8_t current, sync::PoseFrame& scratch,
+                           PoseIdentityBook* pending) {
+    if (m.epoch == current) return true;
+    if (pending && sync::EpochNewer(m.epoch, current)) pending->Prime(d, m, scratch);
+    return false;
 }
 
 class PoseDeltaLink {
@@ -74,11 +88,13 @@ public:
         if (!DecodePoseEnvelope(msg.data(), msg.size(), m)) return false;
         const uint8_t* payload = msg.data() + kPoseMsgHeaderBytes;
         const size_t len = PosePayloadLen(msg.data());
-        if (!sync::ParsePoseKey(payload, len, cur_)) return false;
+        // A relay already parsed the delta it just rebuilt. Reuse only an
+        // exact match, including the whole header and stream timestamp.
+        if (rxDelta_ && len == rxKey_.size() && std::equal(rxKey_.begin(), rxKey_.end(), payload)) cur_ = rxFields_;
+        else if (!sync::ParsePoseKey(payload, len, cur_)) return false;
         entity_ = m.entity; epoch_ = m.epoch;
-        key_.assign(payload, payload + len);
-        msg_.assign(msg.begin(), msg.end());   // a copy: the caller's buffer may be gone by For()
-        if (sync::PoseKeyRing* ring = book_.For(entity_, epoch_)) ring->Push(cur_.Ts(), key_);
+        msg_ = msg;   // a copy: the caller's buffer may be gone by For()
+        if (sync::PoseKeyRing* ring = book_.For(entity_, epoch_)) ring->Push(cur_.Ts(), {msg_.data() + kPoseMsgHeaderBytes, len});
         cached_ = 0;
         prepared_ = true;
         return true;
@@ -97,7 +113,8 @@ public:
         // Receivers that acknowledged the same frame get the same message: coded once per prepared frame and baseline.
         for (size_t i = 0; ackTs && i < cached_; ++i)
             if (cache_[i].ackTs == ackTs) return Count(cache_[i].delta ? &cache_[i].msg : nullptr);
-        if (!ackTs || !sync::PosePayloadFor(book_.Find(entity_, epoch_), cur_, key_, ackTs, payload_)) {
+        const std::span<const uint8_t> key(msg_.data() + kPoseMsgHeaderBytes, PosePayloadLen(msg_.data()));
+        if (!ackTs || !sync::PosePayloadFor(book_.Find(entity_, epoch_), cur_, key, ackTs, payload_)) {
             if (ackTs && cached_ < cache_.size()) { cache_[cached_].ackTs = ackTs; cache_[cached_].delta = false; ++cached_; }
             return Count(nullptr);
         }
@@ -107,10 +124,20 @@ public:
         return Count(&c.msg);
     }
     void OnAck(uint32_t peer, const PoseAckMsg& a, double nowMs) {
+        OnAck(peer, a, nowMs, [](const PoseAckMsg::Entry&) {});
+    }
+    template<class First>
+    void OnAck(uint32_t peer, const PoseAckMsg& a, double nowMs, First first) {
         ++stats_.acksIn;
         auto& row = acks_[peer];
         for (const PoseAckMsg::Entry& e : a.entries) {
             Ack& x = row[e.entity];
+            if (!x.used || x.epoch != e.epoch || nowMs - x.atMs > kPoseAckValidMs) {
+                // Asking for a key or naming a frame we lack cannot confirm the first pose of this stream.
+                const auto* ring = e.ts ? book_.Find(e.entity, e.epoch) : nullptr;
+                if (!ring || !ring->Find(e.ts)) { x = {}; continue; }
+                first(e);
+            }
             x.used = true; x.epoch = e.epoch; x.ts = e.ts; x.atMs = nowMs;
         }
     }
@@ -120,15 +147,23 @@ public:
     // with its key frame payload. Missing: a delta against a frame this machine does not hold; the next PoseAck to that peer
     // asks for a key frame. The caller drops anything but Key and Delta.
     In Receive(uint32_t peer, const uint8_t* d, size_t n, double nowMs, std::vector<uint8_t>& keyMsg) {
-        PoseMsg m;
-        if (!DecodePoseEnvelope(d, n, m)) { ++stats_.badIn; return In::Bad; }
+        PoseMsg m; VitalsMsg v;
+        return ReceiveIf(peer, d, n, nowMs, keyMsg, m, v, [](const PoseMsg&) { return true; });
+    }
+    // Reject unauthorized senders before touching the stream or its acknowledgement state.
+    template<class Allow>
+    In ReceiveIf(uint32_t peer, const uint8_t* d, size_t n, double nowMs, std::vector<uint8_t>& keyMsg,
+                 PoseMsg& m, VitalsMsg& v, Allow allow) {
+        if (!DecodePoseEnvelope(d, n, m, &v)) { ++stats_.badIn; return In::Bad; }
+        if (!allow(m)) return In::Bad;
         const uint8_t* payload = d + kPoseMsgHeaderBytes;
         const size_t len = PosePayloadLen(d);
         sync::PoseKeyRing* ring = book_.For(m.entity, m.epoch);
         Heard scratch;   // peer 0 (a detour: key frames only): acknowledged to nobody
         Heard& h = peer ? heard_[peer][m.entity] : scratch;
         h.used = true; h.epoch = m.epoch; h.atMs = nowMs;
-        const sync::PoseRebuild r = sync::PoseKeyOf(payload, len, ring, rxKey_);
+        const sync::PoseRebuild r = sync::PoseKeyOf(payload, len, ring, rxKey_, rxFields_);
+        rxDelta_ = r == sync::PoseRebuild::Delta;
         if (r == sync::PoseRebuild::Missing) { ++stats_.missingIn; h.needKey = true; return In::Missing; }
         if (r == sync::PoseRebuild::Bad) { ++stats_.badIn; return In::Bad; }
         if (r == sync::PoseRebuild::Delta) { ++stats_.deltaIn; Rewrap(d, n, rxKey_, keyMsg); }
@@ -159,8 +194,17 @@ public:
         }
     }
 
+    // A replacement body can reuse both the slot and the lease epoch.
+    // Its owner may start at a timestamp the old body already sent.
+    void ForgetEntity(uint8_t entity) {
+        if (!entity || entity > kMaxWillies) return;
+        book_.Forget(entity);
+        for (auto& peer : acks_) peer.second[entity] = {};
+        for (auto& peer : heard_) peer.second[entity] = {};
+        if (entity_ == entity) prepared_ = false;
+    }
     void ForgetPeer(uint32_t peer) { acks_.erase(peer); heard_.erase(peer); }
-    void Clear() { book_.Clear(); acks_.clear(); heard_.clear(); prepared_ = false; lastAckMs_ = -1e18; }
+    void Clear() { book_.Clear(); acks_.clear(); heard_.clear(); prepared_ = rxDelta_ = false; lastAckMs_ = -1e18; }
     const Stats& GetStats() const { return stats_; }
     void ResetStats() { stats_ = Stats{}; }
 
@@ -191,10 +235,10 @@ private:
     sync::PoseKeyBook<kMaxWillies + 1> book_;
     std::unordered_map<uint32_t, std::array<Ack, kMaxWillies + 1>> acks_;      // by peer: what it acknowledged of each fighter
     std::unordered_map<uint32_t, std::array<Heard, kMaxWillies + 1>> heard_;   // by peer: the fighters it sends me
-    bool sendDeltas_ = true, prepared_ = false;
+    bool sendDeltas_ = true, prepared_ = false, rxDelta_ = false;
     uint8_t entity_ = 0, epoch_ = 0;
-    sync::PoseKeyFields cur_;
-    std::vector<uint8_t> key_, payload_, empty_, rxKey_;
+    sync::PoseKeyFields cur_, rxFields_;
+    std::vector<uint8_t> payload_, empty_, rxKey_;
     std::vector<uint8_t> msg_;
     double lastAckMs_ = -1e18;
     Stats stats_;

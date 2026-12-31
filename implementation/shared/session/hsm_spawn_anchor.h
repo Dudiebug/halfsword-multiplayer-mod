@@ -95,4 +95,12 @@ private:
 // Only a measured stock pawn gives a stand height; a PlayerStart's, a spawner's or a traced floor's is not a Willie's.
 inline double StandOffsetFor(AnchorKind kind, double raw) { return kind == AnchorKind::StockPawn ? SaneStandOffset(raw) : kStandDefaultCm; }
 
+// The destination can have a floor while the host has none. Use a standing height now and
+// try to measure the host again on the next spawn. Only a successful reading lasts the level.
+template <class Measure>
+double SpawnStandHeight(std::optional<double>& cached, Measure measure) {
+    if (!cached) cached = measure();
+    return cached.value_or(kStandDefaultCm);
+}
+
 }  // namespace hsm

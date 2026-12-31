@@ -25,6 +25,11 @@ inline constexpr uint16_t kDamageStock = 0xFFFF;
 inline constexpr uint16_t kDamageMaxPct = 1000;   // the most Sanitize lets through, and the most a host can type in
 inline constexpr int kDamageSliderMaxPct = 200;   // the lobby slider's end (0.8.0-pre26); a typed value can go past it
 
+// Steam rows were clamped to uint16_t before Sanitize. Preserve the stock sentinel before limiting typed rates.
+inline constexpr uint16_t SanitizeDamagePct(int raw) {
+    return raw >= kDamageStock ? kDamageStock : uint16_t(std::clamp(raw, 0, int(kDamageMaxPct)));
+}
+
 // The vanilla damage slider (UI_GameSettings' Slider_DamagePlayer), in percent. The defaults hold until the slider's
 // template has been read (DamageRangeFrom).
 struct DamageRange {

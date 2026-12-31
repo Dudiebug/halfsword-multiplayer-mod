@@ -91,6 +91,10 @@ static void TestStockSides() {
     CHECK(CoopFoesDown({{S::FreeForAll, true}, {S::FreeForAll, true}, {S::FreeForAll, true}}));
     CHECK(!CoopFoesDown({{S::FreeForAll, true}, {S::FreeForAll, false}}));
     CHECK(!CoopFoesDown({}));
+    const std::vector<CoopFighter> lastDown{{S::Ally, false}, {S::Foe, true}};
+    CHECK(!CoopFoesDown(lastDown, true));                       // the next opponent has yet to be confirmed
+    CHECK(CoopFoesDown(lastDown, false));                       // spawn failed or timed out
+    CHECK(!CoopFoesDown({{S::Foe, true}, {S::Foe, false}}, false));   // the new opponent arrived
 }
 
 // The reported Brawl with a weapon: a career Brawl starts everyone in pants, Blossfechten in its training gear.
@@ -189,6 +193,14 @@ static void TestOutAndResults() {
     CHECK(!l.Note(11, false));
     l.Forget(10); CHECK(!l.Out(10));
     l.Note(12, true); l.Clear(); CHECK(!l.Out(12));
+    // A confirmed defeat followed by an empty actor lookup stays out. A missing actor alone never wins.
+    CHECK(!l.Note(20, false));  // entry to Event Lose Match, before Give Up
+    CHECK(l.Note(20, true));    // the later Call Minus Enemy sees Give Up while the actor is valid
+    CHECK(CoopFoesDown({{StockSide::Foe, l.Note(20, false)}}));
+    CHECK(!CoopFoesDown({{StockSide::Foe, l.Out(20)}, {StockSide::Foe, l.Note(21, false)}}));
+    CHECK(!CoopFoesDown({{StockSide::Foe, l.Out(20)}}, true));
+    l.Forget(20);
+    CHECK(!CoopFoesDown({{StockSide::Foe, l.Out(20)}}));
     CHECK(CoopResultsMs(true, true) == kCoopClaimFallbackMs && CoopResultsMs(true, false) == kCoopResultsMs);
     CHECK(CoopResultsMs(false, true) == kCoopResultsMs && CoopResultsMs(false, false) == kCoopResultsMs);
 }
@@ -209,14 +221,16 @@ static void TestProgressionEliminations() {
 
 static void TestOnce() {
     ResultOnce once;
-    CHECK(once.Take(7));
-    CHECK(!once.Take(7));                               // the same fight again: not applied twice
-    CHECK(once.Take(8));
-    CHECK(!once.Take(8));
-    CHECK(once.Take(7));                                // another fight (a travel number is no order): taken
+    CHECK(once.Take(10, 7));
+    CHECK(!once.Take(10, 7));                               // the same fight again: not applied twice
+    CHECK(once.Take(10, 8));
+    CHECK(!once.Take(10, 8));
+    CHECK(once.Take(10, 7));                                // another fight (a travel number is no order): taken
+    CHECK(once.Take(11, 7));                            // a new lobby can reuse a travel number
+    CHECK(!once.Take(11, 7));                           // reconnect to that lobby
     ResultOnce fresh;
-    CHECK(fresh.Take(0));                               // fight 0 is a fight like any
-    CHECK(!fresh.Take(0));
+    CHECK(fresh.Take(0, 0));                               // fight 0 is a fight like any
+    CHECK(!fresh.Take(0, 0));
 }
 
 // The reported loss of a won fight: a Progression co-op match (one player, the event's opponent adopted as a bot) driven to

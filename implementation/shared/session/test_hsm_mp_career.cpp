@@ -75,9 +75,11 @@ static void TestAFailedLoadWaitsForTheNextVisit() {
     CHECK(!m.Loaded());
     CHECK(m.Travel(true, true) == CareerStep::None);    // the Tavern's fights would fail the same way
     CHECK(m.HubLoaded() == CareerStep::None);
-    CHECK(m.SessionOver() == CareerStep::None);          // nothing held, nothing to save over the file
     CHECK(m.Travel(false, true) == CareerStep::None);   // Progression left
     CHECK(m.Travel(true, true) == CareerStep::Load);    // the next visit tries again
+    m.Done(CareerStep::Load, false);
+    CHECK(m.SessionOver() == CareerStep::None);          // disconnect directly from the Tavern
+    CHECK(m.Travel(true, true) == CareerStep::Load);    // a new session can retry the same slot
 }
 
 // The report: the Tavern's DELETE SAVE did nothing in a session. It deletes the multiplayer career, and nothing saves it back.
@@ -96,7 +98,9 @@ static void TestDeleteSave() {
 }
 
 static void TestSources() {
-    CHECK(CareerSourceFor(false, false, false) == CareerSource::Fresh);
+    CHECK(CareerSourceFor(false, false, false) == CareerSource::Refuse);   // sharing violation before the file opens
+    CHECK(CareerSourceFor(false, false, true) == CareerSource::Refuse);
+    CHECK(CareerSourceFor(false, true, false) == CareerSource::Fresh);      // ERROR_FILE_NOT_FOUND
     CHECK(CareerSourceFor(false, true, true) == CareerSource::Fresh);
     CHECK(CareerSourceFor(true, true, true) == CareerSource::File);
     CHECK(CareerSourceFor(true, true, false) == CareerSource::FreshSetAside);

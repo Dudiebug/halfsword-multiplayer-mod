@@ -199,6 +199,7 @@ public:
         nbits_ -= bits;
         return true;
     }
+    bool Done() const { return pos_ == n_ && nbits_ < 8 && acc_ == 0; }   // only zero padding in the final byte
     bool GetI(unsigned bits, int32_t& out) {
         uint32_t v;
         if (!Get(bits, v)) return false;
@@ -388,12 +389,6 @@ inline bool GetV3(BitReader& r, double step, unsigned bits, V3& out) {
     out = V3{double(a) * step, double(b) * step, double(c) * step};
     return true;
 }
-// Quantise without writing (used to decide/measure an override before the mask is known).
-inline V3 QuantizeV3Preview(V3 v, double step, unsigned bits) {
-    return V3{double(QuantI(v.x, step, bits)) * step, double(QuantI(v.y, step, bits)) * step,
-              double(QuantI(v.z, step, bits)) * step};
-}
-
 // Sender skeleton scale from the frame's own bone positions: median of dist(bone, parent) /
 // |reference offset| over bones whose reference offset is long enough to be a stable ratio.
 // Robust to one dislocated or overridden joint. 1.0 if nothing usable is present.
@@ -497,6 +492,7 @@ static_assert((detail::kBitsMax + 7) / 8 <= detail::BitWriter::kCapBytes, "a pos
 // ---- weapon identity: sender policy and receiver cache ------------------------------------------
 
 constexpr unsigned kPoseIdentityRepeat = 3;        // frames after a change that carry it again
+constexpr unsigned kPoseIdentityOpening = 8;       // first poses of a lease, including epoch zero
 constexpr unsigned kPoseIdentityKeyEvery = 30;     // a frame in this many carries it unchanged
 constexpr double kPoseIdentityDriftUu = 0.5;       // base/tip (weapon space) moved this far from what was sent: sent again
 
@@ -508,19 +504,52 @@ struct PoseIdentitySender {
         uint64_t objectId = 0;
         V3 base, tip;                 // weapon space, as last sent
         unsigned repeat = 0, sinceKey = 0;
+        uint32_t lastIdentityMs = 0;
+        unsigned catchUp = 0;
+        bool helped = false;
     };
     std::array<Slot, kPoseWeapons> slot{};
+    int epoch = -1;
+    unsigned opening = 0;
+    uint32_t lastPoseMs = 0;
+    void Restart() { slot = {}; opening = kPoseIdentityOpening; lastPoseMs = 0; }
+    // An observer's first confirmed frame may be later than every identity in
+    // the lease burst. Help once per held weapon, without moving the regular refresh.
+    void FirstAck(uint8_t e, uint32_t ts) {
+        if (e != epoch) return;
+        for (auto& s : slot) if (s.sent && !s.helped && int32_t(ts - s.lastIdentityMs) > 0) {
+            s.catchUp = kPoseIdentityRepeat;
+            s.helped = true;
+        }
+    }
+    // A newly announced fighter can be hearing us only through the host. Its ACKs stop at the host.
+    void NewObserver() {
+        for (auto& s : slot) if (s.sent) s.catchUp = std::max(s.catchUp, kPoseIdentityRepeat);
+    }
+    // The receiver forgets both weapons at a lease change, even if the same pawn still holds them.
+    PoseIdentitySender* ForEpoch(uint8_t e) {
+        if (epoch != e) { Restart(); epoch = e; }
+        return this;
+    }
 };
 
 // The receiver's side, one per stream: the identity of each weapon slot in the last frame that carried one.
 struct PoseIdentityCache {
     struct Slot {
         bool known = false;
+        bool stamped = false;        // even an empty hand is an update
+        uint32_t changedAt = 0;
+        uint32_t heldAt = 0, droppedAt = 0;
         uint32_t classHash = 0;
         uint64_t objectId = 0;
         V3 base, tip;                 // weapon space
+        bool Covers(uint32_t ts) const {
+            if (known && int32_t(ts - heldAt) < 0) return false;
+            return known || (heldAt <= ts && ts < droppedAt);
+        }
     };
     std::array<Slot, kPoseWeapons> slot{};
+    uint32_t latestMs = 0;   // the playback clock includes quiet frames
 };
 
 // ---- encode / decode ------------------------------------------------------------------------
@@ -537,6 +566,11 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out, PoseId
     for (int wi = 0; wi < kPoseWeapons; ++wi) head[wi] = f.weapons[wi].present && f.weapons[wi].hasHead;
     // Which weapons carry their identity in this frame (the policy runs on the true weapon-space base/tip: the wire's are
     // rounded to 1/16 uu against the rebuilt weapon pose, far inside kPoseIdentityDriftUu).
+    if (ids) {
+        // The receiver also discards its identity cache on a sender clock restart.
+        if (double(f.tsMs) + kPlayRestartBackMs < ids->lastPoseMs) ids->Restart();
+        ids->lastPoseMs = f.tsMs;
+    }
     bool ident[kPoseWeapons];
     for (int wi = 0; wi < kPoseWeapons; ++wi) {
         const WeaponSample& wp = f.weapons[wi];
@@ -551,7 +585,7 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out, PoseId
                              Vec3Dist(st.base, lb) > kPoseIdentityDriftUu || Vec3Dist(st.tip, lt) > kPoseIdentityDriftUu;
         if (changed) {
             st.sent = true; st.classHash = wp.classHash; st.objectId = wp.objectId; st.base = lb; st.tip = lt;
-            st.repeat = kPoseIdentityRepeat; st.sinceKey = 0;
+            st.repeat = kPoseIdentityRepeat; st.sinceKey = 0; st.catchUp = 0; st.helped = false;
             ident[wi] = true;
         } else if (st.repeat > 0) {
             --st.repeat;
@@ -562,7 +596,11 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out, PoseId
         } else {
             ident[wi] = false;
         }
+        if (st.catchUp) { --st.catchUp; ident[wi] = true; }
+        if (ids->opening) ident[wi] = true;
+        if (ident[wi]) st.lastIdentityMs = f.tsMs;
     }
+    if (ids && ids->opening) --ids->opening;
     bool hasId[kPoseWeapons];
     for (int wi = 0; wi < kPoseWeapons; ++wi) hasId[wi] = f.weapons[wi].present && ident[wi] && f.weapons[wi].objectId != 0;
     const uint8_t flags = uint8_t((f.weapons[0].present ? 1 : 0) | (f.weapons[1].present ? 2 : 0) | (head[0] ? 4 : 0) |
@@ -587,9 +625,14 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out, PoseId
     recPos[0] = pelvisPos;
     recRot[0] = detail::PutQuat(w, SafeQ4(f.bones[0].rot), kRootQBits);
 
-    std::array<int, kPoseBones> ovrIdx{};
-    std::array<V3, kPoseBones> ovrVal{};
-    size_t nOvr = 0;
+    uint32_t mask = 0;
+    std::array<int32_t, 3 * detail::kNumChildBones> overrides;
+    size_t components = 0;
+    const auto storeOverride = [&](double value) {
+        const int32_t q = detail::QuantI(value, kOvrStep, kOvrBits);
+        overrides[components++] = q;
+        return double(q) * kOvrStep;
+    };
 
     for (int i = 1; i < kPoseBones; ++i) {
         const int par = kPoseParent[i];
@@ -603,10 +646,8 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out, PoseId
         const V3 reft = Vec3Scale(kPoseRefT[i], kRec);
         V3 t;
         if (Vec3Dist(need, reft) > kOverrideUu) {
-            t = detail::QuantizeV3Preview(need, kOvrStep, kOvrBits);
-            ovrIdx[nOvr] = i;
-            ovrVal[nOvr] = t;
-            ++nOvr;
+            mask |= 1u << (i - 1);
+            t = V3{storeOverride(need.x), storeOverride(need.y), storeOverride(need.z)};
         } else {
             t = reft;
         }
@@ -619,10 +660,8 @@ inline void EncodePoseInto(const PoseFrame& f, std::vector<uint8_t>& out, PoseId
         detail::PutVelMu(w, SafeV3(f.bones[i].angVelDeg), kVAngMax);
     }
 
-    uint32_t mask = 0;
-    for (size_t j = 0; j < nOvr; ++j) mask |= (1u << (ovrIdx[j] - 1));
     w.Put(mask, kPoseBones - 1);
-    for (size_t j = 0; j < nOvr; ++j) detail::PutV3(w, ovrVal[j], kOvrStep, kOvrBits);
+    for (size_t j = 0; j < components; ++j) w.PutI(overrides[j], kOvrBits);
 
     std::array<V3, kPoseWeapons> recWeaponPos{};
     for (int wi = 0; wi < kPoseWeapons; ++wi) {
@@ -703,8 +742,8 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out, PoseIde
     res.bones[0].pos = pelvisPos;
     if (!detail::GetQuat(r, kRootQBits, res.bones[0].rot)) return false;
 
-    std::array<Q4, kPoseBones> lq;
-    for (int i = 1; i < kPoseBones; ++i) if (!detail::GetQuat(r, kChildQBits, lq[i])) return false;
+    // Local rotations become world rotations in parent-first order below.
+    for (int i = 1; i < kPoseBones; ++i) if (!detail::GetQuat(r, kChildQBits, res.bones[i].rot)) return false;
 
     for (int i = 0; i < kPoseBones; ++i) {
         if (!kPoseHasBody[i] || !kPoseSendsVel[i]) continue;
@@ -714,20 +753,19 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out, PoseIde
 
     uint32_t mask;
     if (!r.Get(kPoseBones - 1, mask)) return false;
-    std::array<V3, kPoseBones> t;
     for (int i = 1; i < kPoseBones; ++i) {
+        V3 t;
         if (mask & (1u << (i - 1))) {
-            if (!detail::GetV3(r, kOvrStep, kOvrBits, t[i])) return false;
+            if (!detail::GetV3(r, kOvrStep, kOvrBits, t)) return false;
         } else {
-            t[i] = Vec3Scale(kPoseRefT[i], k);
+            t = Vec3Scale(kPoseRefT[i], k);
         }
-    }
-    for (int i = 1; i < kPoseBones; ++i) {
         const BoneSample& par = res.bones[kPoseParent[i]];
-        res.bones[i].rot = QuatNormalize(QuatMul(par.rot, lq[i]));
-        res.bones[i].pos = Vec3Add(par.pos, QuatRotateVec(par.rot, t[i]));
+        res.bones[i].rot = QuatNormalize(QuatMul(par.rot, res.bones[i].rot));
+        res.bones[i].pos = Vec3Add(par.pos, QuatRotateVec(par.rot, t));
     }
 
+    const bool restart = cache && double(tsMs) + kPlayRestartBackMs < cache->latestMs;
     bool ident[kPoseWeapons] = {false, false};
     std::array<PoseIdentityCache::Slot, kPoseWeapons> seen{};   // the identity this frame carried
     for (int wi = 0; wi < kPoseWeapons; ++wi) {
@@ -748,7 +786,10 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out, PoseIde
             }
             if (!ident[wi] && hasId[wi]) return false;   // an object id belongs to a frame that carries the identity
             if (ident[wi]) { seen[size_t(wi)].known = true; seen[size_t(wi)].classHash = classHash; seen[size_t(wi)].base = base; seen[size_t(wi)].tip = tip; }
-            else if (cache && cache->slot[size_t(wi)].known) { base = cache->slot[size_t(wi)].base; tip = cache->slot[size_t(wi)].tip; classHash = cache->slot[size_t(wi)].classHash; }
+            else if (cache && !restart && cache->slot[size_t(wi)].Covers(tsMs)) {
+                const auto& slot = cache->slot[size_t(wi)];
+                base = slot.base; tip = slot.tip; classHash = slot.classHash; ws.objectId = slot.objectId;
+            }
             ws.present = true;
             ws.hand = uint8_t(handBit);
             ws.classHash = classHash;
@@ -783,11 +824,35 @@ inline bool DecodePose(const uint8_t* data, size_t size, PoseFrame& out, PoseIde
     }
 
     if (cache) {
+        if (restart) *cache = {};
+        cache->latestMs = std::max(tsMs, cache->latestMs);
         for (int wi = 0; wi < kPoseWeapons; ++wi) {
             PoseIdentityCache::Slot& slot = cache->slot[size_t(wi)];
-            if (!present[wi]) slot = PoseIdentityCache::Slot{};
-            else if (ident[wi]) slot = seen[size_t(wi)];
-            else if (slot.known) res.weapons[wi].objectId = slot.objectId;
+            if (!present[wi] || ident[wi]) {
+                // An out-of-order frame keeps its own weapon, but a delayed drop
+                // or pickup must not overwrite a newer one. A quiet pose can
+                // arrive before its identity, so only date explicit updates.
+                const int32_t age = int32_t(slot.changedAt - tsMs);
+                auto& next = seen[size_t(wi)];
+                const bool same = ident[wi] && slot.classHash == next.classHash && slot.objectId == next.objectId;
+                if (slot.stamped && age > 0) {
+                    // A late swap or drop disproves continuity between two matching keys.
+                    if (!same && slot.Covers(tsMs)) slot.heldAt = slot.changedAt;
+                    continue;
+                }
+                if (ident[wi]) {
+                    next.heldAt = slot.known && same ? slot.heldAt : tsMs;
+                    slot = next;
+                } else if (slot.known) {
+                    // After a drop keep only the last confirmed interval. Later empty
+                    // samples must not extend it or revive an earlier hold.
+                    slot.heldAt = slot.changedAt;
+                    slot.droppedAt = tsMs;
+                    slot.known = false;
+                }
+                slot.stamped = true;
+                slot.changedAt = tsMs;
+            }
         }
     }
     out = res;

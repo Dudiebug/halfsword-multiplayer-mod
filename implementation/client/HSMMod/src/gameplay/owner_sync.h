@@ -16,6 +16,7 @@
 #include "sync/hsm_slowsend.h"
 #include "sync/hsm_standin.h"
 #include "sync/hsm_track.h"
+#include "util/hsm_object_ident.h"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,19 @@
 namespace hsm::game {
 
 double SteadyNowMs();
+
+// A logical hand-off can precede native control of the fighter. A queued event belongs to this exact body and lease.
+struct ReplayBody {
+    ue::UObject* actor = nullptr;
+    util::ObjectIdent id;
+    uint8_t life = 0, epoch = 0;
+    double untilMs = 0;
+    void ExpireFrom(double arrivalMs, int64_t ageMs) {
+        untilMs = arrivalMs + combat::kClaimMaxAgeMs - double(std::max<int64_t>(0, ageMs));
+    }
+    using State = combat::ReplayState;
+    using Check = std::function<State(uint8_t, ReplayBody&, double)>;
+};
 
 // The fighters this machine owns: pose at 60 Hz (bots 30 Hz) and vitals at 15 Hz, both unreliable. One clock for
 // every pose and every hit claim this machine makes, so a receiver can relate a claim to the poses it has seen.
@@ -44,6 +58,12 @@ public:
     bool PelvisOf(uint8_t entity, sync::V3& out) const;   // as of the latest read (the snap clearance)
     // The hand-off epoch each Pose and Vitals carries for its entity (sync/hsm_handoff.h); 0 when unset.
     void SetEpochOf(std::function<uint8_t(uint8_t)> epochOf) { epochOf_ = std::move(epochOf); }
+    void FirstPoseAck(uint8_t entity, uint8_t epoch, uint32_t ts) {
+        if (entity < owned_.size() && owned_[entity]) owned_[entity]->ids.FirstAck(epoch, ts);
+    }
+    void NewObserver() {
+        for (const auto& o : owned_) if (o) o->ids.NewObserver();
+    }
     uint64_t PosesSent() const { return posesSent_; }
     // Rev 42 (claim check): an owned fighter's own recent bones on this stream clock, nullptr when not owned or not read.
     const combat::SelfPoseHistory* SelfHistory(uint8_t entity) const;
@@ -60,6 +80,7 @@ private:
         sync::DivergeWatch diverge;        // #3906/#3907: the body's own bones out of the world
         combat::MortalCutWatch mortal;     // cut in half and still alive
         uint32_t severed = 0;              // the parts off, as its last vitals had them
+        PoseMsg pose;                    // EncodePoseInto reuses this fighter's payload buffer
         sync::PoseIdentitySender ids;      // rev 57: what this stream's weapon identities last sent
     };
     static void NoteVitals(Adapter& adapter, uint8_t entity, ue::UObject* willie, Owned& o, const VitalsMsg& v, double nowMs);
@@ -76,6 +97,7 @@ private:
 class StandIns {
 public:
     void OnPose(const PoseMsg& m, const sync::PoseFrame& frame, double nowMs);
+    bool OnPoseVitals(const PoseMsg& m, uint32_t tsMs, const VitalsMsg& v);
     void OnVitals(const VitalsMsg& v);
     // The session spawned willie as entity's stand-in. replica: an exact replica of the host's stream, whatever
     // SetReplica says (hand-off: this client's own fighter while the host simulates it).
@@ -98,10 +120,11 @@ public:
     // that hand is empty. False before any pose, or when the hand holds a weapon of unknown class (prop_sync.cpp).
     bool PoseHand(uint8_t entity, int hand, uint32_t& classHash) const;
     // The same hand in more detail (prop_sync's hand matching, sync/hsm_handmatch.h): its class as the pose carries it
-    // (0 empty, 1 unknown class), the class it showed before that (0 when none), the local time that class first showed,
-    // and the weapon's root in the newest pose and when that class first showed (both unset for an empty hand). False
+    // (0 empty, 1 unknown class), the class it showed before that (0 when none), the local time that weapon first showed,
+    // and the weapon's root in the newest pose and when that weapon first showed (both unset for an empty hand). False
     // before any pose.
     struct PoseHandView {
+        uint32_t sampleMs = 0;
         uint32_t classHash = 0, prevClassHash = 0;
         double sinceMs = 0;
         sync::V3 pos{}, firstPos{};
@@ -159,9 +182,9 @@ private:
         bool haveVitals = false, vitalsFresh = false;   // fresh: not yet applied to the stand-in
         std::array<uint32_t, sync::kPoseWeapons> handClass{};   // newest pose's weapon class per hand (0 = empty, 1 = unknown)
         std::array<uint32_t, sync::kPoseWeapons> handPrevClass{};   // the class each hand showed before that
-        std::array<double, sync::kPoseWeapons> handSinceMs{};   // local time each hand's class last changed
+        std::array<double, sync::kPoseWeapons> handSinceMs{};   // local time each hand's weapon last changed
         std::array<uint64_t, sync::kPoseWeapons> handObjId{};   // rev 52: the newest pose's weapon object id per hand, 0 none
-        std::array<sync::V3, sync::kPoseWeapons> handPos{}, handFirstPos{};   // its weapon's root: newest, and as the class first showed
+        std::array<sync::V3, sync::kPoseWeapons> handPos{}, handFirstPos{};   // its weapon's root: newest, and when the weapon first showed
         uint32_t handTs = 0;
         bool haveHands = false;
         uint64_t poses = 0, rejected = 0;

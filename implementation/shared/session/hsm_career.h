@@ -78,7 +78,8 @@ inline int8_t HitTeamOf(StockSide s) { return s == StockSide::FreeForAll ? kNoTe
 // A co-op fight is won once every opponent is out. Allies need not fall: the stock Enemy Count leaves them out
 // (BP_SpawnerPoint_Willies.cpp:160). With no opponent adopted yet nothing is won (a mercenary seen before the foes).
 struct CoopFighter { StockSide side = StockSide::Foe; bool out = false; };
-inline bool CoopFoesDown(const std::vector<CoopFighter>& fighters) {
+inline bool CoopFoesDown(const std::vector<CoopFighter>& fighters, bool awaitingFoes = false) {
+    if (awaitingFoes) return false;   // the spawner can finish before the next stock scan adopts the new opponent
     bool any = false;
     for (const CoopFighter& f : fighters) {
         if (f.side == StockSide::Ally) continue;
@@ -233,12 +234,13 @@ inline bool Decode(const uint8_t* d, size_t n, ProgResultMsg& m) {
 // A client takes each fight's result once: the host may send it again (a resend, a host migration).
 class ResultOnce {
 public:
-    bool Take(uint32_t fight) {
-        if (seen_ && fight == last_) return false;
-        seen_ = true; last_ = fight;
+    bool Take(uint64_t lobby, uint32_t fight) {
+        if (seen_ && lobby == lobby_ && fight == last_) return false;
+        seen_ = true; lobby_ = lobby; last_ = fight;
         return true;
     }
 private:
+    uint64_t lobby_ = 0;
     uint32_t last_ = 0;
     bool seen_ = false;
 };

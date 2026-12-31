@@ -650,6 +650,159 @@ static void TestIdentityChangeHealsAndRepeats() {
     CHECK(DecodePose(buf.data(), buf.size(), d, &rx) && Vec3Dist(d.weapons[0].tip, bent.weapons[0].tip) <= 0.3);
 }
 
+// An older key or drop can arrive after a newer pickup. Decode the old pose
+// faithfully without letting it change what subsequent quiet poses inherit.
+static void TestReorderedIdentity() {
+    std::mt19937 rng(19);
+    PoseFrame old = IdentFrame(rng, 3000, 2);
+    PoseFrame empty = old;
+    empty.tsMs += 17;
+    empty.weapons = {};
+    PoseFrame held = old;
+    held.tsMs += 34;
+    held.weapons[0].objectId += 31;
+    held.weapons[0].classHash ^= 0x1234;
+    held.weapons[0].tip.z += 50;
+    PoseIdentitySender sender;
+    std::vector<uint8_t> quiet;
+    for (unsigned k = 0; k < 2 + kPoseIdentityRepeat; ++k) {
+        held.tsMs += 17;
+        EncodePoseInto(held, quiet, &sender);
+    }
+    CHECK(quiet.size() + 48 == EncodePose(held).size());
+    PoseIdentityCache cache;
+    PoseFrame d;
+    auto receive = [&](const auto& b) { CHECK(DecodePose(b.data(), b.size(), d, &cache)); };
+    --held.tsMs;
+    receive(EncodePose(held));
+    receive(EncodePose(old));
+    CHECK(SameIdentity(old.weapons[0], d.weapons[0]));
+    receive(quiet);
+    CHECK(SameIdentity(held.weapons[0], d.weapons[0]));
+    receive(EncodePose(empty));
+    receive(quiet);
+    for (int i = 0; i < 2; ++i) CHECK(SameIdentity(held.weapons[i], d.weapons[i]));
+    empty.tsMs = held.tsMs + 30;
+    receive(EncodePose(empty));
+    receive(EncodePose(held));
+    CHECK(!cache.slot[0].known && !cache.slot[1].known);
+    // The renderer still needs the pose just before the drop. Later empty
+    // samples cannot extend the interval or give a new pickup the old ID.
+    receive(quiet);
+    for (int i = 0; i < 2; ++i) CHECK(SameIdentity(held.weapons[i], d.weapons[i]));
+    const uint32_t droppedAt = empty.tsMs;
+    empty.tsMs += 30;
+    receive(EncodePose(empty));
+    for (const uint32_t when : {held.tsMs - 1, droppedAt, droppedAt + 1, empty.tsMs + 1}) {
+        PoseFrame sample = held;
+        sample.tsMs = when;
+        std::vector<uint8_t> noKey;
+        EncodePoseInto(sample, noKey, &sender);
+        receive(noKey);
+        CHECK(!d.weapons[0].classHash && !d.weapons[0].objectId && !cache.slot[0].known);
+    }
+    // A real sender clock restart still establishes its identity immediately.
+    old.tsMs = 5;
+    receive(EncodePose(old));
+    CHECK(cache.slot[0].objectId == old.weapons[0].objectId);
+    // The stream clock can restart more than two seconds behind the last
+    // quiet frame but less than two seconds behind the last identity.
+    cache = {};
+    old.tsMs = 1900;
+    receive(EncodePose(old));
+    PoseIdentitySender oldSender;
+    for (unsigned i = 0; i < 2 + kPoseIdentityRepeat; ++i) {
+        old.tsMs = 2000 + i * 50;
+        EncodePoseInto(old, quiet, &oldSender);
+    }
+    receive(quiet);
+    PoseIdentitySender newSender;
+    for (unsigned i = 0; i < 2 + kPoseIdentityRepeat; ++i) {
+        held.tsMs = 5 + i * 17;
+        EncodePoseInto(held, quiet, &newSender);
+        receive(quiet);
+    }
+    CHECK(SameIdentity(held.weapons[0], d.weapons[0]));
+    // A quiet frame arriving first must not suppress an earlier identity.
+    cache = {};
+    receive(quiet);
+    receive(EncodePose(held));
+    receive(quiet);
+    CHECK(SameIdentity(held.weapons[0], d.weapons[0]));
+}
+
+static void TestQuietPoseBeforePickup() {
+    std::mt19937 rng(27);
+    for (bool tracked : {false, true}) {
+        PoseFrame f = IdentFrame(rng, 1000, 2);
+        if (!tracked) f.weapons[0].objectId = 0;
+        PoseIdentitySender sender;
+        PoseIdentityCache cache;
+        PoseFrame d;
+        auto receive = [&](const auto& b) { CHECK(DecodePose(b.data(), b.size(), d, &cache)); };
+        auto quiet = [&] {
+            std::vector<uint8_t> b;
+            for (unsigned i = 0; i < 2 + kPoseIdentityRepeat; ++i) {
+                f.tsMs += 17;
+                EncodePoseInto(f, b, &sender);
+            }
+            CHECK(b.size() + (tracked ? 48 : 40) == EncodePose(f).size());
+            return b;
+        };
+        receive(EncodePose(f));
+        const auto delayed = quiet();
+        f.tsMs += 17;
+        if (tracked) ++f.weapons[0].objectId;   // another weapon of the same class
+        else f.weapons[0].classHash ^= 1;
+        f.weapons[0].tip.z += 50;
+        receive(EncodePose(f));                 // pickup on the right, refresh on the left
+        receive(delayed);
+        const auto& w = d.weapons[0];
+        CHECK(w.present && !w.objectId && !w.classHash && Vec3Dist(w.tip, w.pos) == 0.0);
+        CHECK(SameIdentity(f.weapons[1], d.weapons[1]));
+        receive(quiet());
+        CHECK(SameIdentity(f.weapons[0], d.weapons[0]));
+    }
+}
+
+// A, then B, then A again. A late B key or empty hand disproves an uninterrupted hold.
+static void TestInterruptedHold() {
+    std::mt19937 rng(83);
+    PoseFrame a = IdentFrame(rng, 1000, 1), b = a, empty = a;
+    b.tsMs = 1100;
+    ++b.weapons[0].objectId;
+    empty.tsMs = 1120;
+    empty.weapons = {};
+    PoseIdentitySender sender;
+    std::vector<uint8_t> quietB;
+    auto sample = b;
+    for (unsigned i = 0; i < 2 + kPoseIdentityRepeat; ++i) {
+        sample.tsMs += 17;
+        EncodePoseInto(sample, quietB, &sender);
+    }
+    CHECK(sample.tsMs < 1202 && quietB.size() + 24 == EncodePose(sample).size());
+    for (int earlier = 0; earlier < 3; ++earlier) {
+        PoseIdentityCache cache;
+        PoseFrame d;
+        auto receive = [&](const auto& bytes) { CHECK(DecodePose(bytes.data(), bytes.size(), d, &cache)); };
+        receive(EncodePose(a));
+        auto refresh = a;
+        refresh.tsMs = 1202;
+        receive(EncodePose(refresh));
+        if (earlier != 0) {
+            receive(EncodePose(earlier == 1 ? empty : b));
+            receive(quietB);
+            CHECK(!d.weapons[0].objectId && !d.weapons[0].classHash);
+            CHECK(cache.slot[0].known && cache.slot[0].objectId == a.weapons[0].objectId);
+        }
+        auto drop = empty;
+        drop.tsMs = 1220;
+        receive(EncodePose(drop));
+        receive(quietB);
+        CHECK(!d.weapons[0].objectId && !d.weapons[0].classHash);
+    }
+}
+
 static void TestIdentityLateJoinAndNoCache() {
     std::mt19937 rng(0x1F);
     const PoseFrame proto = IdentFrame(rng, 0, 2);
@@ -1008,6 +1161,11 @@ static void TestMuEncodeMatchesFormula() {
 
 int main() {
     TestQuantIMatchesFormula();
+    // The old override writer requantized each reconstructed component before sending it.
+    constexpr int limit = (1 << (kOvrBits - 1)) - 1;
+    for (int q = -limit; q <= limit; ++q)
+        CHECK(detail::QuantI(double(q) * kOvrStep, kOvrStep, kOvrBits) == q);
+    for (int i = 1; i < kPoseBones; ++i) CHECK(kPoseParent[i] < i);
     TestMuEncodeMatchesFormula();
     TestMuDecodePreservesEveryCode();
     TestPropertyRoundTrip();
@@ -1027,6 +1185,9 @@ int main() {
     TestBladeFarFromOrigin();
     TestIdentityOnChangeAndKeyframe();
     TestIdentityChangeHealsAndRepeats();
+    TestReorderedIdentity();
+    TestQuietPoseBeforePickup();
+    TestInterruptedHold();
     TestIdentityLateJoinAndNoCache();
     TestVersionOneFrameRefused();
     TestHeaderGrewByExactlyTwoBytes();

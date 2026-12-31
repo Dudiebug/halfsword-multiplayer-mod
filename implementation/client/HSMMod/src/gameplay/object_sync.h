@@ -16,6 +16,7 @@
 #include "gameplay/adapter.h"
 #include "gameplay/owner_sync.h"
 #include "gameplay/shatter_sync.h"
+#include "gameplay/standin_slots.h"
 #include "gameplay/weapon_hands.h"
 #include "session/hsm_lease.h"
 #include "session/hsm_level_weapons.h"
@@ -107,7 +108,8 @@ public:
     void Tick(double nowMs, const std::vector<std::pair<uint8_t, ue::UObject*>>& owned);
     // A hit event between two actors (the session's hit hook): a fighter simulated here, or a weapon one holds,
     // touching a known prop. Cheap when neither actor is a prop.
-    void NoteContact(ue::UObject* a, ue::UObject* b);
+    enum class HitKind : uint8_t { Other, Willie, Weapon };
+    void NoteContact(ue::UObject* a, ue::UObject* b, HitKind kindA, HitKind kindB);
 
     // Host: a BodyState from the machine in fromSlot. True when it came from the object's granted streamer and is newer:
     // relay it (RelayTargets). Client: a relayed BodyState; the return value is unused.
@@ -354,6 +356,7 @@ private:
     void MatchHand(uint8_t entity, ue::UObject* standIn, int hand, std::array<ue::UObject*, 2>& cur, double nowMs);
     void SelfDropped(uint8_t entity, ue::UObject* standIn, int hand, StandInHand& sh, std::array<ue::UObject*, 2>& cur, double nowMs);
     bool Attach(uint8_t entity, ue::UObject* standIn, int hand, const StandIns::PoseHandView& pose, double nowMs);
+    bool TakeLoose(uint8_t entity, ue::UObject* standIn, int hand, ue::UObject* weapon);
     bool TakeIntoHand(ue::UObject* standIn, int hand, ue::UObject* weapon);
     bool SwapToNamed(uint8_t entity, ue::UObject* standIn, int hand, StandInHand& sh, const StandIns::PoseHandView& pose, bool havePose, double nowMs);
     bool SpawnIntoHand(uint8_t entity, ue::UObject* standIn, int hand, uint32_t classHash);   // no copy here: one of that class
@@ -424,13 +427,14 @@ private:
     bool HandTornOff(ue::UObject* standIn, int hand);                // "Hand R/L Torn Off": the game attaches no weapon to it
     RootCalls* CallsFor(ue::UObject* root);
     // 0 the weapon's holder (the last of its "Parent Actors", Adapter::WeaponHolder), 1 "Weapon R", 2 "Weapon L"
-    ue::UObject* ObjectField(ue::UObject* o, int which);
+    // A live sheath prevents cleanup and remote movement, but cannot claim a prop or credit a hit.
+    ue::UObject* ObjectField(ue::UObject* o, int which, bool includeSheath = true);
     bool InUse(uint64_t propId, double nowMs) const;
     // Map reset (map_reset_sync.cpp).
     void RecordStart(Prop& p);                                       // a level prop: read each body's transform once
-    void StepReset(double nowMs);                                    // a few queued items a frame
+    void StepReset(double nowMs, SheathOwners* outsideTick = nullptr);                                    // a few queued items a frame
     void ResetProp(uint64_t id, Prop& p, ResetAction action, double nowMs);
-    void ResetWeapon(size_t i, ResetAction action, double nowMs);
+    void ResetWeapon(size_t i, ResetAction action, double nowMs, SheathOwners* outsideTick);
     // The level's loose weapons from the host (level_weapons_sync.cpp). LevelWeaponsBaseline: from MarkBaseline. StepLevelWeapons:
     // from Tick; the host saves a few passports a frame and sends the list, a client purges its own and spawns the host's.
     void LevelWeaponsBaseline();
@@ -460,6 +464,7 @@ private:
     std::unordered_map<uint64_t, double> freeSince_;                 // when each lease went FREE here (its first FREE Grant)
     double idleCheckMs_ = 0;                                         // DespawnIdle: the next check
     bool idleDespawn_ = false;                                       // the bot formats (match/hsm_match.h DropClearFor)
+    SheathOwners sheaths_;   // fighters in this tick only, including stand-ins
     std::array<Hands, kMaxWillies + 1> hands_{};
     std::array<uint8_t, kMaxWillies + 1> dropSeq_{};
     std::array<uint32_t, kMaxWillies + 1> dropEpoch_{};                // seeded per process at Start (MakeDropPropId)

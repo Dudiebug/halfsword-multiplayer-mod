@@ -14,7 +14,7 @@
 // says the armour held, and the rest of the stream keep that answer. A blade already being replayed stays replayed when
 // it scrapes plate on the same bone (most of a stab's damage is its Stuck claims). A refused blade stays refused however
 // long it sits there and however its entry point moves, until a newer blow on that bone gets through. A stream with no
-// recent verdict (a bolt, a blow coalesced away) is replayed as before.
+// recent verdict (for example, a blow coalesced away) is replayed as before.
 #pragma once
 #include "combat/hsm_claim.h"
 #include <cmath>
@@ -83,7 +83,11 @@ private:
         bool refusing = false;    // the stream's answer
         double stuckMs = -1;      // the stream's latest claim; -1: none yet
     };
-    static Key KeyOf(const HitClaim& c) { return Key{c.attacker, c.victim, uint8_t(c.source), c.hitBone}; }
+    static Key KeyOf(const HitClaim& c) {
+        // A fired bolt is in neither hand. Its impact travels as Body with Extra High Velocity, its lodged damage as Ammo.
+        const bool fired = c.striker == StrikerKind::Fighter && c.source == StrikeSource::Body && c.extraHighVelocity;
+        return Key{c.attacker, c.victim, uint8_t(fired ? StrikeSource::Ammo : c.source), c.hitBone};
+    }
     std::map<Key, Entry> entries_;
 };
 

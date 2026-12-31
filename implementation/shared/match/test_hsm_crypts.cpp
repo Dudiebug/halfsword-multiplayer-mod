@@ -253,6 +253,20 @@ static void TestGatherJoinLeave() {
     CryptsGather w; for (int i = 0; i < 70000; ++i) { w.Start(0, 300, {}); CHECK(w.seq() != 0); }
 }
 
+static void TestReleasedSlot() {
+    CryptsGather g;
+    g.Start(0, 300, {0, 1, 2});
+    CryptsGather::SlotKits gathered{{1, {11}}, {2, {12}}}, entry{{1, {21}}, {2, {22}}}, fresh{{1, {31}}, {2, {32}}};
+    g.Leave(1);   // the roster still reserves this player's seat
+    CHECK(g.Join(1, 1000));
+    CHECK(gathered.count(1) && entry.count(1) && fresh.count(1));
+    g.ReleaseSlot(1, gathered, entry, fresh);
+    CHECK(!g.In(1));
+    CHECK(!g.Join(1, 240001) && g.Done(1));   // the new player waits for the battle with a fresh kit
+    CHECK(!gathered.count(1) && !entry.count(1) && !fresh.count(1));
+    CHECK(gathered.at(2).front() == 12 && entry.at(2).front() == 22 && fresh.at(2).front() == 32);
+}
+
 static void TestClock() {
     GatherClock c;
     CHECK(!c.Active() && c.LeftMs(5) == 0);
@@ -341,6 +355,7 @@ int main() {
     TestGatherUntimed();
     TestCoopCryptsConfig();
     TestGatherJoinLeave();
+    TestReleasedSlot();
     TestClock();
     TestSnapshots();
     TestNotes();

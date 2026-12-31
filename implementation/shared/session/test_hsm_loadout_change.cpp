@@ -13,6 +13,18 @@ using namespace hsm;
 using V = LoadoutVerdict;
 
 static void TestRule() {
+    const std::vector<uint8_t> upload{1}, cached{2}, empty;
+    for (Gear g : {Gear::Own, Gear::Fists}) CHECK(ClientSpawnLoadout(g, upload, &cached) == &upload);
+    for (Gear g : {Gear::RandomTier, Gear::Mirror, Gear::HostKit, Gear::Crypts}) CHECK(ClientSpawnLoadout(g, upload, &cached) == &cached);
+    CHECK(ClientSpawnLoadout(Gear::HostKit, upload, nullptr) == &upload);
+    CHECK(ClientSpawnLoadout(Gear::Own, empty, &cached) == &cached);
+    CHECK(!ClientSpawnLoadout(Gear::Own, empty, nullptr));
+    CHECK(NeedsJoinGearInfo(Gear::RandomTier, MatchPhase::Live, 1, false));
+    CHECK(!NeedsJoinGearInfo(Gear::Own, MatchPhase::Live, 1, false));
+    CHECK(!NeedsJoinGearInfo(Gear::Mirror, MatchPhase::Idle, 1, false));
+    CHECK(!NeedsJoinGearInfo(Gear::Mirror, MatchPhase::Live, 0, false));
+    CHECK(!NeedsJoinGearInfo(Gear::Mirror, MatchPhase::Live, 1, true));
+
     const MatchPhase fought[] = {MatchPhase::Live, MatchPhase::SuddenDeath};
     const MatchPhase calm[] = {MatchPhase::Idle, MatchPhase::Countdown, MatchPhase::Results};
     for (MatchPhase p : fought) {

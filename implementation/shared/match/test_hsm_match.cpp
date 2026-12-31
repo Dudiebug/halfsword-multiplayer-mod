@@ -364,6 +364,38 @@ static std::vector<FighterInfo> Teams2() { return {{1, 0, true}, {2, 1, true}, {
 static void TestTeamScoringAndLimit() {
     Match m; m.Start(Cfg(Format::TwoTeams, 3), Teams2(), 0);
     CHECK(m.phase() == MatchPhase::Countdown && m.TimeLeftMs(1000) == Match::kCountdownMs - 1000);
+    m.PlayerSpawnFailed(1);
+    {
+        Match ffa;
+        auto cfg = Cfg(Format::FreeForAll, 10);
+        cfg.gear = Gear::RandomTier;
+        ffa.Start(cfg, {{1, kNoTeam, true}, {2, kNoTeam, true}}, 0);
+        ffa.Tick(Match::kCountdownMs);
+        const uint32_t death = Match::kCountdownMs + 10;
+        ffa.OnDeath(1, 2, death);
+        const uint32_t due = death + 5000;
+        const auto first = ffa.Tick(due);
+        CHECK(first.respawn == std::vector<uint8_t>{1} && first.regear == Regear::Each);
+        ffa.PlayerSpawnFailed(1);
+        for (uint32_t t : {due + 1, due + 1000, due + 8000}) {
+            const auto waiting = ffa.Tick(t);
+            CHECK(waiting.respawn.empty() && waiting.regear == Regear::None && !ffa.Alive(1));
+        }
+        ffa.MarkRespawned(1);
+        CHECK(ffa.Alive(1));
+        ffa.OnDeath(1, 2, due + 9000);
+        CHECK(ffa.Tick(due + 14000).respawn == std::vector<uint8_t>{1});
+    }
+    Match duel;
+    duel.Start(Cfg(Format::Duel, 2), {{1, kNoTeam, true}, {2, kNoTeam, true}}, 0);
+    duel.PlayerSpawnFailed(1);
+    CHECK(duel.Tick(1100).respawn.empty() && !duel.Alive(1));
+    CHECK(duel.Tick(Match::kCountdownMs).respawn.empty() && !duel.Alive(1));
+    duel.MarkRespawned(1);
+    CHECK(duel.Alive(1) && duel.Deaths(1) == 0);
+    CHECK(!m.Alive(1) && m.Deaths(1) == 0 && m.Score(1) == 0);
+    m.MarkRespawned(1);
+    CHECK(m.Alive(1) && m.Deaths(1) == 0);
     m.OnDeath(2, 1, 1000); CHECK(m.Score(0) == 0 && m.Deaths(2) == 0 && !m.Alive(2));   // countdown: dies, not scored
     m.MarkRespawned(2);
     auto ev = m.Tick(Match::kCountdownMs);

@@ -60,6 +60,21 @@ private:
     int used_ = 0;
 };
 
+// A bolt can touch a fighter many times and never reach damage. Keep each stage's sample independent.
+struct BoltSamples {
+    enum Stage { Release, Contact, Damage, Impact, Lodged, Replay, ReplayLodged, Count };
+    static constexpr int kLimit = 20;
+    double tickMs = 0;
+    ProbeBudget contacts, damage;
+    bool Full(Stage stage) const { return used[stage] >= kLimit; }
+    bool Take(Stage stage) {
+        if (Full(stage)) return false;
+        ++used[stage];
+        return true;
+    }
+    uint8_t used[Count]{};
+};
+
 struct ProbeVec { double x = 0, y = 0, z = 0; };
 struct BodyOffset { double forward = 0, right = 0, up = 0; };
 

@@ -15,7 +15,7 @@ constexpr size_t kMessageOverhead = 30;   // Steam's per-message framing and the
 }  // namespace
 
 uint32_t SteamTransport::AllowPeer(uint64_t steamId) {
-    if (!steamId) return 0;
+    if (!steamId || !verified_(steamId)) return 0;
     auto it = byId_.find(steamId);
     if (it != byId_.end()) return it->second;
     uint32_t peer = nextPeer_++;
@@ -69,6 +69,7 @@ void SteamTransport::Send(uint32_t peer, uint8_t channel, const std::vector<uint
 }
 
 void SteamTransport::RawSend(uint64_t id, uint8_t channel, const std::vector<uint8_t>& data, int flags) {
+    if (!verified_(id)) return;
     if (!steam::Send(id, channel, data.data(), uint32_t(data.size()), flags) && !sendFailLogged_) {
         sendFailLogged_ = true;
         HSM_LOG("steam-net: SendMessageToUser to %llu failed (further failures not logged)", (unsigned long long)id);
@@ -91,6 +92,13 @@ void SteamTransport::FlushOlderThan(double ageMs) {
 
 void SteamTransport::SendBatch(uint64_t id, Held& h, bool flushLast) {
     if (h.batch.empty()) return;
+    if (h.batch.size() == 1) {
+        RawSend(id, h.batchChannel, h.batch.front(), steam::kAutoRestart | (flushLast ? steam::kNoNagle : 0));
+        h.batch.clear();
+        ++batched_.messages;
+        ++batched_.datagrams;
+        return;
+    }
     const size_t messages = h.batch.size();
     size_t before = 0, after = 0;
     for (const auto& m : h.batch) before += m.size();
@@ -141,9 +149,13 @@ void SteamTransport::Pump() {
 
 bool SteamTransport::Poll(NetEvent& out) {
     if (head_ >= queue_.size()) { queue_.clear(); head_ = 0; FlushOlderThan(kMaxHoldMs); LogBatches(); Pump(); }
-    if (head_ >= queue_.size()) return false;
-    out = std::move(queue_[head_++]);
-    return true;
+    while (head_ < queue_.size()) {
+        auto& e = queue_[head_++];
+        if (e.kind != NetEvent::Disconnected && (!verified_(e.steamId) || PeerOf(e.steamId) != e.peer)) continue;
+        out = std::move(e);
+        return true;
+    }
+    return false;
 }
 
 // GetSessionConnectionInfo can block for seconds while Steam's networking is stuck (a 10.5 s freeze in a 0.8.3 stats line):

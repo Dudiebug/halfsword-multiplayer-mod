@@ -3,6 +3,7 @@
 // #1679 / #2638: a front chestpiece's collision must not sit behind the body. The names are the game's own collision assets
 // (Content/Assets/Collisions/Character).
 #include "combat/hsm_armor_audit.h"
+#include "combat/hsm_contact_probe.h"
 #include <cstdio>
 #include <string>
 
@@ -126,7 +127,20 @@ static void TestLine() {
     CHECK(Has(ArmorLine("e2", "c", "CM_Cuirass", "m", ArmorVerdict::Seated, sized), ", 4 cm from its sphere, half-size 28 cm"));
 }
 
+// 24185754 places the damage skeleton and the armour together, far below the live fighter.
+static void TestDamageProxy() {
+    const std::string front = "CM_Armor_Chest_Breastplate_Torso_001";
+    constexpr double z = -10000000;
+    const ProbeVec plate{3010, 0, z + 115};
+    BodyOffset b;
+    CHECK(BodyFrameOffset({0, 0, 90}, {0, 0, 170}, {0, -20, 145}, {0, 20, 145}, plate, b));
+    CHECK(JudgeArmorPiece(front, At(b.forward, b.right, b.up)) == ArmorVerdict::FarFromBody);
+    CHECK(BodyFrameOffset({3000, 0, z + 90}, {3000, 0, z + 170}, {3000, -20, z + 145}, {3000, 20, z + 145}, plate, b));
+    CHECK(JudgeArmorPiece(front, At(b.forward, b.right, b.up)) == ArmorVerdict::Seated);
+}
+
 int main() {
+    TestDamageProxy();
     TestClassify();
     TestFrontPlateBehindTheBody();
     TestBackPlateAheadOfTheBody();

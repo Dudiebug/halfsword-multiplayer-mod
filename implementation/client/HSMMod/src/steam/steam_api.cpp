@@ -1,4 +1,5 @@
 #include "steam/steam_api.h"
+#include "steam/hsm_license.h"
 #include "steam/hsm_steam_abi.h"
 #include "steam/hsm_steam_route.h"
 #include "steam/hsm_steam_result.h"
@@ -62,7 +63,13 @@ struct Api {
     FLAT(bool, GetImageSize, void*, int, uint32_t*, uint32_t*)
     FLAT(bool, GetImageRGBA, void*, int, uint8_t*, int)
     FLAT(uint64_t, GetSteamID, void*)
-    FLAT(bool, BLoggedOn, void*)   // optional
+    FLAT(bool, BLoggedOn, void*)
+    FLAT(bool, BIsSubscribedApp, void*, uint32_t)
+    // Half Sword exports SteamUser_v021, before the extra identity argument.
+    FLAT(uint32_t, GetAuthSessionTicket, void*, void*, int, uint32_t*)
+    FLAT(int, BeginAuthSession, void*, const void*, int, uint64_t)
+    FLAT(void, EndAuthSession, void*, uint64_t)
+    FLAT(void, CancelAuthTicket, void*, uint32_t)
     FLAT(bool, IsAPICallCompleted, void*, uint64_t, bool*)
     FLAT(bool, GetAPICallResult, void*, uint64_t, void*, int, int, bool*)
     FLAT(uint32_t, GetAppID, void*)
@@ -101,6 +108,16 @@ void Push(Event e) { std::lock_guard<std::mutex> lock(g_mu); g_events.push_back(
 void __cdecl OnCallback(CallbackObj* self, void* p) {
     Event e{};
     switch (self->id) {
+        case 143: {
+            const auto& c = *static_cast<TicketValidation*>(p);
+            e.kind = Event::LicenseResult; std::memcpy(&e.user, c.user, 8); e.result = c.response;
+            break;
+        }
+        case 163: {
+            const auto& c = *static_cast<TicketIssued*>(p);
+            e.kind = Event::TicketReady; e.a = c.handle; e.result = c.result;
+            break;
+        }
         case kCbLobbyEnter: { auto* c = static_cast<LobbyEnter*>(p); e.kind = Event::LobbyEntered; e.lobby = c->lobby; e.ok = c->response == 1; break; }
         case kCbLobbyData: { auto* c = static_cast<LobbyDataUpdate*>(p); e.kind = Event::LobbyDataChanged; e.lobby = c->lobby; e.user = c->member; e.ok = c->success != 0; break; }
         case kCbLobbyChatUpdate: { auto* c = static_cast<LobbyChatUpdate*>(p); e.kind = Event::LobbyMembersChanged; e.lobby = c->lobby; e.user = c->changed; e.a = c->state; break; }
@@ -135,6 +152,7 @@ void __cdecl OnCallback(CallbackObj* self, void* p) {
 int32_t __cdecl OnGetSize(CallbackObj* self) { return self->size; }
 void* g_vtable[3] = { reinterpret_cast<void*>(&OnCallback), reinterpret_cast<void*>(&OnCallback), reinterpret_cast<void*>(&OnGetSize) };
 CallbackObj g_callbacks[] = {
+    {g_vtable, 0, 143, int32_t(sizeof(TicketValidation))}, {g_vtable, 0, 163, int32_t(sizeof(TicketIssued))},
     {g_vtable, 0, kCbLobbyEnter, int32_t(sizeof(LobbyEnter))}, {g_vtable, 0, kCbLobbyData, int32_t(sizeof(LobbyDataUpdate))},
     {g_vtable, 0, kCbLobbyChatUpdate, int32_t(sizeof(LobbyChatUpdate))}, {g_vtable, 0, kCbLobbyChatMsg, int32_t(sizeof(LobbyChatMsg))},
     {g_vtable, 0, kCbJoinRequested, int32_t(sizeof(GameLobbyJoinRequested))}, {g_vtable, 0, kCbRichJoin, int32_t(sizeof(RichJoinRequested))},
@@ -240,6 +258,11 @@ bool Init() {
     BIND(GetSteamID, "SteamAPI_ISteamUser_GetSteamID")
     BIND(IsAPICallCompleted, "SteamAPI_ISteamUtils_IsAPICallCompleted")
     BIND(GetAPICallResult, "SteamAPI_ISteamUtils_GetAPICallResult")
+    BIND(BIsSubscribedApp, "SteamAPI_ISteamApps_BIsSubscribedApp")
+    BIND(GetAuthSessionTicket, "SteamAPI_ISteamUser_GetAuthSessionTicket")
+    BIND(BeginAuthSession, "SteamAPI_ISteamUser_BeginAuthSession")
+    BIND(EndAuthSession, "SteamAPI_ISteamUser_EndAuthSession")
+    BIND(CancelAuthTicket, "SteamAPI_ISteamUser_CancelAuthTicket")
     BIND(GetAppID, "SteamAPI_ISteamUtils_GetAppID")
     BIND(SendMessageToUser, "SteamAPI_ISteamNetworkingMessages_SendMessageToUser")
     BIND(ReceiveMessagesOnChannel, "SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel")
@@ -274,7 +297,7 @@ bool Init() {
     if (!g.GetAppBuildId || !g_apps) HSM_LOG("steam: no SteamApps build id export; the game build is checked by its exe only");
     // Optional: whether Steam is signed in to its servers (the stranded-lobby rejoin, gameplay/lobby.cpp); without it no rejoin.
     g.BLoggedOn = Fn<Api::BLoggedOn_t>("SteamAPI_ISteamUser_BLoggedOn");
-    if (!g.BLoggedOn) HSM_LOG("steam: no BLoggedOn export; a lobby lost with the Steam connection is not joined again");
+    if (!g.BLoggedOn) HSM_LOG("steam: no BLoggedOn export, multiplayer disabled");
     // Optional: avatars on the multiplayer page; without them the rows keep an empty space.
     g.GetMediumFriendAvatar = Fn<Api::GetMediumFriendAvatar_t>("SteamAPI_ISteamFriends_GetMediumFriendAvatar");
     g.GetImageSize = Fn<Api::GetImageSize_t>("SteamAPI_ISteamUtils_GetImageSize");
@@ -365,6 +388,27 @@ std::string PersonaName(SteamId user) {
 }
 uint32_t AppId() { return g_ready ? g.GetAppID(g_utils) : 0; }
 bool LoggedOn() { return g_ready && g.BLoggedOn && g.BLoggedOn(g_user); }
+bool Licensed() {
+    return g_ready && g_apps && MySteamId() && g.GetSteamID(g_user) == MySteamId() &&
+           CanPlay(AppId(), LoggedOn(), g.BIsSubscribedApp(g_apps, kHalfSwordApp));
+}
+uint32_t IssueTicket(std::vector<uint8_t>& ticket) {
+    ticket.resize(kTicketLimit);
+    uint32_t size = 0;
+    const auto handle = g.GetAuthSessionTicket(g_user, ticket.data(), int(ticket.size()), &size);
+    if (!handle || size < 2 || size > ticket.size()) {
+        if (handle) g.CancelAuthTicket(g_user, handle);
+        ticket.clear();
+        return 0;
+    }
+    ticket.resize(size);
+    return handle;
+}
+bool BeginLicense(SteamId peer, const std::vector<uint8_t>& ticket) {
+    return g.BeginAuthSession(g_user, ticket.data(), int(ticket.size()), peer) == 0;
+}
+void EndLicense(SteamId peer) { g.EndAuthSession(g_user, peer); }
+void CancelTicket(uint32_t handle) { g.CancelAuthTicket(g_user, handle); }
 int AppBuildId() { return g_ready && g_apps && g.GetAppBuildId ? g.GetAppBuildId(g_apps) : 0; }
 
 // EVoiceResult: 0 OK, 1 not initialised, 2 not recording, 3 no data, 4 buffer too small, 5 corrupt, 6 restricted,

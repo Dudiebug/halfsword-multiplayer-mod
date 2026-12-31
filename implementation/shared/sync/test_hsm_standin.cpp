@@ -671,7 +671,7 @@ static void TestDriverFirstPlacement() {
     PoseFrame tg;
     const double dt = 1.0 / 60.0;
     const DriverStep s = d.Step(feed.player, 1000, now, dt, false, tg);
-    CHECK(s.have && s.place && !s.snap && s.info.cut);
+    CHECK(s.have && s.place && !s.snap && s.info.cut && d.CapsuleReady());
     CHECK(Near(s.shift, V3{ -40, 30, -5 }, 1e-9));
     CHECK(std::fabs(s.pelvisErrUu - std::sqrt(40.0 * 40 + 30 * 30 + 5 * 5)) < 1e-9);
     FighterNow moved = now;
@@ -1005,14 +1005,51 @@ static void TestStepRules() {
     feed.To(1032, b);
     DriverStep s = d.Step(feed.player, 1032, here, dt, false, tg, r);
     CHECK(s.info.cut && !s.place && s.heldBack && MaxCmd(s.cmd) > 0 && MaxCmd(s.cmd) <= kOwnerSpeedFloorLinUu + 1e-6);
-    for (double t = 1048; t < 1400; t += 16) { feed.To(t, b); CHECK(!d.Step(feed.player, t, here, dt, false, tg, r).place); }
+    CHECK(!d.CapsuleReady());   // the capsule must not carry the mesh onto my fighter either
+    for (double t = 1048; t < 1400; t += 16) {
+        feed.To(t, b);
+        CHECK(!d.Step(feed.player, t, here, dt, false, tg, r).place && !d.CapsuleReady());
+    }
     own[0].x = 409; feed.To(1400, b);                             // 91 uu: clear
     s = d.Step(feed.player, 1400, here, dt, false, tg, r);
-    CHECK(s.place && s.snap && !s.heldBack);
+    CHECK(s.place && s.snap && !s.heldBack && d.CapsuleReady());
+    // A gap while my blade is lodged: the cut can arrive before the next valid pelvis read.
+    StepRules stuck; stuck.keepUnderUu = 300;
+    const FighterNow close = NowAtOffset(b, V3{ -220, 0, 0 });
+    FighterNow blind = close; blind.valid[kBonePelvis] = false;
+    feed.nextMs = 2400; feed.To(2400, b);
+    s = d.Step(feed.player, 2400, blind, dt, false, tg, stuck);
+    CHECK(s.have && s.info.cut && !s.place && !d.CapsuleReady());
+    feed.To(2416, b);
+    s = d.Step(feed.player, 2416, close, dt, false, tg, stuck);
+    CHECK(s.have && !s.info.cut && !s.place && !d.CapsuleReady());
+    feed.To(2432, b);
+    s = d.Step(feed.player, 2432, close, dt, false, tg);
+    CHECK(s.place && !s.snap && d.CapsuleReady() && Near(s.shift, V3{ 220, 0, 0 }, 1e-9));
     // A body never placed yet is held back too.
     own[0].x = 0;
     StandInDriver fresh; Feeder f2; f2.To(1000, a);
     CHECK(fresh.Step(f2.player, 1000, NowAtOffset(a, V3{ 0, 0, 400 }), dt, false, tg, r).heldBack);
+    CHECK(!fresh.CapsuleReady());
+    f2.To(1016, a);
+    s = fresh.Step(f2.player, 1016, NowAtOffset(a, V3{ 0, 0, 400 }), dt, false, tg, r);
+    CHECK(s.have && !s.place && !fresh.CapsuleReady());   // heldBack only marks the first frame
+    own[0].x = 91;
+    f2.To(1032, a);
+    s = fresh.Step(f2.player, 1032, NowAtOffset(a, V3{ 0, 0, 400 }), dt, true, tg, r);
+    CHECK(!s.place && !fresh.CapsuleReady());            // the caller still blocks the move
+    f2.To(1040, a);
+    s = fresh.Step(f2.player, 1040, NowAtOffset(a, V3{ 0, 0, 400 }), dt, false, tg, r);
+    CHECK(s.place && fresh.CapsuleReady() && Near(s.shift, V3{ 0, 0, -400 }, 1e-9));
+    own[0].x = 0;
+    f2.To(1048, a);
+    fresh.Step(f2.player, 1048, here, dt, false, tg, r);
+    CHECK(fresh.CapsuleReady());                         // normal close combat still follows the owner
+    fresh.Reset();
+    CHECK(!fresh.CapsuleReady());
+    f2.To(1064, a);
+    s = fresh.Step(f2.player, 1064, NowAtOffset(a, V3{ 0, 0, 400 }), dt, false, tg, r);
+    CHECK(!s.info.cut && s.heldBack && !fresh.CapsuleReady());
     // My blade is in it: no snap of a body 200 uu off, one of 301.
     StepRules k; k.keepUnderUu = 300;
     StandInDriver g; Feeder f3; f3.To(1000, a);

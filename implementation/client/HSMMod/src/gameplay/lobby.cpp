@@ -96,9 +96,127 @@ void Lobby::SetStatus(const std::string& s) {
     status_ = s; HSM_LOG("lobby: %s", s.c_str());
 }
 
+static uint64_t BallotTime() {
+    using namespace std::chrono;
+    return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+// Separate reliable channel. A ticket is at least two bytes. A single 1 means
+// the sender has received Steam's approval for our ticket.
+static constexpr int kLicenseChannel = 259;
+
+bool Lobby::LocalLicense() {
+    if (steam::Licensed()) return true;
+    Leave();
+    SetStatus("Multiplayer requires Steam online and a valid Half Sword license. Launch Half Sword from Steam.");
+    return false;
+}
+
+bool Lobby::Verified(steam::SteamId id) const {
+    const auto it = licenses_.find(id);
+    return it != licenses_.end() && it->second.Allowed();
+}
+
+void Lobby::ReleaseLicense(steam::SteamId id, steam::License& p) {
+    if (p.released) return;
+    p.released = true;
+    if (p.begun) steam::EndLicense(id);
+    if (p.handle) steam::CancelTicket(p.handle);
+    p.begun = false;
+    p.handle = 0;
+    p.ticket.clear();
+    steam::CloseSession(id);
+}
+
+void Lobby::SyncLicenses(steam::SteamId lobby) {
+    const auto ids = steam::LobbyMembers(lobby);
+    std::erase_if(licenses_, [&](auto& entry) {
+        if (std::find(ids.begin(), ids.end(), entry.first) != ids.end()) return false;
+        ReleaseLicense(entry.first, entry.second);
+        return true;
+    });
+    for (auto id : ids) {
+        if (!id || id == steam::MySteamId() || licenses_.contains(id)) continue;
+        auto& p = licenses_[id];
+        p.started = BallotTime();
+        p.handle = steam::IssueTicket(p.ticket);
+        if (!p.handle) p.failed = true;
+    }
+}
+
+void Lobby::LicenseTick() {
+    const auto now = BallotTime();
+    if (now >= nextLicenseCheck_) {
+        nextLicenseCheck_ = now + 1000;
+        if (!LocalLicense()) return;
+    }
+    std::vector<steam::Message> messages;
+    steam::Receive(kLicenseChannel, messages, 64);
+    for (auto& m : messages) {
+        auto it = licenses_.find(m.from);
+        if (it == licenses_.end() || it->second.failed) continue;
+        it->second.Receive(m.data, [&](const auto& ticket) { return steam::BeginLicense(m.from, ticket); });
+    }
+    bool changed = false;
+    for (auto& [id, p] : licenses_) {
+        if (p.failed && !p.released) {
+            HSM_LOG("license: rejected %llu after %llu ms", (unsigned long long)id, (unsigned long long)(now - p.started));
+            ReleaseLicense(id, p);
+            changed = true;
+        }
+        if (p.Allowed() && !p.admitted) {
+            p.admitted = true;
+            changed = true;
+            HSM_LOG("license: verified %llu", (unsigned long long)id);
+        }
+    }
+    const auto owner = verifyingHost_ ? steam::LobbyOwner(joining_) : owner_;
+    if (verifyingHost_) {
+        if (owner && licenses_.contains(owner) && !licenses_.at(owner).failed) {
+            if (!Verified(owner)) return;
+            verifyingHost_ = false;
+            const auto lobby = joining_;
+            joining_ = 0;
+            Enter(lobby);
+            return;
+        }
+    } else if (owner == steam::MySteamId() || Verified(owner) || steam::LobbyOwner(lobby_) != owner) {
+        if (changed) RefreshMembers();
+        return;
+    }
+    Leave();
+    SetStatus("Steam could not verify the host's Half Sword license. Try joining again.");
+}
+
+// Steam can initialise before sign-in. Keep the one-shot launch request until sign-in,
+// a newer lobby action or the restart deadline. TakeRejoin also checks the file's own expiry.
+void Lobby::CheckLaunchJoin(bool cancel) {
+    if (launchChecked_) return;
+    const auto now = BallotTime();
+    if (!launchUntil_) launchUntil_ = now + kRejoinWindowS * 1000;
+    if (!cancel && now <= launchUntil_) {
+        if (state_ == State::Offline || now < nextLaunchCheck_) return;
+        nextLaunchCheck_ = now + 1000;
+        if (!steam::LoggedOn() || !steam::MySteamId()) return;
+    }
+
+    launchChecked_ = true;
+    RejoinFile rejoin;
+    const bool rejoinWanted = modrules::TakeRejoin(rejoin);   // discard it even on cancellation or a newer invite
+    if (cancel || now > launchUntil_ || state_ != State::Idle) return;
+    const std::string id = steam::LaunchConnectLobby();
+    if (!id.empty()) Join(std::strtoull(id.c_str(), nullptr, 10));
+    else if (rejoinWanted) {
+        rejoinLobby_ = steam::SteamId(rejoin.lobby);
+        HSM_LOG("lobby: back after the restart: joining lobby %llu again", (unsigned long long)rejoin.lobby);
+        Join(rejoinLobby_, rejoin.password);
+    }
+}
+
 void Lobby::Tick() {
     if (state_ == State::Offline) {
         if (!steam::Init()) {
+            CheckLaunchJoin();   // expire the request even if Steam never starts
             SetStatus("Steam isn't running for the game: open Steam, then start Half Sword from your Steam library (not as administrator)");
             return;
         }
@@ -109,23 +227,32 @@ void Lobby::Tick() {
         SetStatus("Not in a lobby");
     }
     steam::Tick();
-    if (!launchChecked_) {          // launched through a friend's "Join Game", or restarted with some mods off for a lobby
-        launchChecked_ = true;
-        std::string id = steam::LaunchConnectLobby();
-        RejoinFile rejoin;
-        const bool rejoinWanted = modrules::TakeRejoin(rejoin);   // read and deleted either way
-        if (!id.empty()) Join(std::strtoull(id.c_str(), nullptr, 10));
-        else if (rejoinWanted) {
-            rejoinLobby_ = steam::SteamId(rejoin.lobby);
-            HSM_LOG("lobby: back after the restart: joining lobby %llu again", (unsigned long long)rejoin.lobby);
-            Join(rejoinLobby_, rejoin.password);
-        }
-    }
+    const auto now = BallotTime();
+    for (auto& [id, p] : licenses_) p.Expire(now);
     steam::Event e;
     while (steam::Poll(e)) {
         switch (e.kind) {
+            case steam::Event::TicketReady:
+                for (auto& [id, p] : licenses_) {
+                    if (!e.a || p.handle != e.a || p.failed || p.sent) continue;
+                    p.sent = e.result == steam::kResultOK && steam::Send(id, kLicenseChannel, p.ticket.data(), uint32_t(p.ticket.size()), steam::kReliable);
+                    p.ticket.clear();
+                    if (!p.sent) p.failed = true;
+                }
+                break;
+            case steam::Event::LicenseResult:
+                if (auto it = licenses_.find(e.user); it != licenses_.end() && it->second.begun) {
+                    auto& p = it->second;
+                    p.Validate(e.result);
+                    HSM_LOG("license: Steam validation for %llu response=%d", (unsigned long long)e.user, e.result);
+                    const uint8_t ack = 1;
+                    if (!p.failed && !steam::Send(e.user, kLicenseChannel, &ack, 1, steam::kReliable)) p.failed = true;
+                }
+                break;
             case steam::Event::LobbyCreated:
                 if (!e.ok) { state_ = State::Idle; SetStatus("Could not create lobby: " + steam::ResultText(e.result)); break; }
+                state_ = State::Idle;
+                if (!LocalLicense() || steam::LobbyOwner(e.lobby) != steam::MySteamId()) { steam::LeaveLobby(e.lobby); break; }
                 steam::SetLobbyData(e.lobby, "hsm_proto", ProtocolStr());
                 steam::SetLobbyData(e.lobby, "hsm_build", BuildKeyHex());
                 if (SteamBuild()) steam::SetLobbyData(e.lobby, "hsm_sbuild", std::to_string(SteamBuild()));   // pre51: the content build too
@@ -146,6 +273,7 @@ void Lobby::Tick() {
                 Enter(e.lobby);
                 break;
             case steam::Event::LobbyEntered:
+                if (verifyingHost_ && e.lobby == joining_) break;
                 if (state_ == State::Creating) break;    // our own new lobby: entered before LobbyCreated sets its data
                 if (state_ == State::InLobby && lobby_ == e.lobby) break;
                 // An enter for a lobby we are no longer joining (a late answer after Leave or a second invite) would
@@ -177,16 +305,34 @@ void Lobby::Tick() {
                         AskPassword(e.lobby);
                         break;
                     }
-                    Enter(e.lobby);
+                    joining_ = e.lobby;
+                    if (!LocalLicense()) break;
+                    verifyingHost_ = true;
+                    SyncLicenses(joining_);
+                    SetStatus("Verifying the host's Half Sword license with Steam...");
                     AskBack(e.lobby, l.name, l.ruleText, l.back);   // mods off for another lobby that this one takes
                 }
                 break;
             case steam::Event::LobbyMembersChanged:
             case steam::Event::LobbyDataChanged:
-                if (e.lobby == lobby_ && state_ == State::InLobby) { RefreshMembers(); if (e.kind == steam::Event::LobbyDataChanged) RuleTick(); }
+                // Steam may already list the same account again by the time we
+                // drain a leave and rejoin. Never carry its old approval over.
+                if (e.kind == steam::Event::LobbyMembersChanged && (e.a & 30) &&
+                    e.lobby == (verifyingHost_ ? joining_ : lobby_)) {
+                    if (auto it = licenses_.find(e.user); it != licenses_.end()) {
+                        ReleaseLicense(e.user, it->second);
+                        licenses_.erase(it);
+                    }
+                }
+                if (verifyingHost_ && e.lobby == joining_) SyncLicenses(joining_);
+                if (e.lobby == lobby_ && InLobby()) {
+                    SyncLicenses(lobby_);
+                    RefreshMembers();
+                    if (InLobby() && e.kind == steam::Event::LobbyDataChanged) RuleTick();
+                }
                 break;
             case steam::Event::JoinRequested:
-                if (e.lobby && e.lobby != lobby_) { Leave(); Join(e.lobby); }   // Leave is a no-op unless in or joining a lobby
+                if (e.lobby && e.lobby != lobby_) { Leave(); Join(e.lobby); }
                 break;
             case steam::Event::LobbyList: {
                 listings_.clear();
@@ -197,7 +343,10 @@ void Lobby::Tick() {
             }
             case steam::Event::SessionRequest: {   // a (re)opened session from a lobby member must be accepted again
                 bool member = false;
-                if (state_ == State::InLobby && e.user) for (steam::SteamId id : steam::LobbyMembers(lobby_)) member = member || id == e.user;
+                if (InLobby() || verifyingHost_) {
+                    SyncLicenses(verifyingHost_ ? joining_ : lobby_);
+                    member = licenses_.contains(e.user) && !licenses_.at(e.user).failed;
+                }
                 if (member) steam::AcceptSession(e.user);
                 HSM_LOG("lobby: networking session request from %s %s", steam::PersonaName(e.user).c_str(), member ? "accepted" : "ignored (not in our lobby)");
                 break;
@@ -206,10 +355,12 @@ void Lobby::Tick() {
                 HSM_LOG("lobby: networking session with %s failed (reason %u: %s)", steam::PersonaName(e.user).c_str(), e.a, e.text.c_str());
                 break;
             case steam::Event::LobbyChat:
-                if (e.lobby == lobby_ && state_ == State::InLobby && onChat) onChat(e.user, e.text);
+                if (e.lobby == lobby_ && InLobby() && (e.user == steam::MySteamId() || Verified(e.user)) && onChat) onChat(e.user, e.text);
                 break;
         }
     }
+    CheckLaunchJoin();   // a fresh JoinRequested callback takes priority
+    if (InLobby() || verifyingHost_) LicenseTick();
     StrandTick();
     if (InLobby() && (vote_.view.result != ModeBallot::Result::None || !sentBallot_.empty())) TickModeVote();
 }
@@ -292,8 +443,9 @@ LobbyListing Lobby::Describe(steam::SteamId lobby) const {
 }
 
 void Lobby::Host(steam::LobbyType type, bool server) {
+    CancelLaunchJoin();
     if (!server && onlineBlock) if (const std::string why = onlineBlock(hostClasses, modrules::HostRule(*this).blockHse, ClassPowerPoints(kClassPowerDefault)); !why.empty()) { SetStatus(why); return; }
-    if (state_ != State::Idle) return;
+    if (state_ != State::Idle || !LocalLicense()) return;
     password_.clear(); passwordLobby_ = 0; askLobby_ = 0; askNote_.clear();
     type_ = type; server_ = server; state_ = State::Creating; SetStatus("Creating lobby...");
     steam::CreateLobby(type, maxPlayers_ + (server ? 1 : 0));
@@ -330,7 +482,7 @@ void Lobby::RememberPassword(const std::string& password) {
     password_ = CleanPassword(password); passwordLobby_ = password_.empty() ? 0 : lobby_;
 }
 
-void Lobby::AskPassword(steam::SteamId lobby, const std::string& note) { askLobby_ = lobby; askNote_ = note; }
+void Lobby::AskPassword(steam::SteamId lobby, const std::string& note) { CancelLaunchJoin(); askLobby_ = lobby; askNote_ = note; }
 
 void Lobby::AskBack(steam::SteamId lobby, const std::string& name, const std::string& ruleText, const BackPlan& b) {
     if (!b.Any() || lobby == backDeclined_ || switchAsk_.lobby) return;
@@ -392,7 +544,8 @@ void Lobby::SetMaxPlayers(int n) {
 }
 
 void Lobby::Join(steam::SteamId lobby, const std::string& password) {
-    if (state_ != State::Idle || !lobby) return;
+    CancelLaunchJoin();
+    if (state_ != State::Idle || !lobby || !LocalLicense()) return;
     if (onlineBlock) {
         const ModRule r = DecodeLobbyRule({steam::LobbyData(lobby, kLobbyModRuleKey), steam::LobbyData(lobby, kLobbyBlockHseKey), "", "",
                                            steam::LobbyData(lobby, kLobbyClassesKey)});   // peer-written: read strictly
@@ -411,6 +564,7 @@ void Lobby::Join(steam::SteamId lobby, const std::string& password) {
 void Lobby::Enter(steam::SteamId lobby) {
     vote_ = {}; sentBallot_.clear(); nextVotePoll_ = clearVoteAt_ = answerSerial_ = 0;
     lobby_ = lobby; state_ = State::InLobby; owner_ = steam::LobbyOwner(lobby);
+    if (!owner_ || (!IsHost() && !Verified(owner_))) { Leave(); SetStatus("Could not verify the lobby owner"); return; }
     steam::SetMemberData(lobby_, "hsm_ver", kModVersion);
     steam::SetMemberData(lobby_, "hsm_mod", ModBuild());   // the lobby names every other player on another build
     steam::SetMemberData(lobby_, "hsm_nick", nickname_);   // "": no nickname, the Steam name shows
@@ -423,14 +577,20 @@ void Lobby::Enter(steam::SteamId lobby) {
     steam::SetRichPresence("connect", "+connect_lobby " + std::to_string(lobby_));
     steam::SetRichPresence("status", IsHost() ? "Hosting a Half Sword fight" : "In a Half Sword lobby");
     members_.clear();
+    SyncLicenses(lobby_);
     RefreshMembers();
+    if (!InLobby()) return;
     SetStatus(IsHost() ? "Hosting - invite friends, then start any fight" : "Waiting for host to start a fight...");
     if (onEntered) onEntered();
 }
 
 void Lobby::Leave() {
+    CancelLaunchJoin();
     vote_ = {}; sentBallot_.clear();
     if (state_ != State::InLobby && state_ != State::Joining) return;
+    verifyingHost_ = false;
+    for (auto& [id, p] : licenses_) ReleaseLicense(id, p);
+    licenses_.clear();
     steam::LeaveLobby(state_ == State::Joining ? joining_ : lobby_);
     for (const LobbyMember& m : members_) if (m.id != steam::MySteamId() && onMemberLeft) onMemberLeft(m.id);
     members_.clear(); lobby_ = owner_ = joining_ = 0; state_ = State::Idle;
@@ -446,6 +606,18 @@ void Lobby::Leave() {
 void Lobby::Invite() { if (InLobby()) steam::InviteOverlay(lobby_); }
 bool Lobby::SendChat(const std::string& text) { return InLobby() && !text.empty() && steam::SendLobbyChat(lobby_, text); }
 void Lobby::SetType(steam::LobbyType type) { if (IsHost() && steam::SetLobbyType(lobby_, type)) type_ = type; }
+uint8_t Lobby::ClassPower() const {
+    return SnapClassPower(IntOr(steam::LobbyData(lobby_, "hsm_cpow"), kClassPowerDefault));
+}
+uint16_t Lobby::DamagePct() const {
+    return SanitizeDamagePct(IntOr(steam::LobbyData(lobby_, "hsm_dmg"), kDamageStock));
+}
+uint8_t Lobby::BoneFragilityPct() const {
+    return uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_bone"), 100), 0, int(kBoneFragilityMaxPct)));
+}
+uint8_t Lobby::DeadWeightPct() const {
+    return uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_dwt"), kWeightDefaultPct), 0, int(kWeightMaxPct)));
+}
 MatchConfig Lobby::config() const {
     MatchConfig c;
     if (!InLobby()) return c;
@@ -473,19 +645,19 @@ MatchConfig Lobby::config() const {
     c.winBy = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_winby"), 0), 0, 2));                     // none: Death
     c.propsOff = steam::LobbyData(lobby_, "hsm_props") == "0";                                              // none: On
     c.nameTagsOff = steam::LobbyData(lobby_, "hsm_ntag") == "0";                                           // none: On (an older host has no row)
-    c.classPower = SnapClassPower(IntOr(steam::LobbyData(lobby_, "hsm_cpow"), kClassPowerDefault));   // none: +15
+    c.classPower = ClassPower();
     c.stripOff = steam::LobbyData(lobby_, "hsm_strip") == "0";                                              // none: On
     c.giants = steam::LobbyData(lobby_, "hsm_giant") == "1";                                                // none: Off
     c.biteOff = steam::LobbyData(lobby_, "hsm_bite") == "0";                                                // none: On (an older host has no row)
     c.scaleFightsOff = steam::LobbyData(lobby_, "hsm_pscl") == "0";                                         // none: On (Scale fights)
     c.progressionOneLife = steam::LobbyData(lobby_, "hsm_life") == "1";
     c.vanillaGrabbing = steam::LobbyData(lobby_, "hsm_vgrab") == "1";
-    c.boneFragilityPct = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_bone"), 100), 0, int(kBoneFragilityMaxPct)));
+    c.boneFragilityPct = BoneFragilityPct();
     c.ownBodies = steam::LobbyData(lobby_, "hsm_body") == "1";                                             // none: Same for all
     c.keepKit = steam::LobbyData(lobby_, "hsm_keep") == "1";                                               // none: New each fight
     c.scenario = ScenarioFromKey(steam::LobbyData(lobby_, "hsm_scen"));                              // none: Standard
-    c.damagePct = uint16_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_dmg"), kDamageStock), 0, int(kDamageStock)));   // none: stock
-    c.deadWeightPct = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_dwt"), kWeightDefaultPct), 0, int(kWeightMaxPct)));     // none: 50%
+    c.damagePct = DamagePct();
+    c.deadWeightPct = DeadWeightPct();
     c.weaponWeightPct = uint8_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_wwt"), kWeightDefaultPct), 0, int(kWeightMaxPct)));   // none: 50%
     c.waveBreakS = uint16_t(std::clamp(IntOr(steam::LobbyData(lobby_, "hsm_wbrk"), 0), 0, 600));      // 0: the format's own
     {   // hsm_clrs is the seconds (the 30 s step); an older host wrote only hsm_clr, whole minutes (ClearGroundFromKeys). Neither: never.
@@ -653,14 +825,11 @@ void Lobby::PickMode(const ModeCard& mode) {
     }
 }
 
-static uint64_t BallotTime() {
-    using namespace std::chrono;
-    return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-}
 
 bool Lobby::ProposeMode(size_t card) {
     if (!IsHost() || ServerLobby() || steam::LobbyData(lobby_, "state") != "menu") return false;
-    const auto ids = steam::LobbyMembers(lobby_);
+    std::vector<steam::SteamId> ids;
+    for (const auto& m : members_) ids.push_back(m.id);
     if (!vote_.Start(owner_, card, {ids.begin(), ids.end()}, BallotTime(), CurrentModes())) return false;
     clearVoteAt_ = nextVotePoll_ = 0;
     sentBallot_ = vote_.view.Encode();
@@ -702,8 +871,8 @@ void Lobby::TickModeVote() {
         if (steam::LobbyOwner(lobby_) != v.owner || steam::LobbyData(lobby_, "state") != "menu") CancelModeVote();
         else {
             std::vector<std::pair<uint64_t, std::string>> answers;
-            for (const auto id : steam::LobbyMembers(lobby_))
-                answers.emplace_back(id, steam::MemberData(lobby_, id, "hsm_answer"));
+            for (const auto& m : members_)
+                answers.emplace_back(m.id, steam::MemberData(lobby_, m.id, "hsm_answer"));
             if (vote_.Tick(now, answers) == Result::Passed) {
                 const auto modes = CurrentModes();
                 if (ModeVote::Available(v.card, modes)) PickMode(modes[v.card]);
@@ -770,6 +939,11 @@ void Lobby::SetHideNames(bool on) {
 
 void Lobby::RefreshMembers() {
     steam::SteamId owner = steam::LobbyOwner(lobby_);
+    if (owner && owner != steam::MySteamId() && !Verified(owner)) {
+        Leave();
+        SetStatus("Steam could not verify the new host's Half Sword license.");
+        return;
+    }
     if (owner && owner != owner_) {           // host left and Steam promoted someone
         const steam::SteamId old = owner_;
         owner_ = owner;
@@ -789,6 +963,7 @@ void Lobby::RefreshMembers() {
         TickModeVote();
     }
     std::vector<steam::SteamId> ids = steam::LobbyMembers(lobby_);
+    std::erase_if(ids, [this](auto id) { return id != steam::MySteamId() && !Verified(id); });
     const bool synced = !members_.empty();   // the first refresh after Enter lists whoever was here: not "joined" lines
     for (const LobbyMember& m : members_) {
         if (std::find(ids.begin(), ids.end(), m.id) != ids.end() || m.id == steam::MySteamId()) continue;

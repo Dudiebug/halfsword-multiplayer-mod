@@ -100,7 +100,11 @@ bool ObjectSync::ShatterBroken(uint64_t id) const {
 // Plans the whole reset now (what each object is, from PlanReset) and queues the work; StepReset does it a few items a frame.
 void ObjectSync::MapReset(double nowMs, uint8_t flags) {
     if (!active_ || !adapter_) return;
-    if (!resetQueue_.empty()) { resetPerFrame_ = resetQueue_.size(); StepReset(nowMs); }   // a reset still running: finish it first
+    // MapReset runs outside the prop tick. A level weapon may now be in a sheath.
+    SheathOwners sheaths;
+    if (!levelWeapons_.empty())
+        for (UObject* fighter : adapter_->AllWillies()) sheaths.Add(fighter);
+    if (!resetQueue_.empty()) { resetPerFrame_ = resetQueue_.size(); StepReset(nowMs, &sheaths); }   // a reset still running: finish it first
     resetQueue_.clear();
     resetTally_ = ResetTally{};
     const char* what = (flags & kMapResetRematch) ? "rematch" : "round";
@@ -129,7 +133,7 @@ void ObjectSync::MapReset(double nowMs, uint8_t flags) {
         c.kind = ResetKind::LevelWeapon;
         c.haveStart = true;
         c.alive = adapter_->StillValid(w.actor, w.index);
-        c.held = c.alive && ObjectField(w.actor, 0) != nullptr;
+        c.held = c.alive && (ObjectField(w.actor, 0) || sheaths.Find(w.actor));
         c.classKnown = c.alive || !w.item.empty() || WeaponClassByHash(w.classHash, nowMs) != nullptr;
         const ResetAction a = PlanReset(c);
         resetTally_.Count(a);
@@ -143,12 +147,12 @@ void ObjectSync::MapReset(double nowMs, uint8_t flags) {
             resetQueue_.empty() ? size_t(0) : (resetQueue_.size() + resetPerFrame_ - 1) / resetPerFrame_);
 }
 
-void ObjectSync::StepReset(double nowMs) {
+void ObjectSync::StepReset(double nowMs, SheathOwners* outsideTick) {
     const size_t n = std::min(resetPerFrame_ ? resetPerFrame_ : resetQueue_.size(), resetQueue_.size());
     const std::vector<ResetItem> step(resetQueue_.begin(), resetQueue_.begin() + std::ptrdiff_t(n));
     resetQueue_.erase(resetQueue_.begin(), resetQueue_.begin() + std::ptrdiff_t(n));
     for (const ResetItem& it : step) {
-        if (it.isWeapon) { ResetWeapon(it.weapon, it.action, nowMs); continue; }
+        if (it.isWeapon) { ResetWeapon(it.weapon, it.action, nowMs, outsideTick); continue; }
         if (auto p = props_.find(it.id); p != props_.end()) ResetProp(it.id, p->second, it.action, nowMs);
     }
 }
@@ -255,11 +259,12 @@ void ObjectSync::ResetProp(uint64_t id, Prop& p, ResetAction action, double nowM
     props_.erase(id);                        // not "lost": nobody is told it was destroyed, every machine does the same
 }
 
-void ObjectSync::ResetWeapon(size_t i, ResetAction action, double nowMs) {
+void ObjectSync::ResetWeapon(size_t i, ResetAction action, double nowMs, SheathOwners* outsideTick) {
     if (i >= levelWeapons_.size()) return;
     LevelWeapon& w = levelWeapons_[i];
     if (action == ResetAction::Restore) {
-        if (adapter_->StillValid(w.actor, w.index)) PlaceActor(w.actor, w.at, w.rot);
+        if (adapter_->StillValid(w.actor, w.index) && !ObjectField(w.actor, 0) && (!outsideTick || !outsideTick->Find(w.actor)))
+            PlaceActor(w.actor, w.at, w.rot);
         return;
     }
     if (action != ResetAction::Respawn) return;

@@ -609,7 +609,27 @@ static void TestPasteText() {
     CHECK(PasteText("\xF0\x9F\x94\xA5 x\r\ny", 2).empty());
 }
 
+static void TestHeldOnEntry() {
+    ChatKeyState key;
+    key.Drain(true);   // W, the opening letter or Backspace held across chat entry
+    CHECK(!key.Fires(true, true, 10016, true));
+    CHECK(!key.Fires(true, false, 10500, true));
+    CHECK(!key.Fires(false, true, 10516, true));
+    CHECK(key.Fires(true, false, 10532, true));
+    CHECK(!key.Fires(true, false, 10931, true));
+    CHECK(key.Fires(true, false, 10932, true));
+    CHECK(!key.Fires(true, false, 10991, true));
+    CHECK(key.Fires(true, false, 10992, true));
+    key.Drain(true);   // focus returned with Enter held
+    CHECK(!key.Fires(true, false, 12000, false));
+    CHECK(!key.Fires(false, false, 12016, false));
+    CHECK(key.Fires(false, true, 12032, false));   // short tap
+    CHECK(key.Fires(true, true, 12048, false));
+    CHECK(!key.Fires(true, false, 13048, false));
+}
+
 int main() {
+    TestHeldOnEntry();
     TestUtf8FromUtf16();
     TestPasteText();
     TestUtf16();

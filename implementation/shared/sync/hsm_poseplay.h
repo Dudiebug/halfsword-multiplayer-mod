@@ -52,7 +52,6 @@ inline constexpr double kPlayRateSlew = 0.02;             // the playback clock 
 inline constexpr double kPlayBlendTauMs = 100.0;          // BLEND_TAU_MS, poseplay.rs:125
 inline constexpr double kPlayBlendMaxUu = 120.0;          // BLEND_MAX_UU, poseplay.rs:126
 inline constexpr double kPlayLeadMaxMs = 120.0;           // LEAD_MAX_MS, poseplay.rs:128
-inline constexpr double kPlayRestartBackMs = 2000.0;      // RESTART_BACK_MS, poseplay.rs:135
 inline constexpr size_t kPlayKeepFrames = 48;             // KEEP_FRAMES, poseplay.rs:136
 
 // What Sample() found, beyond the pose itself.
@@ -65,6 +64,7 @@ struct SampleInfo {
     double j95Ms = 0.0;           // current jitter estimate (95th percentile of arrival lateness)
     uint32_t playTsMs = 0;        // sender-clock time the pose was evaluated at
     double playTsExactMs = 0.0;   // the same, unrounded (the acceleration estimate divides by gaps of a few ms)
+    uint32_t shownTsMs = 0;       // held poses stop advancing even as the playback clock runs
 };
 
 namespace ppdetail {
@@ -334,6 +334,11 @@ inline void ExtrapolateFrame(const PoseFrame& newest, const PoseFrame& prev, dou
                 ExtrapolateSlot(h.pos, h.rot, h.vel, h.angVelDeg, dispT, decay, capUu, out.weapons[w].head.pos, out.weapons[w].head.rot,
                                  out.weapons[w].head.vel, out.weapons[w].head.angVelDeg);
         }  // else left as newest's values verbatim (already copied via `out = newest`)
+        // A newly appearing head lacks a previous sample and skipped the velocity decay above.
+        if (dt >= ext && newest.weapons[w].hasHead && !prev.weapons[w].hasHead) {
+            out.weapons[w].head.vel = V3{};
+            out.weapons[w].head.angVelDeg = V3{};
+        }
     }
 }
 
@@ -412,7 +417,14 @@ inline void RebuildVelocities(const PoseFrame* prev, PoseFrame& cur, const PoseF
     const double prevSpan = next ? kPlayRebuildMaxSpanMs : kPlayHermiteMaxGapMs;
     if (prev && (tc - static_cast<double>(prev->tsMs) <= 0 || tc - static_cast<double>(prev->tsMs) > prevSpan)) prev = nullptr;
     if (next && (static_cast<double>(next->tsMs) - tc <= 0 || static_cast<double>(next->tsMs) - tc > kPlayRebuildMaxSpanMs)) next = nullptr;
-    if (!prev && !next) return;
+    if (!prev && !next) {
+        // A former newest frame can still carry a backward difference across a long gap.
+        for (int i = 0; i < kPoseBones; ++i) if (kPoseHasBody[i] && !kPoseSendsVel[i]) {
+            cur.bones[i].vel = V3{};
+            cur.bones[i].angVelDeg = V3{};
+        }
+        return;
+    }
     const PoseFrame& a = prev ? *prev : cur;
     const PoseFrame& b = next ? *next : cur;
     const double dt = (static_cast<double>(b.tsMs) - static_cast<double>(a.tsMs)) / 1000.0;
@@ -436,7 +448,7 @@ public:
     void SetRateSlew(bool on) { rateSlew_ = on; }
 
     // Buffers `f` (sender clock f.tsMs) as received at local time rxMs. Returns false for an exact
-    // duplicate (a buffered frame with the same tsMs) or a frame at/before the already-sampled
+    // duplicate, a frame before the last cut, or a frame at/before the already-sampled
     // sender time and the newest buffered one -- poseplay.rs Push::Duplicate / Push::Late (poseplay.rs:224). Everything else,
     // including an out-of-order insert and a teleport/gap that resets the buffer (cut), is
     // accepted. A sender clock that steps far backwards restarts the whole stream first.
@@ -450,11 +462,15 @@ public:
             clock_.Reset();
             havePt_ = false;
             blend_.valid = false;
+            cutFloorMs_ = 0;
+            lastVitalsMs_.reset();
         }
         for (size_t i = 0; i < frames_.Size(); ++i) {
             if (frames_.At(i).tsMs == f.tsMs) return false;  // Duplicate, poseplay.rs:423-426
         }
-        clock_.Observe(rx, ts);  // poseplay.rs:429-430 -- observed even if this push turns out Late
+        clock_.Observe(rx, ts);  // even late poses count towards playout jitter
+        // Keep the old location out of the buffer even if playback is still behind the cut.
+        if (f.tsMs < cutFloorMs_) return false;
         const double newest = frames_.Empty() ? -std::numeric_limits<double>::infinity() : static_cast<double>(frames_.Back().tsMs);
         // Late: older than what is shown and than what is buffered. A frame newer than every buffered one is never late, though the
         // player ran past it: after a lasting rise in ping every frame came in behind the shown time, all were refused, and the
@@ -470,6 +486,7 @@ public:
                     // poseplay.rs:447-453: drop history, bump the cut counter, show the new place now.
                     frames_.Clear();
                     ++cutCounter_;
+                    cutFloorMs_ = f.tsMs;
                     cutPending_ = true;
                     havePt_ = false;
                 }
@@ -484,6 +501,13 @@ public:
         }
         if (rebuildVel_) RebuildAround(f.tsMs);
         UpdateDelay();
+        return true;
+    }
+
+    // Called after Push. A late body can still carry the newest vitals because most poses have no trailer.
+    bool AcceptVitals(uint32_t tsMs) {
+        if (frames_.Empty() || tsMs > frames_.Back().tsMs || (lastVitalsMs_ && tsMs <= *lastVitalsMs_)) return false;
+        lastVitalsMs_ = tsMs;
         return true;
     }
 
@@ -518,11 +542,15 @@ public:
         raw = PoseFrame{};
         ppdetail::Mode mode;
         double dtPastNewest = 0.0;
-        SampleFramesInto(at, senderNow, lead, raw, mode, dtPastNewest);
+        double shown = at;
+        SampleFramesInto(at, senderNow, lead, raw, mode, dtPastNewest, shown);
 
         BlendStep(ppdetail::FrameSlots{raw}, mode == ppdetail::Mode::Stale, mode == ppdetail::Mode::Interp, at, lead);
 
-        raw.tsMs = static_cast<uint32_t>(std::llround(std::clamp(at, 0.0, static_cast<double>(std::numeric_limits<uint32_t>::max()))));
+        const auto timestamp = [](double ms) {
+            return static_cast<uint32_t>(std::llround(std::clamp(ms, 0.0, static_cast<double>(std::numeric_limits<uint32_t>::max()))));
+        };
+        raw.tsMs = timestamp(at);
         if (info) {
             info->extrapolated = (mode == ppdetail::Mode::Extrap);
             info->stale = (mode == ppdetail::Mode::Stale);
@@ -532,6 +560,7 @@ public:
             info->j95Ms = clock_.J95();
             info->playTsMs = raw.tsMs;
             info->playTsExactMs = at;
+            info->shownTsMs = shown == at ? raw.tsMs : timestamp(shown);
         }
         cutPending_ = false;
         return true;
@@ -545,6 +574,8 @@ public:
         lastNow_ = 0.0;
         delay_ = kPlayDelayStartMs;
         cutCounter_ = 0;
+        cutFloorMs_ = 0;
+        lastVitalsMs_.reset();
         cutPending_ = true;  // nothing to blend from yet
         blend_ = ppdetail::BlendState{};
     }
@@ -603,19 +634,29 @@ private:
     }
 
     // poseplay.rs sample_frames_lead(), poseplay.rs:689-809 (dispatch to the four cases).
-    void SampleFramesInto(double at, double senderNow, double leadMs, PoseFrame& out, ppdetail::Mode& mode, double& dtPastNewest) const {
+    void SampleFramesInto(double at, double senderNow, double leadMs, PoseFrame& out, ppdetail::Mode& mode, double& dtPastNewest, double& shown) const {
         const size_t n = frames_.Size();
         const PoseFrame& newest = frames_.Back();
         const double newestTs = static_cast<double>(newest.tsMs);
         if (senderNow - newestTs > kPlayStaleMs) {
             out = newest;
+            shown = newestTs;
             mode = ppdetail::Mode::Stale;
             return;
         }
+        const auto hold = [&](const PoseFrame& frame) {
+            out = frame;
+            shown = frame.tsMs;
+            for (auto& b : out.bones) { b.vel = V3{}; b.angVelDeg = V3{}; }
+            for (auto& w : out.weapons) {
+                w.vel = V3{}; w.angVelDeg = V3{};
+                w.head.vel = V3{}; w.head.angVelDeg = V3{};
+            }
+            mode = ppdetail::Mode::Hold;
+        };
         const PoseFrame& oldest = frames_.Front();
         if (at <= static_cast<double>(oldest.tsMs)) {
-            out = oldest;
-            mode = ppdetail::Mode::Hold;
+            hold(oldest);
             return;
         }
         if (at >= newestTs) {
@@ -626,14 +667,12 @@ private:
                 const double span = newestTs - static_cast<double>(prev.tsMs);
                 if (span > 0.0 && span <= kPlayHermiteMaxGapMs) {
                     ppdetail::ExtrapolateFrame(newest, prev, dt, leadMs, out, mode);
+                    if (mode == ppdetail::Mode::Hold) shown = newestTs + kPlayExtrapMs + leadMs;
                     return;
                 }
             }
             // Single frame buffered, or the last two are too far apart to trust: hold, no motion.
-            out = newest;
-            for (auto& b : out.bones) { b.vel = V3{}; b.angVelDeg = V3{}; }
-            for (auto& w : out.weapons) { w.vel = V3{}; w.angVelDeg = V3{}; }
-            mode = ppdetail::Mode::Hold;
+            hold(newest);
             return;
         }
         size_t k = 0;
@@ -713,6 +752,8 @@ private:
     ppdetail::ClockState clock_;
     double delay_ = kPlayDelayStartMs;
     uint32_t cutCounter_ = 0;
+    uint32_t cutFloorMs_ = 0;
+    std::optional<uint32_t> lastVitalsMs_;
     bool cutPending_ = true;
     bool rebuildVel_ = false;
     bool havePt_ = false;

@@ -159,9 +159,20 @@ static void TestBossRoom() {
     RoomSpawn r; r.started = true;
     CHECK(NextStep(r, p, 0, 0) == SpawnStep::Retry);
     CHECK(FallbackPoint(pts, p, {{-5000, 0, 0}}) == std::optional<size_t>(2));
-    // no points at all: nothing to do
+    // The room can trigger before the director lists its points. A due boss still gets a retry.
     p = PlanBossRoom({}, {}, {{0, 0, 0}}, 0, none, kSpawnClearCm, kDirectorCap);
     CHECK(p.use.empty() && p.refused.empty());
+    RoomSpawn late; late.started = true;
+    CHECK(NextStep(late, p, 0, 100) == SpawnStep::Retry && !late.done);
+    CHECK(!late.Due(100 + kSpawnRetryMs - 1) && late.Due(100 + kSpawnRetryMs));
+    const SpawnPlan ready = PlanBossRoom(pts, {false, false, false}, {}, 0, none);
+    CHECK(ready.use.size() == 1 && NextStep(late, ready, 1, 100 + kSpawnRetryMs) == SpawnStep::Done && late.done);
+
+    RoomSpawn empty; empty.started = true;
+    for (int i = 1; i < kSpawnTries; ++i) CHECK(NextStep(empty, p, 0, empty.next) == SpawnStep::Retry);
+    CHECK(NextStep(empty, p, 0, empty.next) == SpawnStep::GiveUp && empty.done);
+    RoomSpawn ordinary;
+    CHECK(NextStep(ordinary, PlanSpawns({}, {}, {}, 0, none), 0, 0) == SpawnStep::Done);
 }
 
 int main() {

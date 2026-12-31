@@ -34,6 +34,7 @@
 #include "hsm_protocol.h"
 #include "session/hsm_authority.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <utility>
@@ -204,7 +205,10 @@ inline bool DropNoticed(LeaseLevel prev, uint8_t prevSlot, LeaseLevel now, uint8
 // Sent every tick, per simulating body, by whoever currently streams the object: the lessee when leased, otherwise
 // the host (a FREE object is the host's to simulate). Everyone else applies it to the body. objId names the object
 // (any of the three id kinds); body is its body index (hsm_object.h: root 0, then components in order).
-// Wire: 4 header + 8 objId + 1 body + 1 lessee + 4 time + 12 pos + 8 quat + 12 vel + 12 angVel = 62 bytes.
+// The fixed 38 bytes carry the transform, object, body, lessee and time. Each velocity adds 12 bytes
+// unless all three float bit patterns are zero. Rev 60 uses the two spare high bits of the lessee byte.
+static_assert(kMaxFighters <= 64);
+constexpr uint8_t kNoLinear = 0x40, kNoAngular = 0x80;
 constexpr uint8_t kMaxObjectBodies = 64;      // bodies per object; a body index is below this
 struct BodyStateMsg {
     uint64_t objId = 0;
@@ -218,21 +222,29 @@ struct BodyStateMsg {
 };
 
 inline std::vector<uint8_t> Encode(const BodyStateMsg& m) {
+    if (m.lessee & (kNoLinear | kNoAngular)) return {};
+    auto zero = [](float x, float y, float z) {
+        return !(std::bit_cast<uint32_t>(x) | std::bit_cast<uint32_t>(y) | std::bit_cast<uint32_t>(z));
+    };
+    const bool linear = !zero(m.vx, m.vy, m.vz), angular = !zero(m.wx, m.wy, m.wz);
     Writer w; w.buf.reserve(62); w.header(MsgType::BodyState);
-    w.u64(m.objId); w.u8(m.body); w.u8(m.lessee); w.u32(m.senderTimeMs);
+    w.u64(m.objId); w.u8(m.body); w.u8(m.lessee | (linear ? 0 : kNoLinear) | (angular ? 0 : kNoAngular)); w.u32(m.senderTimeMs);
     w.f32(m.px); w.f32(m.py); w.f32(m.pz);
     w.i16(m.rot.x); w.i16(m.rot.y); w.i16(m.rot.z); w.i16(m.rot.w);
-    w.f32(m.vx); w.f32(m.vy); w.f32(m.vz);
-    w.f32(m.wx); w.f32(m.wy); w.f32(m.wz);
+    if (linear) { w.f32(m.vx); w.f32(m.vy); w.f32(m.vz); }
+    if (angular) { w.f32(m.wx); w.f32(m.wy); w.f32(m.wz); }
     return std::move(w.buf);
 }
 inline bool Decode(const uint8_t* d, size_t n, BodyStateMsg& m) {
     Reader r(d, n); MsgType t; if (!r.header(t) || t != MsgType::BodyState) return false;
-    m.objId = r.u64(); m.body = r.u8(); m.lessee = r.u8(); m.senderTimeMs = r.u32();
+    m.objId = r.u64(); m.body = r.u8(); const uint8_t slot = r.u8();
+    m.lessee = slot & 0x3F; m.senderTimeMs = r.u32();
     m.px = r.f32(); m.py = r.f32(); m.pz = r.f32();
     m.rot.x = r.i16(); m.rot.y = r.i16(); m.rot.z = r.i16(); m.rot.w = r.i16();
-    m.vx = r.f32(); m.vy = r.f32(); m.vz = r.f32();
-    m.wx = r.f32(); m.wy = r.f32(); m.wz = r.f32();
+    if (slot & kNoLinear) m.vx = m.vy = m.vz = 0;
+    else { m.vx = r.f32(); m.vy = r.f32(); m.vz = r.f32(); }
+    if (slot & kNoAngular) m.wx = m.wy = m.wz = 0;
+    else { m.wx = r.f32(); m.wy = r.f32(); m.wz = r.f32(); }
     if (!r.done() || !ValidPropId(m.objId) || m.body >= kMaxObjectBodies || m.lessee >= kMaxFighters) return false;
     if (std::fabs(m.px) > kMaxPropCoord || std::fabs(m.py) > kMaxPropCoord || std::fabs(m.pz) > kMaxPropCoord) return false;
     if (std::fabs(m.vx) > kMaxPropSpeed || std::fabs(m.vy) > kMaxPropSpeed || std::fabs(m.vz) > kMaxPropSpeed) return false;

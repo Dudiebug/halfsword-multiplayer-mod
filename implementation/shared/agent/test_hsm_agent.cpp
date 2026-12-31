@@ -22,6 +22,12 @@ static void TestCmdArg() {
     CHECK(CmdArgInt("-hsmport=abc", "hsmport", 1, 100, 65535) == 1);           // garbage -> fallback
     CHECK(CmdArgInt("-hsmport=99", "hsmport", 1, 100, 65535) == 1);            // out of range -> fallback
     CHECK(CmdArgInt("", "hsmport", 7, 100, 65535) == 7);
+    CHECK(!LauncherClassPick("game.exe") && !LauncherClassPick("game.exe -hsmrole=steam"));
+    CHECK(!LauncherClassPick("game.exe -hsmbuild=") && !LauncherClassPick("game.exe -hsmclasspick=0"));
+    for (const char* launch : {"game.exe -hsmclasspick=1", "game.exe -hsmrole=steam -hsmbuild=Old_Scar"}) {
+        CHECK(LauncherClassPick(launch));
+        CHECK(!LauncherClassPick(RelaunchArgs(launch, 42, false)));
+    }
 }
 
 static void TestParseCommand() {

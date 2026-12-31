@@ -17,6 +17,7 @@
 // (with a bolt of its own) and Event Shoot, so everyone sees the bolt go in and leave.
 // Game thread only.
 #pragma once
+#include "combat/hsm_contact_probe.h"
 #include "combat/hsm_crossbow_fx.h"
 #include "combat/hsm_fx.h"
 #include "combat/hsm_paintgate.h"
@@ -61,7 +62,7 @@ public:
     void Forget(uint8_t entity);
     // Every frame: reports the crossbow changes of fighters simulated here (a few field reads per held crossbow), then
     // makes the armour changes Apply left waiting (T5), each once its fighter's vertex-paint queue has been quiet.
-    void Tick();
+    void Tick(combat::BoltSamples* probe);
     std::string HealthLine();                                        // since the previous call
 
 private:
@@ -83,7 +84,7 @@ private:
     bool StopBite(ue::ScriptCall& c);          // pre-hook on BP_Constraint_Bite_C ReceiveBeginPlay: true blocks it (the Biting row Off)
     void SendHitSound(uint8_t entity, ue::UObject* willie, ue::ScriptCall& c, double damageRawScaled);
     void ApplyVoice(const combat::PaintFxMsg& m, ue::UObject* standIn);
-    void CrossbowTick();                                             // the owner's side: poll, report changes
+    void CrossbowTick(combat::BoltSamples* probe);                   // the owner's side: poll, report changes
     void ApplyCrossbow(const combat::PaintFxMsg& m, ue::UObject* standIn);
     void CrossbowOwedTick();                                         // #4118: brings a stand-in that holds its crossbow again to the kept state
     ue::UObject* StandInCrossbow(ue::UObject* standIn, int hand);    // the hand named, else the other one
@@ -141,6 +142,7 @@ private:
     // T5: the game's paint tasks read a fighter's skinned mesh on worker threads; an armour piece taken off or put on
     // under them frees what they read. Every armour change waits here for a quiet paint queue (combat/hsm_paintgate.h).
     combat::ArmourHold armourHeld_;
+    std::array<combat::DamageWound0615, kMaxWillies + 1> damageWounds_{};
     combat::PaintGate gate_;                                         // quiet time before an armour change; no blood right after one
     struct Held { combat::PaintFxMsg m; double since = 0; };
     std::vector<Held> woundRetry_;                                   // wounds whose stand-in's Box Vertex Paint gate was shut (Tick retries them)
@@ -151,6 +153,7 @@ private:
         ue::UObject* crossbow = nullptr; int32_t index = -1; combat::CrossbowState state;
         ue::UObject* bolt = nullptr; int32_t boltIndex = -1; double seatedMs = 0;   // the bolt seen seated (#3440 log)
     };
+    void LogRelease(uint8_t e, const CrossbowWatch& w);
     void LogBolt(bool seated, uint8_t e, int hand, CrossbowWatch& w);   // #3440: a bolt seated or lost
     static constexpr int kBoltLogsPerLevel = 24;
     int boltLogs_ = 0;
@@ -159,7 +162,10 @@ private:
     std::unordered_map<const ue::UClass*, bool> crossbowClass_;      // a weapon class with String Loaded and Bolt Loaded
     // #4118: a crossbow report that reached a stand-in holding no crossbow, kept as the owner's state after it (the last
     // one wins) until the stand-in holds one again or kCrossbowOwedMs passes.
-    struct CrossbowOwed { bool owed = false; int hand = 0; uint16_t seq = 0; double since = 0; combat::CrossbowTarget target; };
+    struct CrossbowOwed {
+        bool owed = false; int hand = 0; uint16_t seq = 0; double since = 0; combat::CrossbowTarget target;
+        ObjRef shooter{}, bow{}, bolt{};   // #5480: a shot waiting for this stand-in's own bolt to seat
+    };
     std::array<CrossbowOwed, kMaxWillies + 1> crossbowOwed_{};
     uint64_t crossbowKept_ = 0, crossbowCaughtUp_ = 0, crossbowOwedLapsed_ = 0;
 };

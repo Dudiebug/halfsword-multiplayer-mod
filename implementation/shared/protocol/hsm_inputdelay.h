@@ -4,7 +4,7 @@
 // interval) after it was given; the host's own input acts at once. The host delays its own fighter's input by the median
 // of what the clients lose, so the fight is even. Set in HSMMod.ini only.
 #pragma once
-#include "hsm_protocol.h"
+#include "hsm_input.h"
 #include <algorithm>
 #include <cmath>
 #include <array>
@@ -155,8 +155,6 @@ public:
     }
     void Clear() { actions_.clear(); for (auto& q : axes_) q.clear(); zeroSet_.fill(false); held_ = 0; }
 private:
-    static constexpr uint32_t kMoveKeyMask = (1u << uint32_t(Action::KeyForward)) | (1u << uint32_t(Action::KeyBack)) |
-                                             (1u << uint32_t(Action::KeyLeft)) | (1u << uint32_t(Action::KeyRight));
     static constexpr bool IsMoveAxis(size_t i) { return i == size_t(Axis::MoveForward) || i == size_t(Axis::MoveRight); }
     uint32_t held_ = 0;
     struct Act { uint32_t at; uint8_t action; bool pressed; };

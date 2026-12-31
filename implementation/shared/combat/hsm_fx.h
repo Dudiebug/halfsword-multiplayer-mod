@@ -282,6 +282,26 @@ inline Xform FxFromBone(const Xform& bone, const Xform& local) {
     return w;
 }
 
+// In 0.6.1.5 Get Damage raises Latest Damage Raw only after the wound gate passes
+// (Willie_BP.cpp:4469-4471). Equal damage is rejected until the game's delayed reset.
+// A shockwave can call Get Damage again before that gate (:4359). Its return becomes the
+// outer call's baseline, even when the inner wound was at the origin and was never sent.
+struct DamageWound0615 {
+    const void* actor = nullptr;
+    double latest = -1;
+
+    void Before(const void* self, const double* value) {
+        actor = self;
+        latest = value ? *value : -1;
+    }
+    bool After(const void* self, const double* value, double scaled) {
+        const bool advanced = self && actor == self && value && latest >= 0 && *value > latest &&
+                              *value == scaled && std::isfinite(scaled);
+        Before(self, value);
+        return advanced;
+    }
+};
+
 // Get Damage's own paint radius when it has no Hit Box: clamp((Damage Raw Scaled + |Impulse|) * 0.005, 3, 10).
 inline double WoundRadius(double damageRawScaled, double impulseLen) {
     return std::clamp((damageRawScaled + impulseLen) * 0.005, 3.0, 10.0);

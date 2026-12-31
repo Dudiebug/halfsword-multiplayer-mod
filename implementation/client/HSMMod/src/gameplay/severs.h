@@ -49,6 +49,7 @@ class Severs {
 public:
     struct Env {
         std::function<uint8_t(const ue::UObject*)> ownedEntity;          // the entity of a fighter simulated here, 0 if none
+        ReplayBody::Check checkBody;
         std::function<ue::UObject*(uint8_t)> ownedActor;                 // the live Willie of an entity simulated here
         std::function<void(const combat::SeverClaim&)> sendSever;        // a sever captured here (the session routes it)
         std::function<void(const combat::SeverClaim&)> sendNotice;       // an own cut of a fighter simulated here
@@ -98,6 +99,8 @@ private:
         double untilMs = 0;
         bool standIn = false;
         bool late = false;
+        ReplayBody body{};
+        bool awaitingControl = false;
     };
     struct BlockedOnMine {      // a stand-in's Initiate blocked on a fighter simulated here: its Delayed is blocked too
         ue::UObject* willie = nullptr;
@@ -147,7 +150,7 @@ private:
     void CallDelayed(DueDelayed& d);
     void DestroyBoxes(const Rebuilt& a);
     void Show(const combat::SeverClaim& c, double nowMs, bool late, bool retry = false);
-    void Mine(const combat::SeverClaim& c, double nowMs, bool retry);
+    void Mine(const combat::SeverClaim& c, double nowMs, bool retry, ReplayBody body = {});
     void RunRetries(double nowMs);
     void ScanOurBlades(uint8_t entity, ue::UObject* willie);
     void SendStuck(uint8_t entity, combat::StrikeSource source, Hand& h, ue::UObject* constraint, uint8_t victim);

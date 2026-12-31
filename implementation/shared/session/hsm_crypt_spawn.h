@@ -110,10 +110,10 @@ inline const char* SpawnStepName(SpawnStep s) {
 
 // After a plan was tried and `spawned` fighters came of it: Done (one spawned, or nothing was waiting: every roll failed, as an
 // empty room in the game), Retry (asked again at r.next; also when planned points spawned nothing: the director's own cap
-// check or a failed call), Fallback (the tries are used up: spawn at FallbackPoint) or GiveUp (only the cap was in the way).
+// check or a failed call, or a due boss with no points yet), Fallback (spawn at FallbackPoint) or GiveUp (no point to try).
 inline SpawnStep NextStep(RoomSpawn& r, const SpawnPlan& p, int spawned, uint32_t now) {
     ++r.tries;
-    if (spawned > 0 || (p.use.empty() && p.refused.empty() && p.capped == 0)) { r.done = true; return SpawnStep::Done; }
+    if (spawned > 0 || (!p.bossForced && p.use.empty() && p.refused.empty() && p.capped == 0)) { r.done = true; return SpawnStep::Done; }
     if (r.tries < kSpawnTries) { r.next = now + kSpawnRetryMs; return SpawnStep::Retry; }
     r.done = true;
     return p.refused.empty() && p.use.empty() ? SpawnStep::GiveUp : SpawnStep::Fallback;

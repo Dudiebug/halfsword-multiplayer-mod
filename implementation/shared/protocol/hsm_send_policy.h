@@ -53,8 +53,10 @@ inline bool SendBatches(const uint8_t* d, size_t n, bool reliable) {
 // kMaxBatchItems is one Batch, and a message that would be alone in one (the last of a tick, or one too big to share)
 // goes as itself: a Batch of one only adds its 7 bytes.
 inline std::vector<std::vector<uint8_t>> PackBatches(std::vector<std::vector<uint8_t>>&& msgs) {
+    if (msgs.size() <= 1) return std::move(msgs);
     std::vector<std::vector<uint8_t>> out;
     for (size_t i = 0; i < msgs.size();) {
+        if (i + 1 == msgs.size()) { out.push_back(std::move(msgs[i])); break; }
         std::vector<uint8_t> b;
         const size_t k = EncodeBatch(msgs.data() + i, msgs.size() - i, b);
         if (k >= 2) { out.push_back(std::move(b)); i += k; }

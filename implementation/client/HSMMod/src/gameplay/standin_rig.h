@@ -44,11 +44,13 @@ public:
     ue::UObject* Willie() const { return willie_; }
     bool StillValid() const;                       // the bound Willie and its Mesh are still the live objects they were
 
-    // Reads this frame's physics state. frame (optional): every bone with velocities and the held weapons (slot 0 =
+    // The recorder and twin read all body velocities. The owner passes kPoseSendsVel to skip unused engine calls.
+    // frame (optional) receives every bone, the requested velocities and the held weapons (slot 0 =
     // "Weapon R", hand 0; slot 1 = "Weapon L", hand 1), as the owner streams them. now (optional): the bodies the
     // servo drives (bone transforms, weapon roots, centres of mass, the contact bodies' velocities), slot for slot.
     // False if the rig is not valid.
-    bool Read(uint32_t tsMs, uint16_t stepUs, sync::PoseFrame* frame, sync::FighterNow* now);
+    bool Read(uint32_t tsMs, uint16_t stepUs, sync::PoseFrame* frame, sync::FighterNow* now,
+              const std::array<bool, sync::kPoseBones>& velocities = sync::kPoseHasBody);
     // The actor of the weapon in slot w when the last Read found it held (nullptr otherwise): what the owner's pose names by id.
     ue::UObject* HeldWeaponActor(int w) const { return w >= 0 && w < sync::kPoseWeapons && weapons_[w].read ? weapons_[w].actor : nullptr; }
     // Blade tip of the weapon in slot w as of the last Read (false when that slot was not read or has no tip).

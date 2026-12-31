@@ -16,5 +16,10 @@ static void TestStockLoopsOnly() {
 
 int main() {
     TestStockLoopsOnly();
+    CHECK(hsm::death::SkipReplicaLoop("Throat_Gurgling_Cue", 1));
+    CHECK(hsm::death::SkipReplicaLoop("heavy_exertion_Cue", 7));
+    CHECK(!hsm::death::SkipReplicaLoop("Death_Throat_Cue", 1));
+    CHECK(!hsm::death::SkipReplicaLoop("Throat_Gurgling_Cue", 6));  // fallen and knocked out
+    CHECK(!hsm::death::SkipReplicaLoop("Throat_Gurgling_Cue", 0));  // fresh life
     return g_fail;
 }

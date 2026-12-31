@@ -3,6 +3,7 @@
 #include "gameplay/combat_sync.h"
 #include "gameplay/crypts_layout.h"
 #include "gameplay/damage_pin.h"
+#include "gameplay/standin_slots.h"
 #include "gameplay/world_context.h"
 #include "hsm_chat.h"
 #include "hsm_owner.h"
@@ -18,6 +19,7 @@
 #include "session/hsm_crypt_loot.h"
 #include "session/hsm_fighter_park.h"
 #include "session/hsm_ground_clear.h"
+#include "session/hsm_paint_census.h"
 #include "session/hsm_gvas.h"
 #include "sync/hsm_gore.h"
 #include "ue/hook.h"
@@ -36,12 +38,27 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <span>
 
 namespace hsm::game {
 using namespace hsm::ue;
 namespace {
 
 struct FObjArray { UObject** data = nullptr; int32_t num = 0, max = 0; };
+
+// GetAttachedActors fills its own TArray. Release its storage through UE after the reader has copied the actor pointers.
+void ReadAttachments(UObject* who, bool recursive, auto read) {
+    Call att(who, "GetAttachedActors");
+    att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", recursive);
+    if (!att.invoke()) return;
+    auto* out = static_cast<FObjArray*>(att.paramPtr("OutActors"));
+    if (!out) return;
+    struct Release {
+        Call& call; FObjArray* value;
+        ~Release() { if (FProperty* prop = FindProperty(call.function(), "OutActors")) ClearPropertyValue(prop, value); }
+    } release{att, out};
+    if (out->data && out->num > 0 && out->num <= 256) read(std::span<UObject* const>(out->data, size_t(out->num)));
+}
 
 // The fighter holding or carrying a modular weapon. Build 24185754 (0.6.1.5) keeps one object in "Parent Actor": a pick-up
 // overwrites it, a drop clears it. It is shown as a one-entry list so the callers below stay the same. Null when the
@@ -153,6 +170,11 @@ FQuat Conj(const FQuat& q) { return { -q.x, -q.y, -q.z, q.w }; }
 }  // namespace
 
 bool Adapter::Resolve(UObject* worldContext) {
+    // The old level owns its fighters, even while their slots still exist during travel.
+    if (world_ != worldContext && !parked_.empty()) {
+        HSM_LOG("adapter: level changed with %zu parked fighter(s), forgotten with the old world", parked_.size());
+        parked_.clear();
+    }
     world_ = worldContext;
     if (!statics_) if (UObject* c = FindObject("GameplayStatics", "Class")) statics_ = DefaultObject(reinterpret_cast<UClass*>(c));
     return statics_ != nullptr && world_ != nullptr;
@@ -452,7 +474,10 @@ bool Adapter::BoneLocation(UObject* willie, const char* bone, FVector& out) {
     UObject* mesh = willie ? MeshOf(willie) : nullptr;
     if (!mesh || !bone) return false;
     Call c(mesh, "GetSocketLocation");
-    c.setName("InSocketName", MakeName(bone));
+    // ResolveBones already interned the body names. An early HUD pass or another socket still uses the engine lookup.
+    const auto it = std::find(boneNames_.begin(), boneNames_.end(), bone);
+    const FName name = it == boneNames_.end() ? FName{} : bones_[size_t(it - boneNames_.begin())];
+    c.setName("InSocketName", name.index ? name : MakeName(bone));
     if (!c.invoke()) return false;
     out = c.get<FVector>("ReturnValue");
     return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
@@ -495,11 +520,9 @@ std::vector<UObject*> Adapter::BodiesAndGear() {
     std::vector<UObject*> bodies = AllWillies();
     for (UObject* w : bodies) {
         out.push_back(w);
-        Call att(w, "GetAttachedActors");
-        att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
-        FObjArray* arr = att.invoke() ? static_cast<FObjArray*>(att.paramPtr("OutActors")) : nullptr;
-        if (arr && arr->num > 0 && arr->num <= 256)
-            for (int32_t i = 0; i < arr->num; ++i) if (arr->data[i]) out.push_back(arr->data[i]);
+        ReadAttachments(w, true, [&](auto actors) {
+            for (UObject* a : actors) if (a) out.push_back(a);
+        });
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
@@ -901,24 +924,9 @@ void Adapter::ClearPain(UObject* willie) {
     SetBool(willie, "Pain Shock", false);
 }
 
-// No Dislocation, every frame. Dislocation Blocked is the one gate of Dislocate Bone (Willie_BP.cpp:3754), but the game clears
-// it itself half a second after a spawn, a grab or a stuck blade (Event Block Bone Dislocation, :15501 and :20372), so a
-// write every 100 ms leaves frames where the meters fill (up to 0.1 a frame). A meter that started to fill is emptied,
-// unless the joint is loose already (a hit broke it): that meter is what healing runs down (Restore Bone).
+// 0.6.1.5 has the spine gate but none of the six 0.7 joint meters.
 void Adapter::HoldNoDislocation(UObject* willie) {
-    struct Joint { const char* meter; const char* a; const char* b; };
-    static constexpr Joint kJoints[] = {
-        { "Neck Dislocation State", "Neck Dislocated", "Neck Snapped" },  { "Arm R Dislocation State", "Arm R Dislocated", "Arm R Broken" },
-        { "Arm L Dislocation State", "Arm L Dislocated", "Arm L Broken" }, { "Back Dislocation State", "Spine Dislocated", "Back Broken" },
-        { "Leg R Dislocation State", "Leg R Dislocated", "Leg R Broken" }, { "Leg L Dislocation State", "Leg L Dislocated", "Leg L Broken" } };
-    if (!willie) return;
-    SetBool(willie, "Block Spine Breaking", true);
-    for (const Joint& j : kJoints) {
-        bool a = false, b = false;
-        GetBool(willie, j.a, a); GetBool(willie, j.b, b);
-        if (a || b) continue;
-        if (double* const meter = Field<double>(willie, j.meter)) *meter = 0.0;
-    }
+    if (willie) SetBool(willie, "Block Spine Breaking", true);
 }
 
 // Strength and Muscle on this player's own fighter, from the lobby's build or their own. The same steps as the forced build (ApplyBuildLive).
@@ -1332,9 +1340,15 @@ bool Adapter::BeingDestroyed(UObject* o) {
     return pc->invoke(o) && pc->take<bool>(0);
 }
 
+namespace {
+// Deferred cleanup can outlive a session. Always check destruction flags before touching a parked actor.
+bool LiveForCleanup(UObject* o, int32_t index) {
+    return o && ObjectAt(index) == o && !IsGarbage(o) && !Adapter::BeingDestroyed(o);
+}
+}  // namespace
+
 bool Adapter::StillValid(UObject* o, int32_t index) const {
-    if (!o || index < 0 || ObjectAt(index) != o) return false;
-    return !destroyAware_ || (!IsGarbage(o) && !BeingDestroyed(o));
+    return destroyAware_ ? LiveForCleanup(o, index) : o && ObjectAt(index) == o;
 }
 
 // What a fighter carries: its held and sheathed weapons, quiver, feet and fists, and every actor attached to it (armour). The
@@ -1349,11 +1363,7 @@ std::vector<UObject*> Adapter::CarriedActors(UObject* willie) {
     for (const char* f : {"Sapwned R Hand Weapon Upper Body", "Sapwned L Hand Weapon Upper Body", "Weapon Slot R 1", "Weapon Slot R 2", "Weapon Slot Back", "Weapon Slot L 1", "Weapon Slot L 2"})
         if (UObject* o = ObjectIn(Field<UObject*>(willie, f)))
             if (HasWeaponParent(WeaponParents(o), willie)) carried.push_back(o);
-    Call att(willie, "GetAttachedActors");
-    att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
-    if (att.invoke())
-        if (FObjArray* arr = static_cast<FObjArray*>(att.paramPtr("OutActors")); arr && arr->num > 0 && arr->num <= 256)
-            for (int32_t i = 0; i < arr->num; ++i) carried.push_back(arr->data[i]);
+    ReadAttachments(willie, true, [&](auto actors) { carried.insert(carried.end(), actors.begin(), actors.end()); });
     std::sort(carried.begin(), carried.end());
     carried.erase(std::unique(carried.begin(), carried.end()), carried.end());
     return carried;
@@ -1457,12 +1467,13 @@ hsm::PaintQueueState Adapter::PaintTasksQueued(UObject* willie) {
 void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms, hsm::PaintQueueState paintState) {
     int destroyed = 0;
     for (auto& [a, i] : pk.carried) {
-        if (!StillValid(a, i)) continue;
+        if (!LiveForCleanup(a, i)) continue;
         DestroyActor(a);
         ++destroyed;
     }
-    const std::string name = ObjectName(pk.willie);
-    if (StillValid(pk.willie, pk.index)) {
+    std::string name = "(gone)";
+    if (LiveForCleanup(pk.willie, pk.index)) {
+        name = ObjectName(pk.willie);
         if (pk.hair) DestroySettledHair(pk.willie);   // the order the game uses: the groom, then the fighter
         DestroyActor(pk.willie);
     }
@@ -1471,7 +1482,7 @@ void Adapter::FinishDestroy(Parked& pk, const char* why, double t0Ms, hsm::Paint
 }
 
 void Adapter::DestroyFighter(UObject* willie, int32_t index) {
-    if (!StillValid(willie, index)) return;
+    if (!LiveForCleanup(willie, index)) return;
     for (const Parked& pk : parked_) if (pk.willie == willie && pk.index == index) return;   // already on its way
     const double t0 = NowMsLocal();
     Parked pk;
@@ -1504,7 +1515,7 @@ void Adapter::DestroyFighter(UObject* willie, int32_t index) {
     Call(willie, "SetActorHiddenInGame").set<bool>("bNewHidden", true).invoke();
     Call(willie, "SetActorEnableCollision").set<bool>("bNewActorEnableCollision", false).invoke();
     for (auto& [a, i] : pk.carried) {
-        if (!StillValid(a, i)) continue;
+        if (!LiveForCleanup(a, i)) continue;
         Call(a, "SetActorHiddenInGame").set<bool>("bNewHidden", true).invoke();
         Call(a, "SetActorEnableCollision").set<bool>("bNewActorEnableCollision", false).invoke();
     }
@@ -1525,7 +1536,7 @@ void Adapter::TickDeferredDestroys() {
     const double now = NowMsLocal();
     for (auto it = parked_.begin(); it != parked_.end();) {
         Parked& pk = *it;
-        if (!StillValid(pk.willie, pk.index)) { it = parked_.erase(it); continue; }   // gone with the level
+        if (!LiveForCleanup(pk.willie, pk.index)) { it = parked_.erase(it); continue; }   // gone with the level
         // Missing paint reflection cannot become a safe queue read by polling it every frame. The fighter stays hidden in
         // quarantine, while a transient unknown result continues through ParkTick and may recover on a later read.
         if (pk.paintQuarantined && pk.paintState == hsm::PaintQueueState::Unavailable) { ++it; continue; }
@@ -1955,7 +1966,7 @@ constexpr const char* kStockScreens[] = {"UI_DED_C", "UI_DeathDoor_C", "UI_WinSc
 constexpr const char* kOwnerMatchScreens[] = {"UI_Lose_C", "UI_GiveUp_C", "UI_NextFIght_C", "UI_EE_C"};   // UI_EE (build 26568321) pauses too (UI_EE.cpp:19)
 bool g_suppressScreens = false;
 bool g_suppressOwnerScreens = false;
-bool g_swallowPause = false;
+bool (*g_pausePanelReady)() = nullptr;
 bool g_swallowHub = false;      // loadout_trial: the Tavern's hub menu never constructs in a session match (SwallowTavernHub)
 bool g_screenHooks = false;
 
@@ -2259,9 +2270,11 @@ std::string Adapter::PaintQueueCensus() {
     static UObject* queue = nullptr;
     static int32_t queueIndex = -1;
     static bool membersLogged = false;
+    static PaintCounterHistory history;
     static uint64_t nextLookMs = 0;
-    if (!queue || !StillValid(queue, queueIndex)) {   // one per process (a game-instance subsystem holds it); found again if not
+    if (!queue || !LiveForCleanup(queue, queueIndex)) {   // one per process (a game-instance subsystem holds it); found again if not
         queue = nullptr;
+        history = {};
         const uint64_t now = GetTickCount64();
         if (now < nextLookMs) return {};
         nextLookMs = now + 60000;                       // a whole-object scan: at most once a minute while it is missing
@@ -2282,8 +2295,11 @@ std::string Adapter::PaintQueueCensus() {
         }
         HSM_LOG("paint queue: %s, %d bytes; members: %s", ObjectName(queue).c_str(), size, m.empty() ? "(none)" : m.c_str());
     }
-    std::string out = " | paint queue:";
     const uint8_t* base = reinterpret_cast<const uint8_t*>(queue);
+    int32_t counter = -1;
+    if (size >= 0x1BC && ReadableMem(base + 0x1B8, 4)) std::memcpy(&counter, base + 0x1B8, 4);
+    // Keep the counter ahead of the map names so it fits in the 200-byte crash snapshot.
+    std::string out = " | paint queue: " + history.Sample(counter);
     for (const FProperty* p : props) {
         if (PropertyType(p) != "MapProperty") continue;
         const int32_t off = PropertyOffset(p);
@@ -2295,9 +2311,6 @@ std::string Adapter::PaintQueueCensus() {
         const bool sane = num >= 0 && max >= num && max < (1 << 24) && freeCount >= 0 && freeCount <= num;
         out += " " + PropertyName(p) + " " + (sane ? std::to_string(num - freeCount) : std::string("?"));
     }
-    int32_t counter = 0;   // the task id, 1..99,999 then back to 1 (AddTask, cmp eax,0x186A0)
-    if (size >= 0x1BC && ReadableMem(base + 0x1B8, 4)) std::memcpy(&counter, base + 0x1B8, 4);
-    out += ", id counter " + std::to_string(counter);
     return out;
 }
 
@@ -2589,7 +2602,7 @@ UObject* Adapter::OpenStockScreen(const std::string& objectPath, const std::stri
     }
     Call(w, "AddToViewport").set<int32_t>("ZOrder", 99).invoke();
     // The pause-screen search finds it at once: it is the widget that counts as the open menu now.
-    pauseOpen_ = true; pauseWidget_ = w; pauseWidgetIndex_ = ObjectIndex(w); pauseIsMenu_ = false;
+    pauseOpen_ = true; pauseWidget_ = w; pauseWidgetIndex_ = ObjectIndex(w); pauseIsMenu_ = objectPath == kStockPauseClassPath;
     pauseCheckAt_ = 0; pauseScanAt_ = 0; pauseArmedUntil_ = GetTickCount() + 2000;
     HSM_LOG("adapter: opened the game's screen %s", objectPath.c_str());
     return w;
@@ -2663,7 +2676,7 @@ UObject* Adapter::FighterOf(UObject* actor) {
     return nullptr;
 }
 
-std::vector<UObject*> Adapter::AllWillies() {
+std::vector<UObject*> Adapter::AllWillies(std::vector<UObject*>* cellar) {
     std::vector<UObject*> out;
     // Destroyed fighters stay in the object array until garbage collection; once the destroy is over only their
     // garbage flag tells them apart (the purges destroyed them again every second, test 2).
@@ -2671,24 +2684,51 @@ std::vector<UObject*> Adapter::AllWillies() {
     // Zombies format's bots are invisible to every scan (#561). One pass over the object array for both, each class named
     // once; fighters first, then zombies, as two scans gave them.
     std::vector<UObject*> zombies;
-    std::unordered_map<const UClass*, int> kindOf;   // 0 neither, 1 Willie_BP_C, 2 zombie
+    // Keep only class identities between scans. A nested scan during BeingDestroyed starts with its own map.
+    auto kindOf = std::exchange(fighterClasses_, {});
+    const UClass* last = nullptr;
+    int kind = 0;
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* w = ObjectAt(i);
         if (!w || IsDefaultObject(w) || IsGarbage(w)) continue;
         const UClass* c = ClassOf(w);
-        auto it = kindOf.find(c);
-        if (it == kindOf.end()) {
-            int kind = 0;
-            if (LiveClass(c)) {
-                const std::string name = ObjectName(reinterpret_cast<const UObject*>(c));
-                kind = name == kWillieClass ? 1 : name == kZombieClass ? 2 : 0;
+        if (!c) continue;
+        if (c != last) {
+            auto it = kindOf.find(c);
+            if (it == kindOf.end()) it = kindOf.emplace(c, FighterClass{}).first;
+            FighterClass& entry = it->second;
+            if (!entry.seen) {
+                entry.seen = true;
+                // Check the saved slot before reading the class. An address or slot can be reused after travel.
+                const auto* cls = reinterpret_cast<const UObject*>(c);
+                if (entry.kind != 0 || !util::CacheEntryCurrent(entry.id, c, ObjectAt(entry.id.index), [cls] { return IdentityOf(cls); })) {
+                    if (LiveClass(c)) {
+                        entry.id = IdentityOf(cls);
+                        const std::string name = ObjectName(cls);
+                        entry.kind = name == kWillieClass ? 1 : name == kZombieClass ? 2 :
+                                     (name == kCellarScriptClass || name == kCellarBarrelClass) ? 3 : 0;
+                    } else {
+                        entry.id = {};
+                        entry.kind = 0;
+                    }
+                }
             }
-            it = kindOf.emplace(c, kind).first;
+            kind = entry.kind;
+            last = c;
         }
-        if (it->second == 0) continue;
+        if (kind == 0) continue;
+        if (kind == 3) {
+            if (cellar) cellar->push_back(w);
+            continue;
+        }
         if ((destroyAware_ && BeingDestroyed(w)) || IsParked(w)) continue;
-        (it->second == 1 ? out : zombies).push_back(w);
+        (kind == 1 ? out : zombies).push_back(w);
     }
+    for (auto it = kindOf.begin(); it != kindOf.end();) {
+        if (!it->second.seen || it->second.id.index < 0) it = kindOf.erase(it);
+        else { it->second.seen = false; ++it; }
+    }
+    fighterClasses_ = std::move(kindOf);
     out.insert(out.end(), zombies.begin(), zombies.end());
     return out;
 }
@@ -2709,6 +2749,9 @@ std::vector<UObject*> Adapter::WeaponActors() {
 
 Adapter::DropClear Adapter::DestroyDroppedWeapons(const std::function<bool(UObject*)>& levelStart) {
     DropClear out;
+    SheathOwners sheaths;
+    for (UObject* fighter : AllWillies()) sheaths.Add(fighter);
+    int keptBySlot = 0;
     for (UObject* w : WeaponActors()) {
         const FObjArray* parents = WeaponParents(w);
         if (!parents) continue;                                  // not a modular weapon after all
@@ -2723,27 +2766,31 @@ Adapter::DropClear Adapter::DestroyDroppedWeapons(const std::function<bool(UObje
             UObject** left = Field<UObject*>(holder, "Weapon L");
             c.inHand = (right && *right == w) || (left && *left == w);
         }
-        if (!c.hasParent && !c.bodyWeapon) {
-            c.levelStart = levelStart && levelStart(w);
+        if (!c.hasParent && !c.bodyWeapon && !c.beingDestroyed) {
+            c.inSheath = sheaths.Find(w) != nullptr;
+            c.levelStart = !c.inSheath && levelStart && levelStart(w);
         }
         switch (ClearableDrop(c)) {
             case DropVerdict::Clear: DestroyActor(w); ++out.destroyed; break;
             case DropVerdict::KeepHeld: ++out.held; break;
-            case DropVerdict::KeepSheathed: ++out.sheathed; break;
+            case DropVerdict::KeepSheathed: ++out.sheathed; keptBySlot += c.inSheath; break;
             case DropVerdict::KeepLevel: ++out.level; break;
             case DropVerdict::KeepOther: break;
         }
     }
+    if (keptBySlot) HSM_LOG("drops: kept %d weapon(s) held only by a sheath constraint", keptBySlot);
     return out;
 }
 
 std::vector<UObject*> Adapter::LevelWeapons() {
+    SheathOwners sheaths;
+    for (UObject* fighter : AllWillies()) sheaths.Add(fighter);
     std::vector<UObject*> out;
     for (UObject* w : WeaponActors()) {
         if (IsBodyWeapon(w)) continue;
         const FObjArray* parents = WeaponParents(w);
         UObject** last = Field<UObject*>(w, "Last Parent");
-        if (parents && !LastWeaponParent(parents) && last && !*last) out.push_back(w);
+        if (parents && !LastWeaponParent(parents) && last && !*last && !sheaths.Find(w)) out.push_back(w);
     }
     return out;
 }
@@ -2908,11 +2955,17 @@ std::string Squash(const std::string& s) {      // the index's normal form: lowe
 // four kinds, then this one), so a name that missed is not looked for again for kLooseMissMs: Roulette and One Crossbow ask
 // for each fighter every tick, and a miss each time stalled whole frames.
 constexpr uint64_t kLooseMissMs = 1000;
-UClass* FindClassLoose(const char* exact) {
-    if (UClass* c = FindClass(exact)) return c;
-    static std::map<std::string, uint64_t> missedAt;
+UClass* FindClassLoose(const char* exact, bool polling = false) {
+    static std::map<std::string, uint64_t, std::less<>> missedAt;
     const uint64_t now = GetTickCount64();
-    if (auto it = missedAt.find(exact); it != missedAt.end() && now - it->second < kLooseMissMs) return nullptr;
+    const auto it = missedAt.find(exact);
+    const bool recent = it != missedAt.end() && now - it->second < kLooseMissMs;
+    if (polling && recent) return nullptr;
+    if (UClass* c = FindClass(exact)) {
+        if (it != missedAt.end()) missedAt.erase(it);
+        return c;
+    }
+    if (recent) return nullptr;
     const std::string want = Squash(exact);
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* o = ObjectAt(i);
@@ -2938,8 +2991,7 @@ bool Adapter::CrossbowAvailable(bool log) {
 
 UClass* Adapter::CrossbowBoltClass() {
     if (boltClass_ && StillValid(reinterpret_cast<UObject*>(boltClass_), boltClassIndex_)) return boltClass_;
-    boltClass_ = FindClass("BP_Weapon_Ranged_Projectle_Bolt_1_C");   // the class Event Add Bolt spawns (build 26568321)
-    if (!boltClass_) boltClass_ = FindClassLoose(kBoltClass);
+    boltClass_ = FindClassLoose(kBoltClass);   // tries the exact Event Add Bolt class first
     boltClassIndex_ = boltClass_ ? ObjectIndex(reinterpret_cast<UObject*>(boltClass_)) : -1;
     return boltClass_;
 }
@@ -2969,8 +3021,8 @@ int Adapter::KeepQuiverFull(UObject* willie) {
 }
 
 // The crossbow `willie` holds in either hand, else null.
-static UObject* HeldCrossbow(UObject* willie) {
-    UClass* cls = willie ? FindClassLoose(kCrossbowClass) : nullptr;
+static UObject* HeldCrossbow(UObject* willie, bool polling = false) {
+    UClass* cls = willie ? FindClassLoose(kCrossbowClass, polling) : nullptr;
     if (!cls) return nullptr;
     for (const char* hand : {"Weapon R", "Weapon L"}) {
         UObject* held = ObjectIn(Field<UObject*>(willie, hand));
@@ -2990,7 +3042,7 @@ bool Adapter::ArmCrossbow(UObject* willie) {
 }
 
 int Adapter::CrossbowArmed(UObject* willie) {
-    UObject* x = HeldCrossbow(willie);
+    UObject* x = HeldCrossbow(willie, true);
     if (!x) return -1;
     bool loaded = false;
     return GetBool(x, "String Loaded", loaded) && loaded ? 1 : 0;
@@ -3082,17 +3134,15 @@ int Adapter::DropHeldWeapons(UObject* willie) {
 
 bool Adapter::ShedArmour(UObject* willie, uint32_t seed) {
     if (!willie) return false;
-    Call att(willie, "GetAttachedActors");
-    att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", false);
-    FObjArray* arr = att.invoke() ? static_cast<FObjArray*>(att.paramPtr("OutActors")) : nullptr;
-    if (!arr || arr->num <= 0 || arr->num > 256) return false;
     std::vector<UObject*> worn;
-    for (int32_t i = 0; i < arr->num; ++i) {
-        UObject* a = arr->data[i];
-        if (!a || !ArmorClass(ClassOf(a)) || !Field<uint8_t>(a, "Armor Slot")) continue;
-        if (ObjectName(reinterpret_cast<UObject*>(ClassOf(a))).find("Panties") != std::string::npos) continue;   // never shed
-        worn.push_back(a);
-    }
+    ReadAttachments(willie, false, [&](auto actors) {
+        for (UObject* a : actors) {
+            if (!a || !ArmorClass(ClassOf(a)) || !Field<uint8_t>(a, "Armor Slot")) continue;
+            if (ObjectName(reinterpret_cast<UObject*>(ClassOf(a))).find("Panties") != std::string::npos) continue;   // never shed
+            worn.push_back(a);
+        }
+    });
+    if (worn.empty()) return false;
     std::sort(worn.begin(), worn.end());
     UObject* mesh = MeshOf(willie);
     for (size_t k : LootPicks(worn.size(), 1, seed)) {
@@ -3159,22 +3209,19 @@ bool IsArmorPiece(UObject* o) { return o && (ClassNamed(o, kArmorClass) || FindP
 }  // namespace
 
 int Adapter::TintArmor(UObject* willie, float r, float g, float b) {
-    Call att(willie, "GetAttachedActors");
-    att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
-    if (!att.invoke()) return 0;
-    FObjArray* arr = static_cast<FObjArray*>(att.paramPtr("OutActors"));
-    UObject* st = FindObject(kArmorStruct, "UserDefinedStruct");
-    if (!arr || !st || arr->num <= 0 || arr->num > 256) return 0;
-    const LinearColor want{r, g, b, 1};
-    FProperty* colors[] = {FindPropertyPrefix(st, "FabricColor1_"), FindPropertyPrefix(st, "FabricColor2_"), FindPropertyPrefix(st, "FabricColor3_")};
-    FProperty* leather = FindPropertyPrefix(st, "LeatherColor_");
     int changed = 0, madeDynamic = 0;
-    for (int32_t i = 0; i < arr->num; ++i) {
-        UObject* armor = arr->data[i];
-        if (!IsArmorPiece(armor)) continue;
-        const KitSlot slot = SlotForArmorClass(ObjectName(reinterpret_cast<UObject*>(ClassOf(armor))));   // leather only on cloth, as the kit does
-        RetintPassport(armor, colors, slot == KitSlot::Cloth ? leather : nullptr, want, changed, madeDynamic);
-    }
+    ReadAttachments(willie, true, [&](auto actors) {
+        UObject* st = FindObject(kArmorStruct, "UserDefinedStruct");
+        if (!st) return;
+        const LinearColor want{r, g, b, 1};
+        FProperty* colors[] = {FindPropertyPrefix(st, "FabricColor1_"), FindPropertyPrefix(st, "FabricColor2_"), FindPropertyPrefix(st, "FabricColor3_")};
+        FProperty* leather = FindPropertyPrefix(st, "LeatherColor_");
+        for (UObject* armor : actors) {
+            if (!IsArmorPiece(armor)) continue;
+            const KitSlot slot = SlotForArmorClass(ObjectName(reinterpret_cast<UObject*>(ClassOf(armor))));   // leather only on cloth, as the kit does
+            RetintPassport(armor, colors, slot == KitSlot::Cloth ? leather : nullptr, want, changed, madeDynamic);
+        }
+    });
     return changed;
 }
 
@@ -3277,12 +3324,7 @@ int Adapter::TintMesh(UObject* mesh, KitSlot slot, TeamKit kit, int team) {
 uint64_t Adapter::GearSignature(UObject* willie) {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](const void* p) { h = (h ^ uint64_t(reinterpret_cast<uintptr_t>(p))) * 1099511628211ull; };
-    Call att(willie, "GetAttachedActors");
-    att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
-    if (att.invoke()) {
-        const FObjArray* arr = static_cast<const FObjArray*>(att.paramPtr("OutActors"));
-        if (arr && arr->data && arr->num > 0 && arr->num <= 256) for (int32_t i = 0; i < arr->num; ++i) mix(arr->data[i]);
-    }
+    ReadAttachments(willie, true, [&](auto actors) { for (UObject* a : actors) mix(a); });
     for (const char* hand : {"Weapon R", "Weapon L"}) { UObject** held = Field<UObject*>(willie, hand); mix(held ? *held : nullptr); }
     return h;
 }
@@ -3334,12 +3376,7 @@ KitTally Adapter::TintKit(UObject* willie, int team, TeamKit kit) {
     KitTally t;
     if (!willie || kit == TeamKit::Off || KitColorsFor(team).base.a == 0.f) return t;
     std::vector<UObject*> actors;
-    Call att(willie, "GetAttachedActors");
-    att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
-    if (att.invoke()) {
-        const FObjArray* arr = static_cast<const FObjArray*>(att.paramPtr("OutActors"));
-        if (arr && arr->data && arr->num > 0 && arr->num <= 256) actors.assign(arr->data, arr->data + arr->num);
-    }
+    ReadAttachments(willie, true, [&](auto attached) { actors.assign(attached.begin(), attached.end()); });
     for (const char* hand : {"Weapon R", "Weapon L"}) {     // held weapons are attached too, but reading the field costs nothing
         UObject* held = ObjectIn(Field<UObject*>(willie, hand));
         if (held && std::find(actors.begin(), actors.end(), held) == actors.end()) actors.push_back(held);
@@ -3395,8 +3432,12 @@ UObject* Adapter::RespawnLocalPlayer(const SpawnOptions& o) {
     Call pc(statics_, "GetPlayerController");
     pc.set<UObject*>("WorldContextObject", worldctx::For(world_)).set<int32_t>("PlayerIndex", 0);
     UObject* ctrl = pc.invoke() ? pc.get<UObject*>("ReturnValue") : nullptr;
-    if (!ctrl) { HSM_LOG("adapter: local player respawn failed: no player controller (new body destroyed)"); DestroyActor(w); return nullptr; }
-    Call(ctrl, "Possess").set<UObject*>("InPawn", w).invoke();
+    if (!ctrl || !Call(ctrl, "Possess").set<UObject*>("InPawn", w).invoke() || PlayerWillie(0) != w) {
+        HSM_LOG("adapter: local player respawn failed: new pawn not possessed, keeping the old body");
+        if (destroyAware_) DestroyFighter(w, ObjectIndex(w));
+        else DestroyActor(w);
+        return nullptr;
+    }
     SetBool(w, "Player", true);
     game::RefreshDamageCache(w);   // as KeepRemoteFighter: the cached rate predates the Player flag
     if (old && old != w) {
@@ -3465,13 +3506,13 @@ UObject* Adapter::SpawnBot(int rank, const FVector& at, double yawDeg, int teamI
     return bot;
 }
 
-void Adapter::SuppressStockScreens(bool on, bool ownerMatch, bool swallowPause) {
+void Adapter::SuppressStockScreens(bool on, bool ownerMatch, bool (*pausePanelReady)()) {
     // Remove widgets suppressed since the last tick (never from inside their own construction).
     for (auto& [w, index] : g_suppressed) if (ObjectAt(index) == w) Call(w, "RemoveFromParent").invoke();
     g_suppressed.clear();
     g_suppressScreens = on;
     g_suppressOwnerScreens = on && ownerMatch;
-    g_swallowPause = on && swallowPause;
+    g_pausePanelReady = on ? pausePanelReady : nullptr;
     if (g_screenHooks) return;
     g_screenHooks = true;
     HookFunctionsMatching([](const std::string& n) { return n == "Construct"; }, [this](UObject* obj, UFunction*, void*) {
@@ -3484,11 +3525,10 @@ void Adapter::SuppressStockScreens(bool on, bool ownerMatch, bool swallowPause) 
             g_suppressed.push_back({obj, ObjectIndex(obj)});
             return true;
         }
-        // In a session match the mod's panel is the pause menu. Willie's Esc action is blocked, so a pause
-        // screen only comes from a settings screen's Back or Esc ("Go Back To"): skipping its Construct means no pause, no
-        // input-mode change and no cursor change; it is removed next tick and the panel shows again (session.cpp ModPauseTick).
-        if (g_swallowPause && ObjectName(reinterpret_cast<UObject*>(ClassOf(obj))).find("UI_Pause") != std::string::npos) {
-            ++pauseSwallowed_;
+        // Stock Settings keeps its own Back path even if the HUD returns during the visit.
+        if (g_pausePanelReady && settingsVisit_.Active() &&
+            ObjectName(reinterpret_cast<UObject*>(ClassOf(obj))).find("UI_Pause") != std::string::npos &&
+            settingsVisit_.OnBack(g_pausePanelReady())) {
             HSM_LOG("adapter: the game's pause screen was swallowed (mod pause menu)");
             g_suppressed.push_back({obj, ObjectIndex(obj)});
             return true;

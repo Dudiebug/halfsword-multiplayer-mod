@@ -50,8 +50,11 @@ constexpr double kBlowsPerSecond = 60.0, kBlowBurst = 120.0;
 inline bool ClaimValuesSane(const combat::HitClaim& c) {
     const auto small = [](double v, double max) { return std::isfinite(v) && std::fabs(v) <= max; };
     const auto vec = [&](const auto& v, double max) { return small(v.x, max) && small(v.y, max) && small(v.z, max); };
+    // Only a lodged blade or bolt carries raw damage. Its cap follows the game line, as in GetClaim.
+    const bool rawOk = c.striker == combat::StrikerKind::Stuck ? c.rawDamage > 0 && c.rawDamage <= combat::kMaxStuckRawDamage
+                                                               : c.rawDamage == 0;
     return small(c.cuttingPower, kMaxClaimScalar) && small(c.stabRate, kMaxClaimScalar) && small(c.rigidity, kMaxClaimScalar) && small(c.kickPower, kMaxClaimScalar) &&
-           small(c.drawCut, kMaxClaimScalar) && small(c.rawDamage, kMaxClaimScalar) && small(double(c.bluntDestruction), kMaxClaimScalar) &&
+           small(c.drawCut, kMaxClaimScalar) && rawOk && small(double(c.bluntDestruction), kMaxClaimScalar) &&
            vec(c.hitVelocity, kMaxClaimVector) && vec(c.hitImpulse, kMaxClaimVector) && vec(c.propVelocity, kMaxClaimVector) && vec(c.location, kMaxClaimPlace);
 }
 

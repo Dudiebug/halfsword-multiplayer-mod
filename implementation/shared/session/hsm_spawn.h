@@ -190,13 +190,15 @@ inline SpawnArea AreaOf(const std::vector<Point3>& candidates) {
 
 // FreeSpot where a fighter can stand: the first spread slot around c, from `first` on, that no point of `taken` is
 // within `gap` of (horizontally), that lies in `area` and that stands(c, slot) accepts (the engine's floor and wall
-// checks; never asked for c itself). None: c itself, a known spawner, even with a body there (better than the pit).
+// checks; never asked for c itself). After the usual search, try the centre and the slots before `first` too.
+// None: c itself, a known spawner, even with a body there (better than the pit).
 // `skipped`, when given, counts the slots clear of bodies that were turned down.
 template <class Stands>
 Point3 StandableSpot(const Point3& c, const std::vector<Point3>& taken, size_t first, double gap, const SpawnArea& area,
                      Stands stands, size_t* skipped = nullptr) {
     const double g2 = gap * gap - 1e-6;
-    for (size_t k = first; k < first + kSpreadSlots; ++k) {
+    for (size_t i = 0; i < kSpreadSlots + first; ++i) {
+        const size_t k = i < kSpreadSlots ? first + i : i - kSpreadSlots;
         const Point3 p = SpreadSlot(c, k, gap);
         bool clear = true;
         for (const Point3& body : taken) if (FlatDist2(p, body) < g2) { clear = false; break; }

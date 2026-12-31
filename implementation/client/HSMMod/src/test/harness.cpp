@@ -12,6 +12,7 @@
 //   weapon_owner             a weapon held by the local fighter resolves back to that fighter (kill credit)
 // tools/check_hsmtest.py validates the resulting HSMTest.json.
 #include "test/harness.h"
+#include "file_hash.h"
 #include "gameplay/lobby.h"
 #include "log.h"
 #include "paths.h"
@@ -66,6 +67,7 @@ std::string Escape(const std::string& s) {
 
 void WriteReport() {
     std::string j = "{\n  \"schema\": 1,\n  \"mod_version\": \"" + std::string(game::kModVersion) + "\",\n";
+    j += "  \"dll_sha256\": \"" + Sha256Hex(OwnBinaryDigest()) + "\",\n";
     char key[32]; std::snprintf(key, sizeof key, "%016llx", static_cast<unsigned long long>(BuildKey()));
     j += "  \"build_key\": \"" + std::string(key) + "\",\n  \"selection\": \"" + Escape(g_selection) + "\",\n  \"results\": [\n";
     for (size_t i = 0; i < g_results.size(); ++i) {

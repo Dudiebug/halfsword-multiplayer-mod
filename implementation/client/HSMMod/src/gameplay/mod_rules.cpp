@@ -6,7 +6,6 @@
 #include <ctime>
 #include <windows.h>
 #include <psapi.h>
-#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -35,11 +34,10 @@ bool g_allowFromIni = false;
 struct Extras {
     std::mutex mu;
     std::vector<ModItem> items;
-    bool ue4ss = false, done = false, running = false;
+    bool ue4ss = false, done = false, running = false, pending = false;
     uint32_t version = 0;
 };
 Extras g_extras;
-std::atomic<bool> g_extrasWanted{false};
 
 std::wstring Wide(const std::string& s) {
     if (s.empty()) return {};
@@ -53,16 +51,18 @@ bool FileExists(const std::wstring& p) {
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 // The first 8 MB of a file ("" when it can't be read): a proxy's bytes, HS Enhancer's settings.
-std::string ReadFileHead(const std::wstring& path) {
-    constexpr long long kMaxHead = 8LL * 1024 * 1024;
+constexpr long long kMaxHead = 8LL * 1024 * 1024;
+std::string ReadFileHead(const std::wstring& path, bool* complete = nullptr) {
+    if (complete) *complete = false;
     std::string text;
     if (FILE* f = _wfopen(path.c_str(), L"rb")) {
         // Sized to the file (capped), not to the cap: this is called for a few-KB settings file every few seconds.
-        long long size = 0;
+        long long size = -1;
         if (_fseeki64(f, 0, SEEK_END) == 0) size = _ftelli64(f);
-        if (size > 0 && _fseeki64(f, 0, SEEK_SET) == 0) {
+        if (size >= 0 && _fseeki64(f, 0, SEEK_SET) == 0) {
             text.resize(size_t(std::min(size, kMaxHead)));
             text.resize(std::fread(text.data(), 1, text.size(), f));
+            if (complete) *complete = text.size() == size_t(size) && std::fgetc(f) == EOF && !std::ferror(f);
         }
         std::fclose(f);
     }
@@ -132,14 +132,17 @@ void ScanExtras() {
 void StartExtras() {
     {
         std::lock_guard<std::mutex> lock(g_extras.mu);
-        if (g_extras.running) { g_extrasWanted = true; return; }
+        if (g_extras.running) { g_extras.pending = true; return; }
         g_extras.running = true;
         g_extras.done = false;
     }
     std::thread([] {
-        do { g_extrasWanted = false; ScanExtras(); } while (g_extrasWanted.load());
-        std::lock_guard<std::mutex> lock(g_extras.mu);
-        g_extras.running = false;
+        for (;;) {
+            ScanExtras();
+            std::lock_guard<std::mutex> lock(g_extras.mu);
+            if (!g_extras.pending) { g_extras.running = false; return; }
+            g_extras.pending = false;
+        }
     }).detach();
 }
 
@@ -235,10 +238,9 @@ void CheckIni() {
     HSM_LOG("modrules: HSMMod.ini changed; my lobbies: %s", RuleSummary(g_chosen).c_str());
 }
 std::string ReadTextFile(const std::wstring& path) { return ReadFileHead(path); }
+bool FileSizeOf(const std::wstring& path, ULONGLONG& out, bool* missing = nullptr);
 }  // namespace
 
-// A class's Half Wolverine parts go into its file now, before UE4SS starts the mod, because it reads the file only once. The player's
-// own settings stay in a copy, and come back when they pick a class that doesn't use the mod.
 static void EnableUe4ssHotReload(const Config& cfg) {
     // Off in a stock UE4SS. It's read when UE4SS starts, which is after this.
     if (!cfg.wolverineRefresh) return;
@@ -253,33 +255,42 @@ static void EnableUe4ssHotReload(const Config& cfg) {
         HSM_LOG("classes: UE4SS's hot reload %s, so Half Wolverine can pick up a class without a restart", ok ? "turned on" : "could not be turned on");
     }
 }
-void ApplyWolverineClass(const Config& cfg) {
-    if (!cfg.classWolverine) return;
+// Only an explicit class pick can apply or restore parts. A saved class may be a menu fallback (#6127).
+void ApplyWolverineFile(const Config& cfg) {
+    if (!cfg.classWolverine || !cfg.ue4ss) return;
     const std::wstring path = ModFilePath(L"ue4ss\\Mods\\HalfWolverine\\config.ini"), keep = ModFilePath(L"HSMMod-wolverine-own.ini");
-    const std::string text = ReadTextFile(path);
-    if (text.empty()) return;
+    const std::string text = ReadTextFile(path), own = ReadTextFile(keep);
+    ULONGLONG size = 0;
+    if (text.empty() || !FileSizeOf(path, size) || size != text.size()) return;
+    if (!own.empty() && (!FileSizeOf(keep, size) || size != own.size())) return;
     const std::optional<ClassSheet> c = ResolveClass(cfg.className, cfg.classCustom);
-    const auto write = [](const std::wstring& to, const std::string& what) {
-        FILE* f = _wfopen(to.c_str(), L"wb");
-        if (!f) return false;
-        const bool ok = std::fwrite(what.data(), 1, what.size(), f) == what.size();
-        std::fclose(f);
-        return ok;
+    const auto write = [&](const std::string& what) {
+        if (what.size() > size_t(kMaxHead)) return false;   // the next restore must be able to read it whole
+        const std::wstring tmp = path + L".hsm.tmp";
+        HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        DWORD wrote = 0;
+        const bool ok = WriteFile(f, what.data(), DWORD(what.size()), &wrote, nullptr) && wrote == what.size() && FlushFileBuffers(f);
+        // Leave an edit made while we staged the file alone.
+        if (CloseHandle(f) && ok && ReadTextFile(path) == text && FileSizeOf(path, size) && size == text.size() &&
+            MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        DeleteFileW(tmp.c_str());
+        return false;
     };
-    const std::string own = ReadTextFile(keep);
     if (c && ClassNeedsWolverine(*c)) {
+        const auto mods = ue4ss::EnabledModNames(ModFilePath(L"ue4ss\\Mods\\"));
+        if (std::none_of(mods.begin(), mods.end(), [](const std::string& name) { return SameNameAnyCase(name, "HalfWolverine"); })) return;
         const std::string want = WolverineFileFor(text, *c);
         if (want == text) return;
-        if (own.empty() && !write(keep, text)) { HSM_LOG("classes: could not keep your Half Wolverine settings, so they were left alone"); return; }
-        HSM_LOG("classes: Half Wolverine set for %s: %s", cfg.className.c_str(), write(path, want) ? "ok" : "could not write its file");
+        if (own.empty() && !CopyFileW(path.c_str(), keep.c_str(), TRUE)) { HSM_LOG("classes: could not keep your Half Wolverine settings, so they were left alone"); return; }
+        HSM_LOG("classes: Half Wolverine set for %s: %s", cfg.className.c_str(), write(want) ? "ok" : "could not write its file");
     } else if (!own.empty()) {
-        const bool back = write(path, own);
+        const auto restored = RestoreWolverineFile(text, own);
+        const bool back = restored && (*restored == text || write(*restored));
         HSM_LOG("classes: your Half Wolverine settings: %s", back ? "put back" : "could not be put back");
-        if (back) DeleteFileW(keep.c_str());
+        if (back && ReadTextFile(keep) == own && FileSizeOf(keep, size) && size == own.size()) DeleteFileW(keep.c_str());
     }
 }
-
-void ApplyWolverineFile(const Config& cfg) { ApplyWolverineClass(cfg); }
 
 namespace {
 // "next": turned off for the next game. "now": this is that game.
@@ -393,9 +404,15 @@ std::wstring HseIniPath() {
     return std::wstring(appData) + L"\\Half Sword Enhancer\\config.ini";
 }
 std::wstring HseOwnPath() { return ModFilePath(L"HSMMod-hse-own.ini"); }
-bool FileSizeOf(const std::wstring& path, ULONGLONG& out) {
+bool FileSizeOf(const std::wstring& path, ULONGLONG& out, bool* missing) {
     WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    if (missing) *missing = false;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) {
+        const DWORD err = GetLastError();
+        if (missing) *missing = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+        return false;
+    }
+    if (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
     out = (ULONGLONG(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
     return true;
 }
@@ -409,29 +426,45 @@ bool PutHseBack(const std::wstring& ini, const std::wstring& own) {
 // unlocked HS Enhancer). Otherwise a copy left by an earlier locked game is settled first, then the features go off.
 void SettleHseEarly(bool lock) {
     const std::wstring ini = HseIniPath(), own = HseOwnPath();
-    if (ini.empty()) { g_hseStart = lock ? HseStart::LockFailed : HseStart::OffFailed; return; }
+    g_hseStart = lock ? HseStart::LockFailed : HseStart::OffFailed;
+    if (ini.empty() || own.empty()) return;
     ULONGLONG iniSize = 0, ownSize = 0;
-    bool iniThere = FileSizeOf(ini, iniSize);
-    const bool ownThere = FileSizeOf(own, ownSize);
-    std::string text = iniThere ? ReadFileHead(ini) : std::string();
-    const bool fromLock = iniThere && HseIniFromLock(text);
+    bool iniMissing, ownMissing;
+    bool iniThere = FileSizeOf(ini, iniSize, &iniMissing);
+    const bool ownThere = FileSizeOf(own, ownSize, &ownMissing);
+    if ((!iniThere && !iniMissing) || (!ownThere && !ownMissing)) return;
+    bool complete = true;
+    std::string text = iniThere ? ReadFileHead(ini, &complete) : std::string();
+    if (!complete || iniSize != text.size()) return;
+    const std::string backup = ownThere ? ReadFileHead(own, &complete) : std::string();
+    if (!complete || ownSize != backup.size()) return;
+    const auto action = ownThere ? HseBackupFor(text, iniSize, backup) : HseBackupAction::Keep;
+    if (ownThere && action == HseBackupAction::Keep && (iniThere || (lock && ownSize != 0))) return;
+    const bool fromLock = ownThere && action == HseBackupAction::Restore;
     if (!lock) {
-        if (ownThere) {
-            if (fromLock) g_hseCopy = PutHseBack(ini, own) ? HseStart::PutBack : HseStart::PutBackFailed;
-            else g_hseCopy = HseStart::Dropped;   // the player's own file is there already
-            if (g_hseCopy != HseStart::PutBackFailed) DeleteFileW(own.c_str());
-            iniThere = FileSizeOf(ini, iniSize);
-            text = iniThere ? ReadFileHead(ini) : std::string();
+        if (fromLock) {
+            g_hseCopy = HseStart::PutBackFailed;
+            if (!PutHseBack(ini, own)) return;
+            iniThere = FileSizeOf(ini, iniSize, &iniMissing);
+            if (ownSize == 0) {
+                if (!iniMissing) return;
+                DeleteFileW(own.c_str());
+            } else {
+                if (!iniThere || iniSize != ownSize || ReadFileHead(ini, &complete) != backup || !complete) return;
+                text = backup;
+            }
+            g_hseCopy = HseStart::PutBack;
         }
         // No file: HSE starts with every feature off (its defaults), and nothing is written for a player without HSE.
         // A file too big to read whole is left alone, and so is one that can't be written: HSE starts as it is.
         if (!iniThere) { g_hseStartOff = true; g_hseStart = HseStart::Off; return; }
         g_hseTurnedOff = unsigned(HseStartOffProblems(text).size());
         const std::string off = HseStartOffIni(text);
-        if (iniSize > text.size() || !HseStartOffProblems(off).empty() || (off != text && !WriteFileBytes(ini, off))) {
+        if (!HseStartOffProblems(off).empty() || (off != text && !WriteFileBytes(ini, off))) {
             g_hseStart = HseStart::OffFailed;
             return;
         }
+        if (ownThere && DeleteFileW(own.c_str()) && !fromLock) g_hseCopy = HseStart::Dropped;
         g_hseStartOff = true;
         g_hseStart = HseStart::Off;
         return;
@@ -439,12 +472,12 @@ void SettleHseEarly(bool lock) {
     // A file too big to read whole would be locked cut short, and one the lock can't make sense of stays unlocked: both
     // are left alone, and HS Enhancer is reported as it is.
     const std::string locked = LockedHseIni(text);
-    if ((iniThere && iniSize > text.size()) || !HseLockProblems(locked).empty()) { g_hseStart = HseStart::LockFailed; return; }
+    if (!HseLockProblems(locked).empty()) return;
     // Still from the lock (the game before this one locked it too, or crashed): its copy is the player's file. Otherwise
     // the player's file is copied now, byte for byte.
-    if (!(ownThere && fromLock)) {
+    if (!fromLock && !(ownThere && !iniThere)) {
         const bool copied = iniThere ? CopyFileW(ini.c_str(), own.c_str(), FALSE) != 0 : WriteFileBytes(own, std::string());
-        if (!copied || !FileSizeOf(own, ownSize)) { g_hseStart = HseStart::LockFailed; return; }
+        if (!copied || !FileSizeOf(own, ownSize) || ownSize != text.size() || ReadFileHead(own, &complete) != text || !complete) return;
     }
     CreateDirectoryW(ini.substr(0, ini.find_last_of(L'\\')).c_str(), nullptr);   // a fresh HSE has none until it first saves
     if (!WriteFileBytes(ini, locked)) { PutHseBack(ini, own); g_hseStart = HseStart::LockFailed; return; }
@@ -673,7 +706,7 @@ void Configure(const Config& cfg) {
     ModsTxtAtStart();
     LogHseStart();
     LoadFullReport();
-    ApplyWolverineClass(cfg);
+    if (cfg.launcherClassPick) ApplyWolverineFile(cfg);
     EnableUe4ssHotReload(cfg);
     g_enabled = cfg.modRules;
     g_challenge = cfg.modChallenge;

@@ -30,6 +30,10 @@ struct SaveFileIdentity {
     uint64_t bytes = 0;
     uint64_t creation = 0;
     uint64_t write = 0;
+    uint64_t digest = 0;   // zero for older markers with timestamps only
+    // The backup never changes when a career borrows the slot. A missing original differs from an empty file.
+    struct Origin { bool exists = false; uint64_t bytes = 0, digest = 0; } original{};
+    void SetSlot(SaveFileIdentity next) { next.original = original; *this = next; }
 };
 
 // Startup sweep (S1): backups left by sessions that did not end are restored, kept aside or ignored before anything
@@ -51,7 +55,16 @@ void SaveSandboxLog();
 enum class SaveRestoreTestResult : uint8_t { Restored, Pending, Conflict };
 SaveRestoreTestResult TestRestoreFiles(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected,
                                       bool& captured);
+bool TestTrackSlot(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected);
+bool TestBeginBorrow(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected);
+bool TestRefillSlot(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected);
+bool TestWriteCareerFiles(const std::wstring& dir, int slot, const std::vector<uint8_t>& bytes);
 bool TestCleanupRestoreFiles(const std::wstring& dir, const std::wstring& backup);
+bool TestPublishCareer(const std::wstring& dir, const std::wstring& backup, const std::vector<uint8_t>& bytes,
+                       SaveFileIdentity& expected);
+bool TestRecoveryNote(const std::wstring& marker, const std::wstring& blocked, const std::wstring& inSaves,
+                      bool& retry, std::string& left);
+bool TestPutBackFolder(const std::wstring& saves, const std::wstring& folder, void (*afterStage)(const wchar_t*) = nullptr, bool* manual = nullptr);
 bool TestSweepRestoreFiles(const std::wstring& dir);
 #endif
 
@@ -98,8 +111,8 @@ private:
     bool holdLevel_ = false;              // this tick's holdLevel
     std::wstring backup_;                 // this session's active backup file (empty: none made or recovery complete)
     std::vector<std::wstring> cleanup_;   // backups already restored; their durable .done markers make deletion safe
-    SaveFileIdentity restoreTarget_{};    // target identity captured at the first failed recovery attempt
-    bool restoreTargetCaptured_ = false;
+    SaveFileIdentity restoreTarget_{};    // observed at Backup, advanced only by a slot borrow or refill
+    bool restoreTargetCaptured_ = false;  // final restore started, so a rejoin must not borrow the slot
     unsigned backupSequence_ = 0;         // makes every session in this process use a fresh backup name
     std::wstring careerDir_;              // the SaveGames folder of the career held (set by its load)
     std::vector<Setting> settings_;       // the game instance's settings before the session

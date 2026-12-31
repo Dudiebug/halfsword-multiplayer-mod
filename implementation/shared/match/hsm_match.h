@@ -597,6 +597,7 @@ public:
     bool RoundInPlay() const;                           // Duel: a round is being fought (Live or SuddenDeath, not the gap)
     Events Tick(uint32_t nowMs);
     void MarkRespawned(uint8_t entity);
+    void PlayerSpawnFailed(uint8_t entity);   // no controlled pawn, no kill or points
     void Finish(int winnerKey, uint32_t nowMs);          // ends a running match now (no effect once over)
     bool Has(uint8_t e) const { return fighters_.count(e) != 0; }
     int wave() const { return wave_; }
@@ -632,7 +633,7 @@ public:
     size_t size() const { return fighters_.size(); }
 
 private:
-    struct F { int8_t team = kNoTeam; bool human = true, alive = true, oneLifeEliminated = false; uint32_t diedAt = 0; int kills = 0, deaths = 0; uint64_t id = 0; };
+    struct F { int8_t team = kNoTeam; bool human = true, alive = true, oneLifeEliminated = false, spawnFailed = false; uint32_t diedAt = 0; int kills = 0, deaths = 0; uint64_t id = 0; };
     void AddPoints(int key, int points);
     void RefreshInfectionScores();                      // Infection: score_ = the survivors alive and the infected
     void CheckInfectionEnd(uint32_t nowMs);             // Infection: no survivor left alive ends it

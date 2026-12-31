@@ -12,7 +12,8 @@ namespace hsm {
 
 class SteamTransport final : public ITransport {
 public:
-    explicit SteamTransport(Validator v) : validate_(std::move(v)) {}
+    SteamTransport(Validator v, std::function<bool(uint64_t)> verified)
+        : validate_(std::move(v)), verified_(std::move(verified)) {}
     ~SteamTransport() override { Stop(); }
 
     uint32_t AllowPeer(uint64_t steamId);      // returns peer id; queues a Connected event the first time
@@ -55,6 +56,7 @@ private:
     struct BatchCount { uint64_t messages = 0, datagrams = 0, batches = 0, saved = 0; } batched_;   // since the last log line
     double batchLogMs_ = 0;
     Validator validate_;
+    std::function<bool(uint64_t)> verified_;
     std::unordered_map<uint64_t, uint32_t> byId_;
     std::unordered_map<uint32_t, uint64_t> bySlot_;
     uint32_t nextPeer_ = 1;

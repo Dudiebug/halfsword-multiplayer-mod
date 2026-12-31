@@ -3,6 +3,7 @@
 // (key frame payload), most travel as deltas, and a missing baseline costs one dropped frame and a key frame, never a wrong pose.
 // Run via implementation/shared/run_tests.sh pose_link.
 #include "protocol/hsm_pose_link.h"
+#include "sync/hsm_handoff.h"
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -43,7 +44,7 @@ static PoseFrame Frame(uint32_t ts, double t) {
 
 static std::vector<uint8_t> PoseMessage(uint8_t entity, uint8_t epoch, const PoseFrame& f, PoseIdentitySender& ids, bool vitals) {
     PoseMsg m; m.entity = entity; m.epoch = epoch; m.rootX = 1; m.rootY = 2; m.rootZ = 3; m.yawDeg = 45;
-    EncodePoseInto(f, m.pose, &ids);
+    EncodePoseInto(f, m.pose, ids.ForEpoch(epoch));
     VitalsMsg v; v.entity = entity; v.epoch = epoch; v.health = 77;
     return Encode(m, vitals ? &v : nullptr);
 }
@@ -155,9 +156,301 @@ static void TestStaleAck() {
     CHECK(!s.Prepare(notPose) && s.For(7, 20).empty());
 }
 
+static void TestAdmission() {
+    PoseDeltaLink r;
+    PoseIdentitySender ids;
+    const auto msg = PoseMessage(2, 4, Frame(1000, 1), ids, true);
+    std::vector<uint8_t> key;
+    PoseMsg m; VitalsMsg v;
+    unsigned calls = 0;
+    auto receive = [&](const std::vector<uint8_t>& bytes, uint8_t epoch) {
+        return r.ReceiveIf(7, bytes.data(), bytes.size(), 100, key, m, v, [&](const PoseMsg& p) {
+            ++calls;
+            return p.entity == 2 && p.epoch == epoch;
+        });
+    };
+    auto bad = msg;
+    bad.pop_back();
+    CHECK(receive(bad, 4) == PoseDeltaLink::In::Bad && calls == 0);
+    CHECK(receive(msg, 3) == PoseDeltaLink::In::Bad && calls == 1 && key.empty());
+    r.Acks(100, [](uint32_t, const auto&) { CHECK(false); });
+    CHECK(receive(msg, 4) == PoseDeltaLink::In::Key && key == msg && v.entity == 2 && v.epoch == 4 && v.health == 77);
+    const auto bare = PoseMessage(2, 4, Frame(1017, 1.017), ids, false);
+    CHECK(receive(bare, 4) == PoseDeltaLink::In::Key && key == bare && v.entity == 0);
+}
+
+// Reliable hand-off arrives after the full identity burst. Two old packets straddle the switch.
+static void TestDelayedLease(uint8_t current, bool lateTable) {
+    const uint8_t next = uint8_t(current + 1);
+    PoseDeltaLink sender, receiver;
+    PoseIdentitySender ids;
+    PoseIdentityBook book, pending;
+    std::vector<uint8_t> key;
+    auto make = [&](uint32_t ts, uint8_t epoch, uint64_t id) {
+        auto frame = Frame(ts, 1.);
+        frame.weapons[0].objectId = id;
+        return PoseMessage(2, epoch, frame, ids, false);
+    };
+    uint8_t installed = current;
+    auto receive = [&](const auto& packet, bool viaHost = true) {
+        PoseMsg m; VitalsMsg v; PoseFrame f;
+        const auto status = receiver.ReceiveIf(1, packet.data(), packet.size(), 200, key, m, v, [&](const PoseMsg& p) {
+            return AdmitPoseEpoch(packet.data(), p, installed, f, viaHost ? &pending : nullptr);
+        });
+        if (status == PoseDeltaLink::In::Key || status == PoseDeltaLink::In::Delta) {
+            CHECK(m.epoch == installed);
+            CHECK(DecodePoseBody(key.data(), m, f, &book));
+            CHECK(f.weapons[0].objectId == (installed == current ? 11u : 22u));
+        }
+        return status;
+    };
+    auto switchLease = [&] {
+        installed = next;
+        book.TakePending(2, installed, pending);
+    };
+    const auto old = make(950, current, 11);
+    const auto stale = make(975, current, 11);
+    CHECK(receive(old) == PoseDeltaLink::In::Key);
+    const uint32_t last = 1000 + (kPoseIdentityOpening - 1) * 17;
+    for (unsigned i = 0; i < kPoseIdentityOpening; ++i) {
+        const auto packet = make(1000 + i * 17, next, 22);
+        CHECK(sender.Prepare(packet));
+        if (!lateTable && i == 1) switchLease();
+        CHECK(receive(packet) == (installed == current ? PoseDeltaLink::In::Bad : PoseDeltaLink::In::Key));
+    }
+    // The current owner's baseline must still work until the reliable table arrives.
+    bool acked = false;
+    receiver.Acks(210, [&](uint32_t, const auto& b) {
+        PoseAckMsg a;
+        CHECK(Decode(b.data(), b.size(), a) && a.entries.size() == 1);
+        CHECK(a.entries[0].epoch == installed && a.entries[0].ts == (lateTable ? 950u : last));
+        sender.OnAck(7, a, 210); acked = true;
+    });
+    CHECK(acked);
+    if (lateTable) {
+        CHECK(receive(stale) == PoseDeltaLink::In::Key);
+        switchLease();
+    }
+    CHECK(receive(stale) == PoseDeltaLink::In::Bad);
+    const auto quiet = make(last + 17, next, 22);
+    CHECK(sender.Prepare(quiet));
+    CHECK(receive(sender.For(7, 215)) == (lateTable ? PoseDeltaLink::In::Key : PoseDeltaLink::In::Delta));
+    CHECK(key == quiet);
+    PoseAckMsg a; a.entries.push_back({2, next, last + 17});
+    sender.OnAck(7, a, 216);
+    const auto more = make(last + 34, next, 22);
+    CHECK(sender.Prepare(more));
+    CHECK(receive(sender.For(7, 217)) == PoseDeltaLink::In::Delta && key == more);
+
+    // The mesh may only speak for the installed lease. An old holder cannot prime the next one.
+    const auto ahead = make(last + 51, uint8_t(next + 1), 33);
+    CHECK(receive(ahead, false) == PoseDeltaLink::In::Bad);
+    book.TakePending(2, uint8_t(next + 1), pending);
+    CHECK(!book.For(2, uint8_t(next + 1))->slot[0].known);
+}
+
+static void TestEarlyWeaponOrder() {
+    PoseIdentityBook live, pending;
+    PoseIdentitySender ids;
+    auto packet = [&](uint32_t ts, uint8_t epoch, uint64_t id) {
+        auto f = Frame(ts, 1.);
+        f.weapons[0].objectId = id;
+        return PoseMessage(2, epoch, f, ids, false);
+    };
+    const auto grant = packet(200, 255, 11);
+    const auto back = packet(100, 0, 22);
+    const auto changed = packet(117, 0, 33);
+    auto observe = [&](const auto& b) {
+        PoseMsg m; PoseFrame scratch;
+        CHECK(DecodePoseEnvelope(b.data(), b.size(), m));
+        CHECK(!AdmitPoseEpoch(b.data(), m, 254, scratch, &pending));
+    };
+    observe(changed);
+    observe(back);
+    observe(grant);
+    live.TakePending(2, 255, pending);
+    CHECK(!live.For(2, 255)->slot[0].known);
+    live.TakePending(2, 0, pending);
+    CHECK(live.For(2, 0)->slot[0].objectId == 33);
+    CHECK(!pending.For(2, 0)->slot[0].known);
+
+    // A quiet pending pose can beat the last explicit repeat. Both are
+    // host-vetted. Only the earlier one can prime the held weapon.
+    pending.Clear();
+    ids.ForEpoch(1);
+    for (unsigned i = 1; i < kPoseIdentityOpening; ++i) (void)packet(900 + i * 17, 1, 44);
+    const auto explicitId = packet(1083, 1, 44);
+    const auto quiet = packet(1100, 1, 44);
+    CHECK(quiet.size() < explicitId.size());
+    observe(quiet);
+    observe(explicitId);
+    live.TakePending(2, 1, pending);
+    CHECK(live.For(2, 1)->slot[0].objectId == 44);
+}
+
+// A lost baseline can yield a key request before the first usable ACK. A request on a warm link stays warm.
+static void TestFirstConfirmedAck() {
+    PoseDeltaLink tx;
+    PoseIdentitySender ids;
+    for (unsigned i = 0; i < kPoseIdentityOpening + 2; ++i)
+        CHECK(tx.Prepare(PoseMessage(2, 4, Frame(1000 + i * 17, 1), ids, false)));
+    const uint32_t quiet = 1000 + kPoseIdentityOpening * 17;
+    unsigned first = 0;
+    auto ack = [&](uint32_t peer, uint32_t ts, double now) {
+        PoseAckMsg a; a.entries.push_back({2, 4, ts});
+        tx.OnAck(peer, a, now, [&](const auto& e) { ++first; ids.FirstAck(e.epoch, e.ts); });
+    };
+    ack(7, 0, 10); ack(8, 123456, 10);
+    CHECK(first == 0 && !ids.slot[0].catchUp);
+    ack(7, quiet, 20);
+    CHECK(first == 1 && ids.slot[0].catchUp == kPoseIdentityRepeat);
+    ack(8, quiet, 20);
+    CHECK(first == 2);
+    ack(7, 0, 30); ack(7, quiet, 40);
+    CHECK(first == 2);
+    ack(7, 0, 50 + kPoseAckValidMs); ack(7, quiet, 60 + kPoseAckValidMs);
+    CHECK(first == 3);
+}
+
+// Only a peer's first held frame can request help. Stale, unsent or zero ACKs
+// never change the regular identity refresh. Both hands use the same schedule.
+static void TestColdMeshAck() {
+    PoseDeltaLink tx;
+    PoseIdentitySender ids, plain;
+    unsigned first = 0;
+    auto ack = [&](uint32_t peer, uint32_t ts, uint8_t epoch = 4) {
+        PoseAckMsg a; a.entries.push_back({2, epoch, ts});
+        tx.OnAck(peer, a, 50, [&](const auto& e) { ++first; ids.FirstAck(e.epoch, e.ts); });
+    };
+    for (unsigned i = 0; i < 80; ++i) {
+        auto f = Frame(1000 + 17 * i, 1);
+        f.weapons[0].objectId = 111;
+        f.weapons[1] = f.weapons[0]; f.weapons[1].hand = 1; f.weapons[1].objectId = 222;
+        const auto key = PoseMessage(2, 4, f, ids, false);
+        const auto ref = PoseMessage(2, 4, f, plain, false);
+        CHECK(tx.Prepare(key));
+        if (i > kPoseIdentityOpening && i <= kPoseIdentityOpening + kPoseIdentityRepeat) {
+            PoseMsg m; PoseFrame back;
+            CHECK(key.size() > ref.size() && DecodePoseFrame(key.data(), key.size(), m, back));
+            CHECK(back.weapons[0].objectId == 111 && back.weapons[1].objectId == 222);
+        } else CHECK(key == ref);
+        if (i == 2) {
+            ack(1, 1000);                     // warm peer heard an identity frame
+            ack(4, 0); ack(5, 123456); ack(6, 1000, 3);
+            CHECK(first == 1);
+        }
+        if (i == kPoseIdentityOpening) {
+            ack(1, f.tsMs);
+            CHECK(first == 1);
+            ack(2, f.tsMs);           // cold peer arrived after the entire burst
+            CHECK(first == 2);
+        }
+        if (i > 15) ack(100 + i, f.tsMs);    // distinct peers cannot keep forcing repeats
+    }
+    ids.ForEpoch(5);
+    ids.FirstAck(4, 2500);
+    CHECK(!ids.slot[0].helped && !ids.slot[0].catchUp);
+}
+
+static void TestIdentityClockRestart() {
+    PoseIdentitySender ids;
+    PoseIdentityBook book;
+    for (unsigned i = 0; i < 24; ++i) {
+        const auto f = Frame(i < 16 ? 30000 + i * 17 : (i - 16) * 17 + 1, 1);
+        const auto key = PoseMessage(2, 0, f, ids, false);
+        if (i >= 16 && i < 20) continue;   // a new clock in the same lease, first four updates lost
+        PoseMsg m; PoseFrame decoded;
+        CHECK(DecodePoseFrame(key.data(), key.size(), m, decoded, &book));
+        CHECK(decoded.weapons[0].classHash == f.weapons[0].classHash);
+    }
+}
+
+// A second joiner can arrive after another peer already used the first-ACK refresh.
+static void TestStaggeredObservers() {
+    PoseIdentitySender ids, plain;
+    PoseIdentityBook one, two;
+    for (unsigned i = 0; i < 2 * kPoseIdentityKeyEvery; ++i) {
+        auto f = Frame(1000 + i * 17, 1);
+        f.weapons[0].objectId = 42;
+        if (i == 10) {
+            ids.FirstAck(4, f.tsMs - 17);
+            plain.FirstAck(4, f.tsMs - 17);
+            CHECK(ids.slot[0].helped);
+        }
+        if (i == 14 || i == 21) { ids.NewObserver(); ids.NewObserver(); }
+        const auto key = PoseMessage(2, 4, f, ids, false);
+        const auto ref = PoseMessage(2, 4, f, plain, false);
+        if ((i >= 14 && i < 14 + kPoseIdentityRepeat) || (i >= 21 && i < 21 + kPoseIdentityRepeat)) {
+            CHECK(key.size() > ref.size());
+            PoseMsg m; PoseFrame decoded;
+            CHECK(DecodePoseFrame(key.data(), key.size(), m, decoded, i < 21 ? &one : &two));
+            CHECK(decoded.weapons[0].objectId == 42);
+        } else CHECK(key == ref);
+    }
+}
+
+// A local send can interleave with a relay. Even a matching entity, epoch,
+// timestamp and size do not imply that two frames have the same fields.
+static void TestRelayReuse() {
+    PoseDeltaLink tx, relay, rx;
+    PoseIdentitySender ids;
+    const auto base = PoseMessage(2, 1, Frame(1000, 0.), ids, false);
+    const auto next = PoseMessage(2, 1, Frame(1017, .017), ids, false);
+    const auto other = PoseMessage(2, 1, Frame(1017, .025), ids, false);
+    CHECK(next != other && next.size() == other.size());
+    std::vector<uint8_t> key;
+    CHECK(tx.Prepare(base));
+    CHECK(relay.Receive(1, base.data(), base.size(), 1, key) == PoseDeltaLink::In::Key);
+    CHECK(rx.Receive(2, base.data(), base.size(), 1, key) == PoseDeltaLink::In::Key);
+    PoseAckMsg a; a.entries.push_back({2, 1, 1000});
+    tx.OnAck(2, a, 2);
+    relay.OnAck(3, a, 2);
+    CHECK(tx.Prepare(next));
+    const auto delta = tx.For(2, 3);
+    CHECK(relay.Receive(1, delta.data(), delta.size(), 3, key) == PoseDeltaLink::In::Delta && key == next);
+    for (const auto& msg : {other, next}) {
+        CHECK(relay.Prepare(msg));
+        const auto& wire = relay.For(3, 4);
+        CHECK(rx.Receive(2, wire.data(), wire.size(), 5, key) == PoseDeltaLink::In::Delta && key == msg);
+    }
+    auto truncated = delta;
+    truncated.pop_back();
+    const size_t len = truncated.size() - kPoseMsgHeaderBytes;
+    truncated[kPoseMsgHeaderBytes - 2] = uint8_t(len);
+    truncated[kPoseMsgHeaderBytes - 1] = uint8_t(len >> 8);
+    CHECK(relay.Receive(1, truncated.data(), truncated.size(), 5, key) == PoseDeltaLink::In::Bad);
+    CHECK(relay.Prepare(next));
+    const auto& retry = relay.For(3, 5);
+    CHECK(rx.Receive(2, retry.data(), retry.size(), 5, key) == PoseDeltaLink::In::Delta && key == next);
+    CHECK(relay.Receive(1, delta.data(), delta.size(), 5, key) == PoseDeltaLink::In::Delta);
+    // A key replacing the last delta must invalidate the scratch fields too.
+    CHECK(relay.Receive(1, other.data(), other.size(), 6, key) == PoseDeltaLink::In::Key);
+    CHECK(relay.Prepare(key));
+    const auto& wire = relay.For(3, 7);
+    CHECK(rx.Receive(2, wire.data(), wire.size(), 8, key) == PoseDeltaLink::In::Delta && key == other);
+    // A rejoining machine can reuse the old owner's epoch and timestamp.
+    relay.ForgetEntity(2);
+    CHECK(relay.For(3, 9).empty());
+    relay.Acks(100, [](uint32_t, const auto&) { CHECK(false); });
+    CHECK(relay.Receive(1, delta.data(), delta.size(), 101, key) == PoseDeltaLink::In::Missing);
+    CHECK(relay.Prepare(base));
+    CHECK(relay.Prepare(next));
+    CHECK(relay.For(3, 102) == next);   // even a matching old ACK was forgotten
+}
+
 int main() {
+    TestRelayReuse();
+    TestFirstConfirmedAck();
+    TestColdMeshAck();
+    TestEarlyWeaponOrder();
+    TestDelayedLease(1, false);
+    TestDelayedLease(1, true);
+    TestDelayedLease(255, true);
+    TestAdmission();
     TestAckCodec();
     TestStaleAck();
+    TestIdentityClockRestart();
+    TestStaggeredObservers();
     RunSession(0.0, 60, true, 1, false, false);
     RunSession(0.1, 100, true, 2, false, false);
     RunSession(0.3, 150, true, 3, false, false);

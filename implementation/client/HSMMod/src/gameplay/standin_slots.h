@@ -33,8 +33,33 @@
 #include "sync/hsm_pose.h"
 #include "ue/engine.h"
 #include <cstdint>
+#include <vector>
 
 namespace hsm::game {
+
+class StandIns;
+
+// One pass over the current fighters. A sheath can keep a weapon after the game clears its holder.
+class SheathOwners {
+public:
+    void Add(ue::UObject* fighter) { if (fighter) fighters_.push_back({fighter, ue::IdentityOf(fighter)}); }
+    void IncludeReplicas(const StandIns* live) { replicas_ = live; }
+    ue::UObject* Find(ue::UObject* weapon);
+    void Clear() { fighters_.clear(); slots_.clear(); replicas_ = nullptr; }
+
+private:
+    struct Ref {
+        ue::UObject* actor;
+        util::ObjectIdent id;
+        bool Current() const {
+            return util::CacheEntryCurrent(id, actor, ue::ObjectAt(id.index), [this] { return ue::IdentityOf(actor); }) && !ue::IsGarbage(actor);
+        }
+    };
+    struct Slot { Ref weapon, fighter; int index; };
+    const StandIns* replicas_ = nullptr;
+    std::vector<Ref> fighters_;
+    std::vector<Slot> slots_;
+};
 
 class StandInSlots {
 public:

@@ -80,10 +80,20 @@ int TasksReference(UObject* paint, UObject* mesh) {
     auto* list = static_cast<FObjArray*>(get.paramPtr("ReturnValue"));
     FProperty* prop = FindProperty(get.function(), "ReturnValue");
     if (!list || !prop || PropertyType(prop) != "ArrayProperty" || PropertySize(prop) != int32_t(sizeof(FObjArray))) return -1;
+    const auto state = combat::CheckPaintList(list->num, list->max, list->data != nullptr);
+    if (state != combat::PaintListState::Ready) {
+        static bool reported = false;
+        if (!reported) {
+            HSM_LOG("paintdefer: cannot scan task list (count %d, capacity %d, storage %d), keeping the piece parked",
+                    list->num, list->max, int(list->data != nullptr));
+            reported = true;
+        }
+        if (state == combat::PaintListState::Oversized) ClearPropertyValue(prop, list);
+        return -1;
+    }
     bool found = false;
-    if (list->data && list->num > 0 && list->num <= (1 << 20))
-        for (int32_t i = 0; i < list->num && !found; ++i) found = list->data[i] == mesh;
-    ClearPropertyValue(prop, list);   // the engine allocated the list; release it
+    for (int32_t i = 0; i < list->num && !found; ++i) found = list->data[i] == mesh;
+    ClearPropertyValue(prop, list);
     return found ? 1 : 0;
 }
 
@@ -126,7 +136,7 @@ bool RemoveFromWornArmor(UObject* owner, UObject* piece) {
     FProperty* p = FindProperty(ClassOf(owner), "Worn Armor");
     if (!p || PropertyType(p) != "ArrayProperty" || PropertySize(p) != int32_t(sizeof(FObjArray))) return false;
     auto* list = reinterpret_cast<FObjArray*>(reinterpret_cast<uint8_t*>(owner) + PropertyOffset(p));
-    if (!list->data || list->num <= 0 || list->num > (1 << 20)) return false;
+    if (!list->num || combat::CheckPaintList(list->num, list->max, list->data != nullptr) != combat::PaintListState::Ready) return false;
     bool removed = false;
     for (int32_t i = 0; i < list->num;) {
         if (list->data[i] == piece) {

@@ -157,28 +157,31 @@ enum class Hold : uint8_t { Spawn, Wait, TimedOut };
 
 // The host's view of every client's progress. Report(slot, count) takes a CryptRoomsBuilt (the count only grows). Decide() says
 // whether `slot` may get its fighter: Spawn once its count covers the entrance rooms (latched: later rooms never take a body
-// away), Wait until then, TimedOut once kReadyTimeoutMs has passed since Arm() with no cover (spawn anyway, logged by the caller).
+// away), Wait until then, TimedOut after kReadyTimeoutMs from the level load or a later join (spawn anyway, logged by the caller).
 class ReadyTracker {
 public:
-    void Arm(uint32_t nowMs) { armedMs_ = nowMs; armed_ = true; }
-    void Disarm() { armed_ = false; reported_.clear(); ready_.clear(); }
+    void Arm(uint32_t nowMs) { slots_.clear(); armedMs_ = nowMs; armed_ = true; }
+    void Disarm() { armed_ = false; slots_.clear(); }
     bool Armed() const { return armed_; }
-    void Report(uint8_t slot, uint16_t count) { uint16_t& c = reported_[slot]; if (count > c) c = count; }
-    uint16_t Reported(uint8_t slot) const { auto it = reported_.find(slot); return it == reported_.end() ? 0 : it->second; }
+    void OnJoin(uint8_t slot, uint32_t nowMs) { if (armed_) slots_[slot] = Slot{nowMs}; }
+    void Report(uint8_t slot, uint16_t count) { uint16_t& c = Get(slot).reported; if (count > c) c = count; }
+    uint16_t Reported(uint8_t slot) const { auto it = slots_.find(slot); return it == slots_.end() ? 0 : it->second.reported; }
     Hold Decide(uint8_t slot, uint16_t cover, uint32_t nowMs) {
         if (!armed_) return Hold::Spawn;                       // not a shared run: nothing to wait for
-        if (ready_.count(slot)) return Hold::Spawn;
-        if (cover != 0 && Reported(slot) >= cover) { ready_[slot] = 1; return Hold::Spawn; }
-        if (nowMs - armedMs_ >= kReadyTimeoutMs) { ready_[slot] = 2; return Hold::TimedOut; }
+        Slot& s = Get(slot);
+        if (s.ready) return Hold::Spawn;
+        if (cover != 0 && s.reported >= cover) { s.ready = true; return Hold::Spawn; }
+        if (nowMs - s.since >= kReadyTimeoutMs) { s.ready = true; return Hold::TimedOut; }
         return Hold::Wait;
     }
-    bool IsReady(uint8_t slot) const { return ready_.count(slot) != 0; }
-    void Forget(uint8_t slot) { reported_.erase(slot); ready_.erase(slot); }   // a leaver
+    bool IsReady(uint8_t slot) const { auto it = slots_.find(slot); return it != slots_.end() && it->second.ready; }
+    void Forget(uint8_t slot) { slots_.erase(slot); }
 private:
+    struct Slot { uint32_t since; uint16_t reported = 0; bool ready = false; };
+    Slot& Get(uint8_t slot) { return slots_.try_emplace(slot, Slot{armedMs_}).first->second; }
     bool armed_ = false;
     uint32_t armedMs_ = 0;
-    std::map<uint8_t, uint16_t> reported_;
-    std::map<uint8_t, uint8_t> ready_;
+    std::map<uint8_t, Slot> slots_;
 };
 
 // Where a joint is: the world pose of a child room's start entrance (what the client clears the gate at).

@@ -57,7 +57,11 @@ one() {
   if "${run_prefix[@]}" env ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 "$out/$name" >>"$out/$name.out" 2>>"$out/$name.err"; then
     echo "PASS $name" >"$out/$name.result"
   else
-    echo "FAIL $name" >"$out/$name.result"
+    # env reserves 125 through 127 for a failed invocation. No test ran.
+    case $? in
+      125|126|127) echo "FAIL (launch) $name" >"$out/$name.result" ;;
+      *) echo "FAIL $name" >"$out/$name.result" ;;
+    esac
   fi
 }
 

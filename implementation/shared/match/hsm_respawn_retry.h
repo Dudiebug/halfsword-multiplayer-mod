@@ -15,6 +15,10 @@ public:
     bool Active() const { return active_; }
     // True when an attempt should be made now.
     bool Due(uint32_t nowMs) const { return active_ && (due_ || int32_t(nowMs - nextAt_) >= 0); }
+    // A host's match may request the same respawn each tick. While retrying, the timer alone schedules it.
+    bool CanQueue(bool requested, uint32_t nowMs) const {
+        return active_ ? Due(nowMs) : requested && attempts_ < kMaxAttempts;
+    }
     // An attempt was made and failed; returns true when more attempts remain.
     bool Failed(uint32_t nowMs) {
         if (!active_) return false;

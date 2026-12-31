@@ -314,6 +314,17 @@ int main() {
     CHECK(armed.find("Enabled = On\r\nKey = F3\r\n") != std::string::npos && armed.find("; how fast\r\n") != std::string::npos && armed.rfind("; top\r\n", 0) == 0);
     CHECK(WolverineFileFor(armed, bone) == armed);                                     // writing again changes nothing
     CHECK(WolverineFileMatches(armed, bone));
+    CHECK(IniWithValue("[A]", "A", "b", "1") == "[A]\nb = 1\n");   // the final section has no line break
+    CHECK(RestoreWolverineFile(armed, wolverineFile) == wolverineFile);   // exact, including previously missing sections
+    const auto edited = IniWithValue(armed, "Claws", "Key", "J") + "; keep me\r\n[Other]\r\nEnabled = On";
+    const auto back = RestoreWolverineFile(edited, wolverineFile);
+    CHECK(back && back->find("[Claws]\r\nEnabled = Off\r\nKey = J\r\n") != std::string::npos && back->ends_with("; keep me\r\n[Other]\r\nEnabled = On"));
+    CHECK(back && RuleIniValue(*back, "Body", "Claws") == "Same" && RuleIniValue(*back, "Healing", "Mode") == "WeaponX");
+    CHECK(back && !RuleIniValue(*back, "Strength", "Enabled") && !RuleIniValue(*back, "ScentTrail", "Enabled") && !RuleIniValue(*back, "Muscle mass", "Enabled"));
+    const std::string sparse = "[Healing]\nMode =\n[Claws]\nKey = K";
+    const auto restoredSparse = RestoreWolverineFile(WolverineFileFor(sparse, bone) + "\n[Extra]\nKey = L", sparse);
+    CHECK(restoredSparse && RuleIniValue(*restoredSparse, "Healing", "Mode") == "" && !RuleIniValue(*restoredSparse, "Claws", "Enabled") && RuleIniValue(*restoredSparse, "Extra", "Key") == "L");
+    CHECK(!RestoreWolverineFile(armed + "[Strength]\r\nEnabled = On\r\n", wolverineFile));   // ambiguous duplicate
     CHECK(!WolverineFileMatches(wolverineFile, bone));                                 // not written yet: a restart is due
     ClassSheet metalClaw = bone; metalClaw.metalClaws = true;
     CHECK(!WolverineFileMatches(armed, metalClaw));                                    // someone edited the material

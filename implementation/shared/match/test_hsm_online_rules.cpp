@@ -88,6 +88,20 @@ static void TestHseLock() {
     CHECK(HseIniFromLock(locked) && HseIniFromLock(fresh) && HseIniFromLock(Swap(locked, "[SpeedMultiplier]\r\nkey=-1", "[SpeedMultiplier]\r\nkey=80")));
     CHECK(!HseIniFromLock(real) && !HseIniFromLock("") && !HseIniFromLock(Swap(locked, "toggle_gui_key = 143", "toggle_gui_key = 45")));
     CHECK(!HseIniFromLock("[Other]\r\ntoggle_gui_key = 143\r\n"));
+    using A = HseBackupAction;
+    CHECK(HseBackupFor("", 0, real) == A::Keep && HseBackupFor("", real.size(), real) == A::Keep);
+    CHECK(HseBackupFor(locked, locked.size() + 1, real) == A::Keep);
+    CHECK(HseBackupFor(real, real.size() + 1, real) == A::Keep);
+    CHECK(HseBackupFor(real, real.size() - 1, locked) == A::Keep);
+    for (const std::string text : {"[Keybinds]\n", "[Keybinds]\ntoggle_gui_key=oops", "[Other]\ntoggle_gui_key=45",
+                                   "[Keybinds]\ntoggle_gui_key=45\ntoggle_gui_key=143\n"})
+        CHECK(HseBackupFor(text, text.size(), real) == A::Keep);
+    CHECK(HseBackupFor(locked, locked.size(), real) == A::Restore);
+    CHECK(HseBackupFor("\xEF\xBB\xBF" + locked, locked.size() + 3, real) == A::Restore);
+    CHECK(HseBackupFor(real, real.size(), locked) == A::Own);
+    CHECK(HseBackupFor("[UE]", 4, "[UE]") == A::Own);
+    const std::string binary = real + '\0';
+    CHECK(HseBackupFor(binary, binary.size(), real) == A::Keep);
 }
 
 // HSE off at the start of every game: HseStartOffIni writes it, HseStartOffProblems checks it.

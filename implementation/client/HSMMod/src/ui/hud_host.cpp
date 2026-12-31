@@ -35,6 +35,7 @@ bool HudHost::OnTavernScreen() const {
 }
 
 HudHost::Step HudHost::Follow(bool wanted, bool built, uint32_t liveEveryMs, bool tavern) {
+    if (!wanted && !obj_) return Step::None;
     if (!cls_) {   // not loaded yet (a menu): four full name scans, so at most once per kScanEveryMs
         const uint64_t now = GetTickCount64();
         if (now < nextScan_) return Step::None;

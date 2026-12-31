@@ -22,8 +22,8 @@
 // physics on after a start-up delay), so the next walk announces them under spawned ids. Until 0.8.0-pre29 those were teleported
 // body by body on every state, which broke their joints on every client while the host's copy stood still. Game-independent.
 //
-// Bandwidth of the soft stream (BodyState is 62 bytes, one per body): bodies x 62 B x 20 Hz. A 10-body bridge sends 12.4 KB/s
-// (about 100 kbit/s) to each client while it swings; at rest the same 620 B once a second. That is the price of "every machine
+// Bandwidth of the soft stream (BodyState is up to 62 bytes, one per body): bodies x 62 B x 20 Hz. A 10-body bridge sends 12.4 KB/s
+// (about 100 kbit/s) to each client while it swings; with zero velocities, 380 B once a second. That is the price of "every machine
 // sees the same bridge"; the old 60 Hz stream was three times it.
 #pragma once
 #include "session/hsm_lease.h"

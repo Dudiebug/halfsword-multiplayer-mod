@@ -2,39 +2,14 @@
 #include <windows.h>
 #include "combat/hsm_ue_map.h"
 #include "log.h"
-#include "util/hsm_names.h"
-#include <algorithm>
-#include <cmath>
-#include <cstdio>
-#include <initializer_list>
-#include <string>
-#include <vector>
 
 namespace hsm::game {
 using namespace hsm::ue;
 namespace {
 
-// Enum_DismembermentPart value -> bone, from the "Spawn Bone" switch in Dismember_Function_Delayed
-// (re/out/decomp/Character/Blueprints/Willie_BP.cpp:3269). Also the bone table CombatEvent::bone indexes.
-constexpr const char* kPartBones[kCombatPartBits] = {
-    "neck_01", "neck_01", "pelvis", "upperarm_r", "lowerarm_r", "hand_r", "upperarm_l", "lowerarm_l", "hand_l",
-    "thigh_r", "calf_r", "foot_r", "thigh_l", "calf_l", "foot_l",
-};
-
-// Blueprint names carry spaces (call sites in the decomp show them, e.g. "Dismember Function Initiate(").
-constexpr const char* kDismemberInitiate = "Dismember Function Initiate";   // Willie_BP.cpp:3648
 constexpr const char* kSeveredMap = "Dismembered Parts Map";     // Willie_BP.cpp:1016, Map<Byte<Enum_DismembermentPart>,Bool>
 
 bool Readable(const void* p, size_t n) { return p && n && !IsBadReadPtr(p, n); }
-
-bool HasParams(const UFunction* fn, std::initializer_list<const char*> names) {
-    std::vector<FProperty*> params = Params(fn);
-    for (const char* want : names) {
-        bool found = std::any_of(params.begin(), params.end(), [want](FProperty* p) { return SameNameAscii(PropertyName(p), want); });
-        if (!found) return false;
-    }
-    return true;
-}
 
 }  // namespace
 
@@ -62,41 +37,6 @@ uint32_t ReadSeveredMask(UObject* willie) {
         case combat::MapRead::BadEntry: return fail("unexpected key or value");
     }
     return fail("unknown result");
-}
-
-bool ApplyDismember(UObject* willie, uint32_t parts) {
-    if (!willie || parts == 0 || (parts & ~kCombatPartMask) != 0) return false;
-    UFunction* fn = FindFunction(ClassOf(willie), kDismemberInitiate);
-    if (!fn) { HSM_LOG("combat: %s not found on %s", kDismemberInitiate, ObjectName(willie).c_str()); return false; }
-    if (!HasParams(fn, {"Master Mesh", "Dismembered Part", "Attach Marker", "Overlapped Markers",
-                        "VP Box Collision 1", "VP Box Collision 2", "Dismember Weapon"})) {
-        HSM_LOG("combat: %s parameter list differs from the decomp; dismember skipped", kDismemberInitiate);
-        return false;
-    }
-    // Not invoked: Initiate reads Attach Marker and the VP boxes, which only exist during Constraint_Weapon_Stuck_BP's
-    // cut (Blueprints/Utility/Constraint_Weapon_Stuck_BP.cpp:274). Passing nulls would leave Dismemberment In Process
-    // set (Willie_BP.cpp:3652), blocking later cuts on this Willie.
-    HSM_LOG("combat: dismember mask 0x%x on %s not replayed: needs the live cut markers", parts, ObjectName(willie).c_str());
-    return false;
-}
-
-// ApplyBlood (a CombatEvent of kind kCombatBlood through "Paint Blood Splash") is gone: build 26568321 removed that function
-// (only the stubs Paint Blood Bleed, Willie_BP.cpp:6429, and Paint Splash, 6433 remain), and nothing called it. Blood of a
-// blow is shown by fx_sync (owner-reported Spawn Blood / Box Vertex Paint replayed on the stand-in).
-
-uint8_t NearestPartBone(UObject* willie, const FVector& at) {
-    UObject** mesh = Field<UObject*>(willie, "Mesh");
-    if (!mesh || !*mesh) return 0;
-    uint8_t best = 0; double bestD = 1e30;
-    for (uint8_t i = 0; i < kCombatPartBits; ++i) {
-        Call c(*mesh, "GetSocketLocation");
-        c.setName("InSocketName", MakeName(kPartBones[i]));
-        if (!c.invoke()) continue;
-        FVector p = c.get<FVector>("ReturnValue");
-        double d = (p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z);
-        if (d < bestD) { bestD = d; best = i; }
-    }
-    return best;
 }
 
 }  // namespace hsm::game

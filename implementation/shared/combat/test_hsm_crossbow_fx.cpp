@@ -47,6 +47,27 @@ void TestLostBolt() {
     CHECK(!CrossbowBoltLost(kEmpty, kEmpty));
 }
 
+// A shot arrived before its bolt on the stand-in. In 0.6.1.5, Event Load Bolt has two latent resumes
+// before the bolt is on the rails. A successful invocation alone must never release it.
+void TestDeferredShot() {
+    for (CrossbowState s : {kEmpty, kDrawn}) {
+        const auto first = CrossbowReplayNow(s, CrossbowAction::Shoot);
+        CHECK(first == CrossbowAction::Bolt);
+        CHECK(PlanCrossbowReplay(s, first) == PlanCrossbowReplay(s, CrossbowAction::Bolt));
+        CHECK(CrossbowReplayNow(s, CrossbowAction::ShootEmpty) == CrossbowAction::ShootEmpty);
+        CHECK(CrossbowReplayNow(s, CrossbowAction::String) == CrossbowAction::String);
+        CHECK(CrossbowReplayNow(s, CrossbowAction::Bolt) == CrossbowAction::Bolt);
+    }
+    CHECK(CrossbowReplayNow(kLoaded, CrossbowAction::Shoot) == CrossbowAction::Shoot);
+    CHECK(CrossbowReplayNow(kBoltOnly, CrossbowAction::Shoot) == CrossbowAction::Shoot);
+    CHECK(ResumeCrossbowShot(kDrawn, true) == PendingShot::Wait);
+    CHECK(ResumeCrossbowShot(kLoaded, true) == PendingShot::Fire);
+    CHECK(ResumeCrossbowShot(kLoaded, false) == PendingShot::Drop);   // new weapon or bolt
+    CHECK(ResumeCrossbowShot(kDrawn, false) == PendingShot::Drop);
+    CHECK(ResumeCrossbowShot(kBoltOnly, true) == PendingShot::Drop); // string already released
+    CHECK(ResumeCrossbowShot(kEmpty, true) == PendingShot::Drop);
+}
+
 void TestReplayPlans() {
     CHECK(PlanCrossbowReplay(kEmpty, CrossbowAction::String) == Steps{CrossbowStep::LoadString});
     CHECK(PlanCrossbowReplay(kDrawn, CrossbowAction::String).empty());
@@ -130,6 +151,7 @@ int main() {
     TestDryShot();
     TestSameFrame();
     TestLostBolt();
+    TestDeferredShot();
     TestReplayPlans();
     TestReplayFollowsOwner();
     TestReconcile();

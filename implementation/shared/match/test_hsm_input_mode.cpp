@@ -84,6 +84,48 @@ static void TestEscNotOurs() {
     CHECK(EscOwnerOf(offSettings) == EscOwner::Game);
 }
 
+static void TestEscWithoutHud() {
+    EscContext c = Ctx();
+    c.panelReady = false;
+    CHECK(EscOwnerOf(c) == EscOwner::Game);   // a fighter can still open the stock menu itself
+    c.spectatorWithoutPawn = true;
+    CHECK(EscOwnerOf(c) == EscOwner::OpenStockMenu);
+    c.chatOpen = true;
+    CHECK(EscOwnerOf(c) == EscOwner::Chat);
+    c.chatOpen = false;
+    c.settingsScreen = true;
+    CHECK(EscOwnerOf(c) == EscOwner::Settings);
+    c.settingsScreen = false;
+    c.stockPauseOpen = true;
+    CHECK(EscOwnerOf(c) == EscOwner::Game);
+    c.panelReady = true;
+    CHECK(EscOwnerOf(c) == EscOwner::Game);   // the HUD returned while the menu was up
+    c.stockPauseOpen = false;
+    CHECK(EscOwnerOf(c) == EscOwner::OpenPanel);
+    c.panelReady = false;
+    c.sessionMatch = false;
+    CHECK(EscOwnerOf(c) == EscOwner::Game);
+}
+
+static void TestSettingsReturn() {
+    PauseSettingsVisit visit;
+    using State = PauseSettingsVisit::State;
+    CHECK(!visit.OnBack(true));   // the HUD returned while stock Settings was open
+    CHECK(!visit.Active());
+    visit.Begin();
+    CHECK(visit.state() == State::Waiting);   // the earlier Back cannot close this visit
+    CHECK(visit.OnBack(true) && visit.state() == State::Panel);
+    visit.Close();
+    CHECK(!visit.OnBack(true));
+    visit.Begin();
+    CHECK(!visit.OnBack(false) && visit.state() == State::Stock);
+    CHECK(!visit.OnBack(true));   // the HUD returned after stock pause took over
+    visit.Close();
+    visit.Begin();
+    visit.Close();   // travel before Back
+    CHECK(!visit.OnBack(true) && !visit.Active());
+}
+
 static void TestEscBusyScreens() {
     EscContext c = Ctx(); c.chatOpen = true;
     CHECK(EscOwnerOf(c) == EscOwner::Chat);
@@ -129,10 +171,11 @@ static void TestEscPrecedence() {
 
 static void TestEscText() {
     const EscOwner all[] = {EscOwner::Dropdown, EscOwner::Chat, EscOwner::TextBox, EscOwner::Fetch, EscOwner::Lobby, EscOwner::Settings,
-                            EscOwner::ClosePanel, EscOwner::OpenPanel};
-    for (size_t i = 0; i < 8; ++i) {
+                            EscOwner::ClosePanel, EscOwner::OpenStockMenu, EscOwner::OpenPanel};
+    constexpr size_t n = sizeof all / sizeof all[0];
+    for (size_t i = 0; i < n; ++i) {
         CHECK(EscOwnerText(all[i])[0] != 0);
-        for (size_t j = i + 1; j < 8; ++j) CHECK(std::string_view(EscOwnerText(all[i])) != EscOwnerText(all[j]));
+        for (size_t j = i + 1; j < n; ++j) CHECK(std::string_view(EscOwnerText(all[i])) != EscOwnerText(all[j]));
     }
     CHECK(std::string_view(EscOwnerText(EscOwner::Dropdown)) == "dropdown (it closes)");   // the log line "pause: Esc -> dropdown (it closes)"
     CHECK(std::string_view(EscOwnerText(EscOwner::OpenPanel)) == "mod panel");   // the log line "pause: Esc -> mod panel"
@@ -252,7 +295,7 @@ static void TestRespawnWatch() {
 
 int main() {
     TestRespawnShots(); TestRespawnShotsMerged(); TestRespawnRearm(); TestRespawnExtra(); TestRespawnWatch();
-    TestEscNotOurs(); TestEscBusyScreens(); TestEscPrecedence(); TestEscText();
+    TestEscNotOurs(); TestEscWithoutHud(); TestSettingsReturn(); TestEscBusyScreens(); TestEscPrecedence(); TestEscText();
     TestEscPress(); TestEscPressEvent(); TestEscPressGap(); TestEscPressWraps(); TestEscPressStartsFromZero();
     TestPauseScreens();
     TestMenuOpens(); TestMenuBlocksRestores(); TestMenuCloses(); TestNormalRestores(); TestOffFightLevelLeaves(); TestTypingWins();

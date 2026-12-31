@@ -149,6 +149,51 @@ void TestBoneFrame() {
     CHECK(!NearV(there.pos, world.pos, 1.0));
 }
 
+void TestDamageWound0615() {
+    DamageWound0615 w;
+    int a = 0, b = 0;
+    double latest = 0;
+    w.Before(&a, &latest);
+    latest = 1500;
+    CHECK(w.After(&a, &latest, 1500));
+    w.Before(&a, &latest);
+    CHECK(!w.After(&a, &latest, 1500));   // equal hit within the reset window
+    w.Before(&a, &latest);
+    CHECK(!w.After(&a, &latest, 1200));   // earlier hit is still the largest
+    latest = 0;
+    w.Before(&a, &latest);                // a pre-hook blocks the body, so there is no post
+    latest = 1500;
+    w.Before(&a, &latest);
+    CHECK(!w.After(&a, &latest, 1500));
+    latest = 0;
+    w.Before(&a, &latest);                // the reset allows identical damage again
+    latest = 1500;
+    CHECK(w.After(&a, &latest, 1500));
+    latest = 0;
+    w.Before(&a, &latest);                // outer shockwave
+    w.Before(&a, &latest);
+    latest = 1250;
+    CHECK(w.After(&a, &latest, 1250));    // inner passed-on damage consumes the change
+    CHECK(!w.After(&a, &latest, 1250));
+    latest = 0;
+    w.Before(&a, &latest);
+    w.Before(&a, &latest);
+    latest = 1250;
+    CHECK(w.After(&a, &latest, 1250));
+    latest = 1400;
+    CHECK(w.After(&a, &latest, 1400));    // a stronger outer hit can still pass
+    w.Before(&a, nullptr);
+    CHECK(!w.After(&a, &latest, 1400));
+    w.Before(&a, &latest);
+    CHECK(!w.After(&a, nullptr, 1600));
+    w.Before(&a, &latest);
+    latest = 1700;
+    CHECK(!w.After(&b, &latest, 1700));   // a replacement actor
+    w.Before(&a, &latest);
+    latest = 1800;
+    CHECK(!w.After(&a, &latest, 2000));   // a different hit raised the marker
+}
+
 void TestWoundRadius() {
     CHECK(Near(WoundRadius(0, 0), 3));
     CHECK(Near(WoundRadius(100, 100), 3));       // (200)*0.005 = 1 -> 3
@@ -464,6 +509,7 @@ int main() {
     TestFraming();
     TestRanges();
     TestBoneFrame();
+    TestDamageWound0615();
     TestWoundRadius();
     TestPassedOnDamage();
     TestLimiter();

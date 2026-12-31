@@ -17,7 +17,7 @@
 namespace hsm::sync {
 
 inline constexpr size_t kRootTrackCap = 64;            // ~1 s at 60 Hz: longer than the longest playback delay
-inline constexpr double kRootRestartBackMs = 2000.0;   // = kPlayRestartBackMs (hsm_poseplay.h)
+inline constexpr double kRootRestartBackMs = kPlayRestartBackMs;
 
 // Degrees wrapped to (-180, 180].
 inline double WrapYawDeg(double d) {

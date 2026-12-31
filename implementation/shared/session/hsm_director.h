@@ -65,21 +65,28 @@ public:
             s.readyAt = nowMs; s.since = nowMs;
         }
     }
-    void OnJoin(uint8_t slot, uint32_t nowMs) { Slot& s = slots_[slot]; s = Slot{}; s.ready = slot == 0; s.since = nowMs; s.readyAt = nowMs; }
+    // A repeated Hello needs a fresh Ready. The same player can skip an unchanged upload, so keep
+    // their blob until OnLeave frees the slot or OnBlob replaces it.
+    void OnJoin(uint8_t slot, uint32_t nowMs) {
+        Slot& s = slots_[slot];
+        s.ready = slot == 0; s.since = s.readyAt = nowMs; s.readySeq = 0;
+    }
     // Returns the entity to despawn (0 = none was live).
     uint8_t OnLeave(uint8_t slot) {
         slots_.erase(slot);
         uint8_t e = Roster::EntityForSlot(slot);
         return live_.erase(e) ? e : 0;
     }
-    // currentSeq: the host's present travel (0 = not checked). A Ready for an older travel (a client that finished loading
-    // the previous level late) is noted but does not make the slot ready for the level now loading.
-    void OnReady(uint8_t slot, uint32_t travelSeq, uint32_t nowMs, uint32_t currentSeq = 0) {
+    // Notify current owners once when a guest loads into an active arena. A spectator may never get a Spawn,
+    // and a slow client can get one before loading. An older Ready cannot undo the current lease gate.
+    bool OnReady(uint8_t slot, uint32_t travelSeq, uint32_t nowMs, uint32_t currentSeq = 0) {
         auto it = slots_.find(slot);
-        if (it == slots_.end()) return;
-        it->second.readySeq = travelSeq;
-        if (currentSeq && travelSeq != currentSeq) return;
-        if (!it->second.ready) { it->second.ready = true; it->second.readyAt = nowMs; }
+        if (it == slots_.end() || (currentSeq && travelSeq != currentSeq)) return false;
+        Slot& s = it->second;
+        const bool first = s.readySeq != travelSeq;
+        s.readySeq = travelSeq;
+        if (!s.ready) { s.ready = true; s.readyAt = nowMs; }
+        return first && travelSeq != 0 && !live_.empty();
     }
     // The travel the slot last reported Ready for (0: none yet, or not a client).
     uint32_t ReadySeq(uint8_t slot) const { auto it = slots_.find(slot); return it == slots_.end() ? 0 : it->second.readySeq; }
@@ -103,8 +110,21 @@ public:
     void MarkSpawned(const Spawn& sp) { live_[sp.entity] = sp; }
     void Forget(uint8_t entity) { live_.erase(entity); }   // a bot removed for good (wave cleared), or a rejoiner's old fighter
     bool Live(uint8_t entity) const { return live_.count(entity) != 0; }
+    // Clients can already be standing at the announced spot while the host retries a missing fighter.
+    const Spawn* ReservedSpawn(uint8_t entity, bool down) const {
+        auto it = live_.find(entity);
+        return !down && it != live_.end() && it->second.kind == EntityKind::Fighter ? &it->second : nullptr;
+    }
     // Everything a (re)joining or newly ready client must be told about, in entity order.
     std::vector<Spawn> LiveSpawns() const { std::vector<Spawn> v; for (const auto& [e, sp] : live_) v.push_back(sp); return v; }
+    // #4507: a joiner needs the players' latest kits and the exact kits of the bots its Ready will replay.
+    // A bot slot can still hold a previous life's kit after the bot left or its new passport failed to export.
+    template <class Send> void ForEachJoinBlob(const BlobStore& blobs, Send send) const {
+        auto give = [&](uint32_t id) { if (const auto* bytes = blobs.Get(id)) send(id, *bytes); };
+        for (uint8_t slot = 0; slot < kMaxFighters; ++slot) give(blobs.LatestFor(slot));
+        for (const auto& [e, sp] : live_)
+            if (e > kMaxFighters && sp.kind == EntityKind::Bot && BlobSlot(sp.blobId) == e - 1) give(sp.blobId);
+    }
     bool fight() const { return fight_; }
 
 private:

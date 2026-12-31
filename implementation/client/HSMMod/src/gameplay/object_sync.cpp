@@ -3,6 +3,7 @@
 #include "session/hsm_budget.h"
 #include "sync/hsm_pose_codec.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -153,6 +154,7 @@ void ObjectSync::Clear() {
     weaponsMs_ = -1e18;
     calls_.clear();
     fieldOff_ = {};
+    sheaths_.Clear();
     // Level props: a new level, a new census. censusSeq_ goes on (a client may still hold the last level's census until
     // its own level change), and the 'Random Delete' name stays what it is.
     levelSinceMs_ = -1;
@@ -207,6 +209,8 @@ void ObjectSync::Clear() {
 void ObjectSync::Tick(double nowMs, const std::vector<std::pair<uint8_t, UObject*>>& owned) {
     if (!active_ || !adapter_) return;
     ++tick_;
+    for (const auto& fighter : owned) sheaths_.Add(fighter.second);
+    if (g_sheatheKept) sheaths_.IncludeReplicas(standIns_);
     if (!resetQueue_.empty()) StepReset(nowMs);
     StepLevelWeapons();
     if (env_.host)
@@ -275,11 +279,12 @@ void ObjectSync::Tick(double nowMs, const std::vector<std::pair<uint8_t, UObject
             continue;
         }
         if (p.level && !p.startTried && startsRead < kStartsPerTick) { ++startsRead; RecordStart(p); }
-        UObject* parent = ObjectField(p.actor, 0);
+        UObject* parent = ObjectField(p.actor, 0, false);
+        const bool covered = parent || (IsWeaponId(id) && sheaths_.Find(p.actor));
         const uint8_t holder = parent && env_.ownedEntity ? env_.ownedEntity(parent) : 0;
         const bool holding = holder != 0;
         if (holding) p.toucher = holder;
-        if (p.restoreTicks > 0) { --p.restoreTicks; if (!parent) RestorePhysics(p.actor, p.root, p.rootIndex); }
+        if (p.restoreTicks > 0) { --p.restoreTicks; if (!covered) RestorePhysics(p.actor, p.root, p.rootIndex); }
 
         // An object I put on another keeps my lease while it hangs there: I am the one that sees it let go of (PollEvents).
         if (p.attachedSent && p.claim.sent != LeaseLevel::Free && view_.Streamer(id) == MySlot()) p.lastContactMs = nowMs;
@@ -320,7 +325,7 @@ void ObjectSync::Tick(double nowMs, const std::vector<std::pair<uint8_t, UObject
             const bool awaitingGrant = p.claim.sent != LeaseLevel::Free && level == LeaseLevel::Free;
             if (p.shapeDiffers) {   // body N here is not body N on the host (MarkFound): left to the physics here
                 for (BodyRef& b : p.bodies) b.dirty = false;
-            } else if (!parent && !awaitingGrant && !p.attachedSent) {
+            } else if (!covered && !awaitingGrant && !p.attachedSent) {
                 if (!p.bodies.empty()) p.bodies[0].dirty = true;   // p.dirty is an explicit redrive of the root (and the state heard)
                 if ((Soft(id, p) ? SoftDrive(id, p, nowMs) : Drive(id, p)) && (p.level || p.spawned)) ++n_.levelDriven;
             }
@@ -334,15 +339,19 @@ void ObjectSync::Tick(double nowMs, const std::vector<std::pair<uint8_t, UObject
     StreamLevel(dueIdle, idleCursor_, budget, false, me, nowMs);
     if (nowMs >= eventMs_) { eventMs_ = nowMs + kEventPollMs; PollEvents(nowMs); ShatterPoll(nowMs); }
     if (idleDespawn_ && nowMs >= idleCheckMs_) { idleCheckMs_ = nowMs + kIdleCheckMs; DespawnIdle(nowMs); }
+    sheaths_.Clear();
 }
 
 // Read an object I stream, and send the state of each simulating body when it is due by that read (at rest: the slow
 // schedule). Returns the bodies read.
 size_t ObjectSync::StreamState(uint64_t propId, Prop& p, LeaseLevel level, uint8_t me, double nowMs) {
     size_t reads = 0;
-    std::vector<BodyStateMsg> out;
+    // Read caches the full state on each body for this tick. Only remember
+    // which bodies passed the simulation and validity checks, in send order.
+    std::array<uint8_t, kMaxObjectBodies> ready;
+    size_t count = 0;
     bool atRest = true;
-    for (size_t b = 0; b < p.bodies.size(); ++b) {
+    for (size_t b = 0; b < p.bodies.size() && b < ready.size(); ++b) {
         BodyRef& body = p.bodies[b];
         if (body.detached) continue;
         // A part the game destroyed (a crossbow's bolt representation, a spent quiver bolt) leaves this body a stale pointer
@@ -365,23 +374,28 @@ size_t ObjectSync::StreamState(uint64_t propId, Prop& p, LeaseLevel level, uint8
         ++reads;
         if (!Read(p, b, s)) continue;
         if (!PropAtRest(s)) atRest = false;
-        s.objId = propId;
-        s.body = uint8_t(b);
-        s.lessee = me;
-        s.senderTimeMs = uint32_t(uint64_t(nowMs));
-        out.push_back(s);
+        ready[count++] = uint8_t(b);
     }
     p.moving = !atRest;
     // The host's own reads keep the reconciler's place and velocity of a spawned object current, as a client's states do
     // (OnBodyState): a proposal that reaches the host later is matched where the object has moved to.
-    if (env_.host && !p.sub && IsSpawnedId(propId))
-        for (const BodyStateMsg& s : out)
-            if (s.body == 0) reconciler_.UpdateMotion(propId, s.px, s.py, s.pz, s.vx, s.vy, s.vz, nowMs);
+    if (!count) return reads;
+    if (env_.host && !p.sub && IsSpawnedId(propId) && ready[0] == 0) {
+        const auto& s = p.bodies[0].read;
+        reconciler_.UpdateMotion(propId, s.px, s.py, s.pz, s.vx, s.vy, s.vz, nowMs);
+    }
     // A soft structure goes out as one snapshot: every body read this tick, in one go, at 20 Hz while any of them moves.
     const double period = Soft(propId, p) ? StructureStreamPeriodMs(atRest) : PropStreamPeriodMs(level, atRest);
-    if (out.empty() || nowMs - p.lastSentMs < period) return reads;
-    for (const BodyStateMsg& s : out)
-        if (env_.send) { env_.send(Encode(s), false); ++n_.statesSent; }
+    if (nowMs - p.lastSentMs < period) return reads;
+    if (env_.send) for (size_t i = 0; i < count; ++i) {
+        BodyStateMsg s = p.bodies[ready[i]].read;
+        s.objId = propId;
+        s.body = ready[i];
+        s.lessee = me;
+        s.senderTimeMs = uint32_t(uint64_t(nowMs));
+        env_.send(Encode(s), false);
+        ++n_.statesSent;
+    }
     p.lastSentMs = NextSentMs(p.lastSentMs, period, nowMs);   // the remainder carries: the rate holds at any frame rate
     if (p.level || p.spawned) ++n_.levelStreamed;
     return reads;
@@ -637,8 +651,9 @@ void ObjectSync::NoticeDrop(uint64_t propId, LeaseLevel prevLevel, uint8_t prevS
                 HSM_LOG("props: stand-in of e%u let go of %s from hand %d: its owner's lease changed", e, ObjectName(copy).c_str(), h);
                 LetLoose(e, h, copy, nowMs);
                 StandInHand& sh = standInHands_[e].hand[size_t(h)];
-                sh.leaseLetGo = havePose;
+                sh.leaseLetGoId = havePose ? propId : 0;
                 sh.leaseLetGoPoseMs = pose.sinceMs;
+                sh.leaseLetGoSampleMs = pose.sampleMs;
                 if (env_.handsChanged) env_.handsChanged(e);
                 ForgetHeld(e, standIn);
             }
@@ -1091,19 +1106,20 @@ void ObjectSync::ForgetEntity(uint8_t entity) {
 
 // ---------------------------------------------------------------- contacts
 
-void ObjectSync::NoteContact(UObject* a, UObject* b) {
+void ObjectSync::NoteContact(UObject* a, UObject* b, HitKind kindA, HitKind kindB) {
     if (!active_ || !a || !b || !env_.ownedEntity) return;
     for (int side = 0; side < 2; ++side) {   // each side that is a prop, touched by the other (itself a prop, if picked up again)
-        auto it = byActor_.find(side == 0 ? a : b);
+        UObject* x = side == 0 ? a : b;
+        UObject* other = side == 0 ? b : a;
+        const HitKind otherKind = side == 0 ? kindB : kindA;
+        auto it = byActor_.find(x);
         if (it == byActor_.end()) {
             // An actor nobody names yet that a fighter simulated here touched: the first owner of an object is the machine
             // whose fighter set it moving, so the re-check looks at it now (and a proposal is not held back for it).
-            UObject* x = side == 0 ? a : b;
-            UObject* other = side == 0 ? b : a;
             // A floor or a wall is looked at once and remembered as no candidate (-1); the map is pruned by the re-check.
-            if (touched_.size() < 256 && !touched_.count(x) && (adapter_->IsWillie(other) || adapter_->IsWeapon(other)) &&
-                !adapter_->IsWillie(x) && !adapter_->IsWeapon(x) && !byActor_.count(other)) {
-                UObject* fighter = adapter_->IsWillie(other) ? other : ObjectField(other, 0);
+            if (otherKind != HitKind::Other && (side == 0 ? kindA : kindB) == HitKind::Other &&
+                touched_.size() < 256 && !touched_.count(x) && !byActor_.count(other)) {
+                UObject* fighter = otherKind == HitKind::Willie ? other : ObjectField(other, 0, false);
                 if (fighter && env_.ownedEntity(fighter)) {
                     // Blood, gore, decals, effects and the mod's own actors are never objects, whatever touched them.
                     static UClass* actorBase = nullptr;
@@ -1125,18 +1141,18 @@ void ObjectSync::NoteContact(UObject* a, UObject* b) {
             }
             continue;
         }
-        UObject* other = side == 0 ? b : a;
+        const uint64_t id = it->second;
         // What touched it (ContactClaimant): a fighter simulated here, or a weapon in its hand ("Parent Actors" only: a thrown
         // weapon's "Last Parent" is not a touch); a stand-in or its weapon claims nothing; and a prop this machine leases
         // (IslandSource: not a FREE one the host streams) claims what it pushes, credited to whoever touched that prop
         // last -- the pile one hit disturbed has one simulator.
-        UObject* fighter = adapter_->IsWillie(other) ? other : adapter_->IsWeapon(other) ? ObjectField(other, 0) : nullptr;
+        UObject* fighter = otherKind == HitKind::Willie ? other : otherKind == HitKind::Weapon ? ObjectField(other, 0, false) : nullptr;
         OtherKind kind = OtherKind::StandIn;
         uint8_t entity = 0;
         bool streamedHere = false;
         if (fighter) {
             entity = env_.ownedEntity(fighter);
-            if (entity) kind = adapter_->IsWillie(other) ? OtherKind::OwnedFighter : OtherKind::OwnedWeapon;
+            if (entity) kind = otherKind == HitKind::Willie ? OtherKind::OwnedFighter : OtherKind::OwnedWeapon;
         } else if (auto pusher = byActor_.find(other); pusher != byActor_.end()) {
             kind = OtherKind::Prop;
             streamedHere = IslandSource(view_.Streamer(pusher->second), view_.Level(pusher->second), MySlot());
@@ -1145,16 +1161,13 @@ void ObjectSync::NoteContact(UObject* a, UObject* b) {
         }
         // A touch here quiets a soft structure's rest lock for a while (sync/hsm_rest_lock.h): a fighter here (a stand-in too: it
         // pushes the copy here), a weapon, or another tracked prop. Stamped before the claim, since a stand-in claims nothing.
-        if (fighter || kind == OtherKind::Prop) {
-            if (auto t = props_.find(it->second); t != props_.end()) {
-                t->second.lastTouchMs = SteadyNowMs();
-                if (fighter) t->second.lastHitMs = t->second.lastTouchMs;   // a break right after it is a hit (ClassifyLocalBreak)
-            }
-        }
+        if (!fighter && kind != OtherKind::Prop) continue;
+        auto p = props_.find(id);
+        if (p == props_.end()) continue;
+        p->second.lastTouchMs = SteadyNowMs();
+        if (fighter) p->second.lastHitMs = p->second.lastTouchMs;   // a break right after it is a hit (ClassifyLocalBreak)
         entity = ContactClaimant(entity, kind, streamedHere);
-        if (!entity) continue;
-        auto p = props_.find(it->second);
-        if (p == props_.end() || OwnCopy(p->first, p->second)) continue;   // a structure is leased by nobody
+        if (!entity || OwnCopy(p->first, p->second)) continue;   // a structure is leased by nobody
         p->second.lastContactMs = SteadyNowMs();
         p->second.toucher = entity;
         if (kind == OtherKind::Prop) ++n_.islands;
@@ -1168,7 +1181,7 @@ bool ObjectSync::PropOf(UObject* actor, Touch& out) {
     auto it = byActor_.find(actor);
     if (it == byActor_.end()) return false;
     auto p = props_.find(it->second);
-    if (p == props_.end() || !adapter_->StillValid(p->second.actor, p->second.index) || ObjectField(actor, 0)) return false;
+    if (p == props_.end() || !adapter_->StillValid(p->second.actor, p->second.index) || ObjectField(actor, 0, false)) return false;
     if (OwnCopy(p->first, p->second)) return false;   // a structure is simulated by every machine: its blows are native, nobody claims them
     out = Touch{};
     out.id = p->first;
@@ -1543,7 +1556,7 @@ ObjectSync::RootCalls* ObjectSync::CallsFor(UObject* root) {
     return (calls_[cls] = std::move(c)).get();
 }
 
-UObject* ObjectSync::ObjectField(UObject* o, int which) {
+UObject* ObjectSync::ObjectField(UObject* o, int which, bool includeSheath) {
     if (!o || which < 0 || which > 2) return nullptr;
     std::unordered_map<const UClass*, int32_t>& offs = fieldOff_[size_t(which)];   // per class: props of mixed classes interleave
     const UClass* cls = ClassOf(o);
@@ -1558,7 +1571,8 @@ UObject* ObjectSync::ObjectField(UObject* o, int which) {
     }
     const int32_t off = it->second;
     if (off < 0) return nullptr;
-    return ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(o) + off));
+    UObject* actor = ObjectIn(reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(o) + off));
+    return includeSheath && which == 0 && !actor ? sheaths_.Find(o) : actor;
 }
 
 // Every machine decides by itself (IdleDespawnDue): the FREE Grant came to all of them at once. Only in the bot formats
@@ -1577,12 +1591,11 @@ void ObjectSync::DespawnIdle(double nowMs) {
         Prop& p = it->second;
         const auto f = freeSince_.find(it->first);
         // Not FREE here, or a claim of mine on its way (my fighter touched it): not idle.
-        if (p.level || p.spawned || f == freeSince_.end() || p.claim.sent != LeaseLevel::Free || !adapter_->StillValid(p.actor, p.index) ||
-            ObjectField(p.actor, 0)) {
+        if (p.level || p.spawned || f == freeSince_.end() || p.claim.sent != LeaseLevel::Free || !IdleDespawnDue(it->first, f->second, nowMs) ||
+            !adapter_->StillValid(p.actor, p.index) || ObjectField(p.actor, 0)) {
             ++it;
             continue;
         }
-        if (!IdleDespawnDue(it->first, f->second, nowMs)) { ++it; continue; }
         if (++n_.despawned <= kLogFirst)
             HSM_LOG("props: %s (#%llx) despawned: FREE for %.0f s", ObjectName(p.actor).c_str(),
                     static_cast<unsigned long long>(it->first), (nowMs - f->second) / 1000.0);

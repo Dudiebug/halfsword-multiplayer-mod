@@ -26,12 +26,13 @@ struct PausePanelWant {
 
 // Once per frame. Builds the panel on the UI_HUD that is on screen (again when the game swaps the HUD), shows or hides it,
 // runs its pages and returns the button the player chose this frame (once per click, after the second click where the
-// button needs one). The pages (PLAYERS, MOD SETTINGS) are handled inside and report nothing.
+// button needs one). An open panel that loses its HUD returns Resume to release the cursor.
+// The pages (PLAYERS, MOD SETTINGS) are handled inside and report nothing.
 std::optional<PauseButton> PausePanelTick(Session& session, const PausePanelWant& want);
 
-// The panel is built on the UI_HUD it found. onScreen: and that UI_HUD is in the viewport right now (one engine call; asked when
-// Esc is pressed, since only then may the game's own Esc be taken from it).
-bool PausePanelReady(bool onScreen = false);
+// Esc belongs to the mod only while the panel's HUD is in the viewport.
+bool PausePanelReady();
+bool CancelPauseBinding();
 
 }  // namespace ui
 }  // namespace hsm

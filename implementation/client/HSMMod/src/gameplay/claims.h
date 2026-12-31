@@ -23,6 +23,7 @@
 #include "sync/hsm_remote.h"
 #include "combat/hsm_armor_gate.h"
 #include "combat/hsm_claim.h"
+#include "combat/hsm_contact_probe.h"
 #include "gameplay/adapter.h"
 #include "gameplay/owner_sync.h"
 #include "gameplay/object_sync.h"
@@ -43,6 +44,7 @@ class Claims {
 public:
     struct Env {
         std::function<uint8_t(const ue::UObject*)> ownedEntity;     // the entity of a fighter simulated here, 0 if none
+        ReplayBody::Check checkBody;
         std::function<ue::UObject*(uint8_t)> ownedActor;            // the live Willie of an entity simulated here
         std::function<void(const combat::HitClaim&)> send;          // a claim made here (the session routes it)
         std::function<bool(uint8_t attacker, uint8_t victim)> allowed;   // the friendly-fire rule
@@ -68,7 +70,8 @@ public:
     void Replay(const combat::HitClaim& c, double nowMs, double arrivalMs);   // a claim against a fighter simulated here: queued; arrivalMs: when it came in
     void Effect(const combat::HitClaim& c);                          // someone else's claim: shown on the stand-in
     void NoteClash(uint8_t defender, ue::UObject* theirWeapon);   // my weapon met that weapon of defender's stand-in (counted)
-    uint8_t RecentAttacker(uint8_t victim, double nowMs) const;      // last replayed attacker within 10 s, else 0
+    uint8_t RecentAttacker(uint8_t victim, double nowMs, double afterMs = -1e18) const;
+    void DropReplays(uint8_t e) { queue_.Forget(e); }
     void Forget(uint8_t entity) {                                    // left, respawned or rejoined: its ids may restart
         dedupe_.Forget(entity);
         coalescer_.Forget(entity);
@@ -81,7 +84,9 @@ public:
     std::string HealthLine();                                        // since the previous call
     // C0 (0.8.0-pre7): the hit audit, kept only while on (help_improve). AuditLine: since the previous call; empty when
     // nothing was struck.
-    void SetAudit(bool on) { if (on != audit_) { audit_ = on; strikes_.clear(); landed_.clear(); } }
+    void SetAudit(bool on) { if (on != audit_) { audit_ = on; strikes_.clear(); landed_.clear(); bolts_ = {}; } }
+    void ProbeBoltContact(ue::UObject* weapon, ue::UObject* victim, uint8_t attacker);
+    combat::BoltSamples* BoltProbe() { return audit_ ? &bolts_ : nullptr; }
     // Rev 42 (combat/hsm_claimcheck.h, HSMMod.ini claim_check): how a blow against my fighter is checked against where my
     // fighter really was when the attacker's screen showed it.
     void SetClaimCheck(combat::ClaimCheckMode mode) { checkMode_ = mode; }
@@ -154,7 +159,11 @@ private:
     combat::BlowCoalescer coalescer_;
     combat::StuckDamageLimiter stuckLimiter_;
     combat::ArmorGate armorGate_;
-    combat::ReplayQueue queue_;
+    struct QueuedHit : combat::HitClaim {
+        ReplayBody body;
+        QueuedHit(const combat::HitClaim& c, const ReplayBody& b) : combat::HitClaim(c), body(b) {}
+    };
+    combat::ReplayQueueFor<QueuedHit> queue_;
     combat::ReplayGate replayGate_;
     sync::PushGather pushes_;
     sync::RemoteGate reviveSent_;
@@ -181,6 +190,7 @@ private:
                     double damage = 0; };
     struct Landed { uint32_t replayed = 0, parried = 0, missed = 0, zeroDamage = 0; double damage = 0; };
     bool audit_ = false;
+    combat::BoltSamples bolts_;
     std::map<std::string, Strike> strikes_;
     std::map<std::string, Landed> landed_;
     Strike* AuditStrike(ue::UObject* comp);                          // null with the audit off

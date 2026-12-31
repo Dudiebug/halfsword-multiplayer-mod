@@ -166,7 +166,24 @@ static void TestRowLimit() {
     CHECK(Has(line, "2 more on other parts"));
 }
 
+static void TestBoltSamples() {
+    BoltSamples samples;
+    for (int i = 0; i < 1000; ++i)
+        CHECK(samples.Take(BoltSamples::Contact) == (i < BoltSamples::kLimit));
+    CHECK(samples.Full(BoltSamples::Contact));
+    for (int i = 0; i < kProbeEventsPerSec; ++i) CHECK(samples.contacts.Take(0));
+    CHECK(!samples.contacts.Take(999));
+    CHECK(samples.damage.Take(999));
+    CHECK(samples.Take(BoltSamples::Damage));
+    CHECK(samples.Take(BoltSamples::Impact));
+    CHECK(samples.Take(BoltSamples::Lodged));
+    samples = {};   // consent changed
+    CHECK(samples.contacts.Take(999));
+    CHECK(samples.Take(BoltSamples::Contact));
+}
+
 int main() {
+    TestBoltSamples();
     TestPlace();
     TestPlaceNames();
     TestBudget();

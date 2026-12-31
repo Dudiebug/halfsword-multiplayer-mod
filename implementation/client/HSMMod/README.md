@@ -645,12 +645,18 @@ nothing is uploaded. Files are about 40 MB a minute with 6 fighters. Read them w
 
 ## In-game test harness
 
-Add `-hsmtest=all` to the launch options (or a comma list of probe names), load into any Free Mode level and wait
-about 6 seconds. The harness spawns a test fighter and a test puppet next to you, checks them, removes them, and
-writes `HSMTest.json` next to the exe. Check it from the repo root:
+Give each run a fresh alphanumeric tag. For example, use `-hsmtest=all -hsmtag=host001` after checking that
+`HSMTest-host001.json` does not exist next to the game exe. You can replace `all` with a comma list of probe names.
+Load any Free Mode level. In about six seconds the harness spawns a test fighter and puppet, checks them and
+removes them. Keep the new report and the matching log. If the game stalls or writes no report, leave the run
+pending. Never reuse a previous result, even for the same DLL.
+
+From the matching game branch, check that report against the exact DLL. The harness uses the digest cached
+at startup. A missing or different digest fails the check. For older reports, omit `--dll` to check only the probes
+and game build.
 
 ```bash
-.venv/bin/python tools/check_hsmtest.py "<game>/HalfswordUE5/Binaries/Win64/HSMTest.json"
+.venv/bin/python tools/check_hsmtest.py "<game>/HalfswordUE5/Binaries/Win64/HSMTest-host001.json" --dll /path/to/candidate/dwmapi.dll
 ```
 
 | Probe | Checks |

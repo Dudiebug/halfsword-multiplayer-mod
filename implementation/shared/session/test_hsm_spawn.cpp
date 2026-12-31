@@ -348,7 +348,25 @@ static void TestStandableSpotSpaced() {
     CHECK(Flat(StandableSpotSpaced(pool[0], {pool[0]}, 1, kMinFighterGapCm, area, ok, pool), SpreadSlot(pool[0], 1, kMinFighterGapCm)) == 0);
 }
 
+// A small floor with just one anchor (EnsureSides uses it for both sides). The host stands at the centre.
+// Guests take slots 2 and up in order. Only slot 1 is free when the last guest arrives.
+static void TestSpawnWrapsBeforeStacking() {
+    const Point3 c{};
+    const std::vector<Point3> pool{c, c};
+    for (size_t count : {3u, 4u}) {
+        auto stands = [=](const Point3&, const Point3& p) {
+            return p.x >= (count == 3 ? 0 : -150) && p.x <= 300 && p.y >= -50 && p.y <= 300;
+        };
+        std::vector<Point3> taken{c};
+        for (size_t e = 2; e <= count; ++e)
+            taken.push_back(StandableSpotSpaced(c, taken, e, kMinFighterGapCm, AreaOf(pool), stands, pool));
+        CHECK(PairwiseApart(taken, kMinFighterGapCm));
+        CHECK(Flat(taken.back(), SpreadSlot(c, 1, kMinFighterGapCm)) == 0);
+    }
+}
+
 int main() {
+    TestSpawnWrapsBeforeStacking();
     TestCoopStart();
     TestLine(); TestDistinctAndSpread(); TestFewerCandidatesAndDeterminism();
     TestSpreadSlotsKeepTheGap(); TestSpreadPositions(); TestFreeSpot(); TestSaneStandOffset(); TestStandableRing();

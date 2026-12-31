@@ -4,7 +4,7 @@
 // The game's own "Last Parent" cannot tell a drop from the level's weapons: ModularWeaponBP clears it by itself once the weapon
 // is 300 uu from its last holder (a 0.2 s poll) and on a re-grab, so almost every real drop (thrown, kicked, a holder that
 // died and respawned) has none. The rule goes by what a weapon is now:
-//   held / sheathed   a holder in "Parent Actors" (Willie_BP "Weapon R/L" and the sheath slots all list it) -> kept
+//   held / sheathed   a listed holder or a live sheath constraint on a fighter -> kept
 //   fists, feet       the fighter's body weapons -> kept
 //   level start       a weapon the level placed that still lies at its spot (the map reset's record) -> kept
 //   anything else     a dropped weapon -> cleared. That includes a level weapon someone picked up and put down elsewhere;
@@ -35,6 +35,7 @@ struct DropCandidate {
     bool bodyWeapon = false;      // fists or feet
     bool levelStart = false;      // a recorded level weapon still at its start spot
     bool beingDestroyed = false;  // already going
+    bool inSheath = false;        // a live slot joint still holds it after the hand cleared the holder
 };
 
 enum class DropVerdict : uint8_t { Clear, KeepHeld, KeepSheathed, KeepLevel, KeepOther };
@@ -42,6 +43,7 @@ enum class DropVerdict : uint8_t { Clear, KeepHeld, KeepSheathed, KeepLevel, Kee
 inline DropVerdict ClearableDrop(const DropCandidate& c) {
     if (c.bodyWeapon || c.beingDestroyed) return DropVerdict::KeepOther;
     if (c.hasParent) return c.inHand ? DropVerdict::KeepHeld : DropVerdict::KeepSheathed;
+    if (c.inSheath) return DropVerdict::KeepSheathed;
     if (c.levelStart) return DropVerdict::KeepLevel;
     return DropVerdict::Clear;
 }

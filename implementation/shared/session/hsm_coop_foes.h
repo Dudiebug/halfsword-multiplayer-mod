@@ -19,6 +19,7 @@
 // Game-independent and unit-tested (test_hsm_coop_foes.cpp).
 #pragma once
 #include "session/hsm_career.h"
+#include "session/hsm_game_line.h"
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -64,24 +65,60 @@ inline int CoopFoesFor(bool scale, int combatMode, int stockFoes, int players) {
     return std::max(stockFoes, std::min(want, kMaxCoopFoes));
 }
 
+// BP_LevelManager schedules Combatants Amount each round. A missing body in the stock scan can
+// still consume a passport this round. Keep its place as well as the full draw for later rounds.
+inline bool CoopDrawKnown(int64_t won, int64_t toWin, int64_t scheduled) {
+    return won >= 0 && won < toWin && toWin <= kMaxContestRounds && scheduled > 0 && scheduled <= INT32_MAX;
+}
+
+inline int64_t CoopStockRequired(int roundsWon, int roundsToWin, int stockFoes, int scheduled) {
+    const int seen = std::max(stockFoes, 0), perRound = std::max(seen, scheduled);
+    const int64_t laterRounds = roundsWon >= 0 ? std::max<int64_t>(int64_t(roundsToWin) - roundsWon - 1, 0) : 0;
+    return laterRounds * perRound + (perRound - seen);
+}
+
 // How many of `extra` opponents the career can give without taking the ones its contest still needs: every extra is drawn from
 // the career's Available Combatants (`left` after the stock spawn), and each later round of a contest (rounds won so far
-// `roundsWon` of `roundsToWin`) draws `stockFoes` more from it. Unread rounds (-1) count as no later round.
-inline int CoopExtrasAffordable(int extra, int left, int roundsWon, int roundsToWin, int stockFoes) {
+// `roundsWon` of `roundsToWin`) needs its full draw. Without a schedule, count only the fighters seen.
+inline int CoopExtrasAffordable(int extra, int left, int roundsWon, int roundsToWin, int stockFoes, int scheduled = 0) {
     if (extra <= 0 || left <= 0) return 0;
-    const int64_t laterRounds = roundsWon >= 0 ? std::max<int64_t>(int64_t(roundsToWin) - roundsWon - 1, 0) : 0;
-    const int64_t keep = laterRounds * std::max(stockFoes, 0);
+    const int64_t keep = CoopStockRequired(roundsWon, roundsToWin, stockFoes, scheduled);
     return int(std::clamp<int64_t>(left - keep, 0, extra));
 }
 
 // The reason the requested `extra` is or is not available.  This is kept next to CoopExtrasAffordable so callers cannot
 // turn an unreadable reserve into the misleading "nobody left" message.
-inline CoopExtrasStatus CoopExtrasStatusOf(int extra, int left, int roundsWon, int roundsToWin, int stockFoes) {
+inline CoopExtrasStatus CoopExtrasStatusOf(int extra, int left, int roundsWon, int roundsToWin, int stockFoes, int scheduled = 0) {
     if (extra <= 0) return CoopExtrasStatus::NoneNeeded;
     if (left < 0) return CoopExtrasStatus::Unreadable;
     if (left == 0) return CoopExtrasStatus::NoReserve;
-    return CoopExtrasAffordable(extra, left, roundsWon, roundsToWin, stockFoes) > 0 ?
+    return CoopExtrasAffordable(extra, left, roundsWon, roundsToWin, stockFoes, scheduled) > 0 ?
            CoopExtrasStatus::Available : CoopExtrasStatus::ReservedForLaterRounds;
+}
+
+// Count the host's one-second stock scans. Any opponent ends the watch for this fight.
+// A retry is a request only. A body must still appear in a later scan to count as a foe.
+enum class EmptyFightStep { Wait, CheckDraw, Explain };
+constexpr int kEmptyFightEnd = 17;
+inline EmptyFightStep EmptyFightScan(int& scans, bool sawFoe) {
+    if (sawFoe) scans = kEmptyFightEnd;
+    if (scans >= kEmptyFightEnd) return EmptyFightStep::Wait;
+    ++scans;
+    if (scans == 12) return EmptyFightStep::CheckDraw;
+    return scans == kEmptyFightEnd ? EmptyFightStep::Explain : EmptyFightStep::Wait;
+}
+
+// Only explain the existing way out. An absent opponent is neither a defeat nor a new draw.
+inline bool MissingFoeNotice(int& scans, bool missing, bool stillFighting) {
+    if (!missing || stillFighting) { scans = 0; return false; }
+    return scans < kEmptyFightEnd && ++scans == kEmptyFightEnd;
+}
+
+// Spawn Willies can be pending before Spawned Combatants changes. On 0.6.1.5 a single
+// remaining passport lets only one callback draw. Keep every later round off limits.
+inline bool RetryEmptyDuel(int mode, int64_t amount, int64_t won, int64_t toWin, int spawned, int left) {
+    return mode == kDuelCombatMode && amount == 1 && won >= 0 && won < toWin && toWin <= kMaxContestRounds &&
+           kGameLine == GameLine::V0615 && spawned == 0 && left == 1 && toWin - won == 1;
 }
 
 // The name the vote lists for an offered fight: a Duel scaled for `players` reads as what it now is. The stock name ends in its

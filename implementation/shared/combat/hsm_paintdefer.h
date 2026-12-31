@@ -13,6 +13,14 @@
 
 namespace hsm::combat {
 
+// A malformed list cannot be traversed or handed back to the engine for destruction.
+// A valid list beyond the scan limit still belongs to the engine. Neither proves a mesh is idle.
+enum class PaintListState { Malformed, Oversized, Ready };
+inline PaintListState CheckPaintList(int32_t num, int32_t capacity, bool hasData) {
+    if (num < 0 || num > capacity || (capacity > 0 && !hasData)) return PaintListState::Malformed;
+    return num > (1 << 20) ? PaintListState::Oversized : PaintListState::Ready;
+}
+
 constexpr double kPaintDeferQuietMs = 100.0;
 constexpr double kPaintDeferLateMs = 3000.0;
 

@@ -162,6 +162,15 @@ public:
     }
     void Leave(uint8_t slot) { slots_.erase(slot); }
 
+    // A reservation keeps the player's kits. Release them only when the roster frees the slot for another player.
+    using SlotKits = std::map<uint8_t, std::vector<uint8_t>>;
+    void ReleaseSlot(uint8_t slot, SlotKits& gathered, SlotKits& entry, SlotKits& fresh) {
+        Leave(slot);
+        gathered.erase(slot);
+        entry.erase(slot);
+        fresh.erase(slot);
+    }
+
     // Whether a kit from the slot is a gather kit: from a player in their Crypts run (InCrypts seen) whose run is not over.
     // Not one sent before the run (a CHANGE LOADOUT on the old level, the player's own save) or after it (a death, an exit, a
     // late join): an exit's last kit goes out before its note.

@@ -45,6 +45,11 @@ enum class MigrationStep : uint8_t {
     GiveUp,       // back to the menu (once)
 };
 
+// Travel carries the mode and calendar, but the draw, purse and round counters belong to the old host.
+inline bool ReturnToCareerHub(bool fightMap, bool progressionLobby, bool freeMode) {
+    return fightMap && progressionLobby && !freeMode;
+}
+
 class HostMigration {
 public:
     // The host left the lobby, or its connection went silent for good. oldHost: its SteamID. Ignored while one is under way.
@@ -85,6 +90,8 @@ public:
         step_ = MigrationStep::Idle;
         return true;
     }
+    // After promotion a fresh host has no Travel yet. Wait for the scheduled broadcast, or replay on refusal.
+    bool DeferLevel(uint32_t travelSeq) const { return step_ == MigrationStep::Hosting && !travelSeq; }
     bool Active() const { return step_ != MigrationStep::Idle; }
     MigrationStep step() const { return step_; }
     uint64_t oldHost() const { return oldHost_; }

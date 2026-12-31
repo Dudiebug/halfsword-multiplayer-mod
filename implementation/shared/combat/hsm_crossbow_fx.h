@@ -47,6 +47,18 @@ inline bool CrossbowBoltLost(const CrossbowState& prev, const CrossbowState& now
 
 enum class CrossbowStep : uint8_t { LoadString, LoadBolt, Shoot };
 
+// A loaded shot can overtake the stand-in's load. In 0.6.1.5 Event Load Bolt returns before the bolt
+// moves from its spawn point to the rails. Run just the load now and keep the shot until Bolt Loaded.
+inline CrossbowAction CrossbowReplayNow(CrossbowState s, CrossbowAction action) {
+    return action == CrossbowAction::Shoot && !s.bolt ? CrossbowAction::Bolt : action;
+}
+
+enum class PendingShot { Drop, Wait, Fire };
+inline PendingShot ResumeCrossbowShot(CrossbowState s, bool sameLoad) {
+    if (!sameLoad || !s.string) return PendingShot::Drop;
+    return s.bolt ? PendingShot::Fire : PendingShot::Wait;
+}
+
 // The events to run on the stand-in's crossbow (its state as read now) so it shows the owner's action. Missing steps are
 // filled in first: a bolt needs a drawn string, a shot needs the string (and, for a loaded shot, the bolt).
 inline std::vector<CrossbowStep> PlanCrossbowReplay(const CrossbowState& standIn, CrossbowAction action) {

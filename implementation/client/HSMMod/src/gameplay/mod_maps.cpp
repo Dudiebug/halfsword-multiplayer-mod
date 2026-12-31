@@ -7,7 +7,6 @@
 #include "ue/engine.h"
 #include <windows.h>
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -59,11 +58,10 @@ struct Shared {
     std::vector<LocalPack> packs;             // the manifests under Paks/~mods/<pack>/ (session/hsm_modpack.h)
     std::vector<ModKind> kinds;               // per paks[i]: a map pak or another content pak (ContentPak until its index is read)
     std::vector<std::string> rels;            // per paks[i]: its path under Content/Paks, forward slashes (PakRelPath)
-    bool listed = false, allHashed = false, running = false;
+    bool listed = false, allHashed = false, running = false, pending = false;
     uint32_t version = 0;                     // bumps on every change; the game thread copies when it differs
 };
 Shared g_shared;
-std::atomic<bool> g_rescanWanted{false};
 
 // Reads len bytes at offset; false on any short read.
 bool ReadAt(HANDLE h, uint64_t offset, void* out, size_t len) {
@@ -266,16 +264,16 @@ void ScanOnce() {
 void StartWorker() {
     {
         std::lock_guard<std::mutex> lock(g_shared.mu);
-        if (g_shared.running) { g_rescanWanted = true; return; }
+        if (g_shared.running) { g_shared.pending = true; return; }
         g_shared.running = true;
     }
     std::thread([] {
-        do {
-            g_rescanWanted = false;
+        for (;;) {
             ScanOnce();
-        } while (g_rescanWanted.load());
-        std::lock_guard<std::mutex> lock(g_shared.mu);
-        g_shared.running = false;
+            std::lock_guard<std::mutex> lock(g_shared.mu);
+            if (!g_shared.pending) { g_shared.running = false; return; }
+            g_shared.pending = false;
+        }
     }).detach();
 }
 

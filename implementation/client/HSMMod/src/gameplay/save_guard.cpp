@@ -8,8 +8,10 @@
 #include "session/hsm_gvas.h"
 #include "session/hsm_save_sandbox.h"
 #include "ue/script_hook.h"
+#include "util/hsm_gzip.h"
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -31,12 +33,7 @@ std::wstring CareerPrevName(int slot) { return Widen(session::CareerFileName(slo
 // save it loads, and Delete Save resets the second; neither belongs to the career.
 constexpr const char* kOwnPassports[] = {"Free Mode Player Character 1", "Free Mode Player Character 2"};
 
-bool ReadAll(const std::wstring& path, std::vector<uint8_t>& out, bool& exists) {
-    out.clear();
-    exists = false;
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
-    exists = true;
+bool ReadHandle(HANDLE h, std::vector<uint8_t>& out) {
     LARGE_INTEGER size{};
     bool ok = GetFileSizeEx(h, &size) && size.QuadPart >= 0 && size.QuadPart < (1LL << 30);
     if (ok) {
@@ -44,12 +41,22 @@ bool ReadAll(const std::wstring& path, std::vector<uint8_t>& out, bool& exists) 
         DWORD got = 0;
         ok = out.empty() || (ReadFile(h, out.data(), DWORD(out.size()), &got, nullptr) && got == out.size());
     }
+    return ok;
+}
+
+bool ReadAll(const std::wstring& path, std::vector<uint8_t>& out, bool& exists) {
+    out.clear();
+    exists = false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    exists = true;
+    const bool ok = ReadHandle(h, out);
     CloseHandle(h);
     return ok;
 }
 
 // Written beside the target and moved over it, so a crash never leaves half a file.
-bool WriteAll(const std::wstring& path, const std::vector<uint8_t>& bytes) {
+bool WriteAll(const std::wstring& path, const std::vector<uint8_t>& bytes, const std::wstring& previous = {}, bool replace = true) {
     const std::wstring tmp = path + L".hsmtmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -57,7 +64,20 @@ bool WriteAll(const std::wstring& path, const std::vector<uint8_t>& bytes) {
     bool ok = bytes.empty() || (WriteFile(h, bytes.data(), DWORD(bytes.size()), &put, nullptr) && put == bytes.size());
     ok = FlushFileBuffers(h) && ok;
     CloseHandle(h);
-    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    // Stage the new career before rotating its archive. A short write or failed copy must leave both files intact.
+    if (ok && !previous.empty()) {
+        // A read lock can let the copy succeed but block the final rename. Check replacement access before rotating.
+        HANDLE current = CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (current == INVALID_HANDLE_VALUE) ok = GetLastError() == ERROR_FILE_NOT_FOUND;
+        else {
+            CloseHandle(current);
+            const std::wstring copy = previous + L".hsmtmp";
+            ok = CopyFileW(path.c_str(), copy.c_str(), FALSE) &&
+                 MoveFileExW(copy.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            if (!ok) DeleteFileW(copy.c_str());
+        }
+    }
+    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), (replace ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH) != 0;
     if (!ok) DeleteFileW(tmp.c_str());
     return ok;
 }
@@ -109,7 +129,7 @@ uint64_t FileTimeKey(const FILETIME& ft) {
 }
 
 bool ReadIdentity(const std::wstring& path, SaveFileIdentity& out) {
-    out = {};
+    out.SetSlot({});
     WIN32_FILE_ATTRIBUTE_DATA d{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) {
         const DWORD error = GetLastError();
@@ -119,6 +139,7 @@ bool ReadIdentity(const std::wstring& path, SaveFileIdentity& out) {
         }
         return false;
     }
+    if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
     out.known = true;
     out.exists = true;
     out.bytes = (uint64_t(d.nFileSizeHigh) << 32) | uint64_t(d.nFileSizeLow);
@@ -131,11 +152,46 @@ bool SameIdentity(const SaveFileIdentity& a, const SaveFileIdentity& b) {
     return a.known && b.known && a.exists == b.exists && (!a.exists || (a.bytes == b.bytes && a.creation == b.creation && a.write == b.write));
 }
 
-bool WritePendingMarker(const std::wstring& path, const SaveFileIdentity& identity) {
-    char b[192];
-    std::snprintf(b, sizeof b, "%u %u %llu %llu %llu\n", identity.known ? 1u : 0u, identity.exists ? 1u : 0u,
+// A writer can preserve both timestamps and the size. Reserve zero for older metadata-only markers.
+uint64_t SlotDigest(const std::vector<uint8_t>& bytes) {
+    return uint64_t(util::Crc32(bytes.data(), bytes.size())) + 1;
+}
+
+bool ReadSlot(const std::wstring& path, std::vector<uint8_t>& bytes, SaveFileIdentity& out) {
+    SaveFileIdentity before, after;
+    bool exists = false;
+    if (!ReadIdentity(path, before)) return false;
+    out.SetSlot(before);   // an engine write may still be locked when the guard tries to read it
+    if (!ReadAll(path, bytes, exists) || !ReadIdentity(path, after) || !SameIdentity(before, after) ||
+        exists != after.exists || bytes.size() != after.bytes) return false;
+    out.digest = exists ? SlotDigest(bytes) : 0;
+    return true;
+}
+
+bool ReadOriginalSlot(const std::wstring& path, std::vector<uint8_t>& bytes, SaveFileIdentity& out) {
+    if (!ReadSlot(path, bytes, out)) return false;
+    out.original = {out.exists, out.bytes, out.exists ? out.digest : SlotDigest(bytes)};
+    return true;
+}
+
+bool SlotAbsent(const std::wstring& path) {
+    SaveFileIdentity current;
+    return ReadIdentity(path, current) && !current.exists;
+}
+
+bool BackupMatches(const SaveFileIdentity& expected, const std::vector<uint8_t>& bytes) {
+    const auto& original = expected.original;
+    return original.bytes == bytes.size() && original.digest == SlotDigest(bytes);
+}
+
+bool WritePendingMarker(const std::wstring& path, const SaveFileIdentity& identity, bool clearing = false) {
+    char b[256];
+    const auto& original = identity.original;
+    std::snprintf(b, sizeof b, "%u %u %llu %llu %llu %llu %u %llu %llu %u\n", identity.known ? 1u : 0u, identity.exists ? 1u : 0u,
                   static_cast<unsigned long long>(identity.bytes), static_cast<unsigned long long>(identity.creation),
-                  static_cast<unsigned long long>(identity.write));
+                  static_cast<unsigned long long>(identity.write), static_cast<unsigned long long>(identity.digest),
+                  original.exists ? 1u : 0u, static_cast<unsigned long long>(original.bytes),
+                  static_cast<unsigned long long>(original.digest), clearing ? 1u : 0u);
     return WriteMarker(path, b);
 }
 
@@ -143,6 +199,7 @@ struct PendingInfo {
     bool unreadable = false;
     bool present = false;
     bool valid = false;
+    bool clearing = false;
     SaveFileIdentity identity;
 };
 
@@ -154,10 +211,17 @@ PendingInfo ReadPendingMarker(const std::wstring& path) {
     if (!exists) return out;
     out.present = true;
     std::string text(bytes.begin(), bytes.end());
-    unsigned known = 0, fileExists = 0;
-    unsigned long long size = 0, creation = 0, write = 0;
-    if (std::sscanf(text.c_str(), "%u %u %llu %llu %llu", &known, &fileExists, &size, &creation, &write) != 5 || known > 1 || fileExists > 1)
-        return out;
+    unsigned known = 0, fileExists = 0, originalExists = 0, clearing = 0;
+    unsigned long long size = 0, creation = 0, write = 0, digest = 0, originalSize = 0, originalDigest = 0;
+    char extra = 0;
+    const int fields = std::sscanf(text.c_str(), "%u %u %llu %llu %llu %llu %u %llu %llu %u %c",
+        &known, &fileExists, &size, &creation, &write, &digest, &originalExists, &originalSize, &originalDigest, &clearing, &extra);
+    // Five or six fields are old markers. Neither can prove that an empty backup means an absent original.
+    if ((fields != 5 && fields != 6 && fields != 10) || known > 1 || fileExists > 1 || originalExists > 1 || clearing > 1 ||
+        (!originalExists && originalSize != 0)) return out;
+    out.clearing = clearing != 0;
+    out.identity.original = {originalExists != 0, originalSize, originalDigest};
+    out.identity.digest = digest;
     out.valid = true;
     out.identity.known = known != 0;
     out.identity.exists = fileExists != 0;
@@ -203,12 +267,27 @@ bool FileMtime(const std::wstring& path, int64_t& mtime) {
     return true;
 }
 
+bool ClearSlot(const std::wstring& target, const std::wstring& marker, SaveFileIdentity& expected, std::vector<uint8_t>& bytes) {
+    SaveFileIdentity current;
+    HANDLE h = CreateFileW(target.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_DISPOSITION_INFO remove{TRUE};
+    const bool cleared = ReadIdentity(target, current) && SameIdentity(expected, current) && ReadHandle(h, bytes) &&
+                         expected.digest == SlotDigest(bytes) && WritePendingMarker(marker, expected, true) &&
+                         SetFileInformationByHandle(h, FileDispositionInfo, &remove, sizeof remove);
+    CloseHandle(h);
+    if (cleared) expected.SetSlot({true, false});
+    return cleared;
+}
+
+bool KeepAside(const std::wstring& dir, const std::wstring& backup, const char* why);
+
 enum class PutBackResult : uint8_t { Restored, Pending, Conflict };
 
 // A completion marker is written before cleanup. If Windows refuses to delete the backup, a later session must see
 // "already restored" rather than treating the old bytes as the next session's original save.
 PutBackResult PutBack(const std::wstring& dir, const std::wstring& backup, const char* why, SaveFileIdentity& expected,
-                      bool& captured) {
+                      bool& captured, bool refill = false) {
     const std::wstring target = dir + kSave;
     const auto pending = [&] {
         if (!WritePendingMarker(dir + PendingMarker(backup), expected))
@@ -237,6 +316,10 @@ PutBackResult PutBack(const std::wstring& dir, const std::wstring& backup, const
         HSM_LOG("save: backup %ls unreadable (%s); recovery is waiting and backup kept", backup.c_str(), why);
         return pending();
     }
+    if (expected.original.digest && !BackupMatches(expected, was)) {
+        HSM_LOG("save: recovery conflict (%s): backup %ls has changed; the slot stays untouched", why, backup.c_str());
+        return PutBackResult::Conflict;
+    }
     if (!ReadAll(target, now, saveExists)) {
         HSM_LOG("save: %ls unreadable (%s); recovery is waiting and backup kept", kSave, why);
         return pending();
@@ -245,27 +328,26 @@ PutBackResult PutBack(const std::wstring& dir, const std::wstring& backup, const
         HSM_LOG("save: could not recheck %ls (%s); recovery is waiting and backup kept", kSave, why);
         return pending();
     }
-    if (!SameIdentity(expected, current)) {
-        HSM_LOG("save: recovery conflict (%s): %ls changed while it was read; original kept", why, kSave);
+    if (!SameIdentity(expected, current) || (expected.original.digest && expected.exists && !expected.digest) ||
+        (expected.digest && expected.digest != SlotDigest(now))) {
+        HSM_LOG("save: recovery conflict (%s): %ls differs from the expected save; original kept", why, kSave);
         return PutBackResult::Conflict;
     }
 
     bool ok = true;
-    if (was.empty()) {
+    if (was.empty() && !expected.original.exists) {
         if (saveExists) {
-            ok = DeleteFileW(target.c_str()) != 0;
-            if (ok) {
-                SaveFileIdentity after;
-                if (ReadIdentity(target, after)) expected = after;
-            }
+            if (!expected.original.digest || !expected.digest) return pending();
+            // A delayed recovery keeps even a verified borrowed file in case another writer raced the check.
+            if (refill) ok = ClearSlot(target, dir + PendingMarker(backup), expected, now);
+            else if ((ok = KeepAside(dir, kSave, "borrowed slot after interrupted refill"))) expected.SetSlot({true, false});
         }
-        HSM_LOG("save: %s: no save before the session; %s", why,
-                saveExists ? (ok ? "the one made since is removed" : "could not remove the one made since") : "none made since");
+        HSM_LOG("save: %s: no save before the session; %s", why, ok ? "the slot is empty" : "could not empty the slot");
     } else if (!saveExists || now != was) {
-        ok = WriteAll(target, was);
+        ok = WriteAll(target, was, {}, saveExists);
         if (ok) {
-            SaveFileIdentity after;
-            if (ReadIdentity(target, after)) expected = after;
+            if (!ReadIdentity(target, expected)) return pending();
+            expected.digest = SlotDigest(was);
         }
         HSM_LOG("save: %s: the game had changed GameProgress (%zu -> %zu bytes); %s", why, was.size(), now.size(),
                 ok ? "the backup is put back" : "putting the backup back FAILED, backup kept");
@@ -273,6 +355,7 @@ PutBackResult PutBack(const std::wstring& dir, const std::wstring& backup, const
         HSM_LOG("save: %s: GameProgress unchanged", why);
     }
     if (!ok) return pending();
+    if (refill) return WritePendingMarker(dir + PendingMarker(backup), expected) ? PutBackResult::Restored : PutBackResult::Pending;
     if (!WriteMarker(dir + DoneMarker(backup), "HSMMP save recovery complete\n")) {
         HSM_LOG("save: %s: recovery was written but its completion marker could not be saved; backup kept", why);
         return pending();
@@ -291,7 +374,7 @@ bool CleanupCompleted(const std::wstring& dir, const std::wstring& backup) {
     const std::wstring path = dir + backup;
     const std::wstring marker = dir + DoneMarker(backup);
     if (!DeleteIfPresent(path)) return false;
-    return DeleteIfPresent(marker) && DeleteIfPresent(dir + PendingMarker(backup));
+    return DeleteIfPresent(marker) && DeleteIfPresent(dir + PendingMarker(backup)) && DeleteIfPresent(path + L".borrow");
 }
 
 // Renames a backup nothing should restore to HSMMP_stale_<utc>_<n>_GameProgress.sav (the backup glob does not match it).
@@ -302,8 +385,8 @@ bool KeepAside(const std::wstring& dir, const std::wstring& backup, const char* 
         wchar_t b[96];
         std::swprintf(b, 96, L"HSMMP_stale_%04u%02u%02uT%02u%02u%02uZ_%d_GameProgress.sav", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, i);
         if (MoveFileExW((dir + backup).c_str(), (dir + b).c_str(), 0)) {
-            DeleteIfPresent(dir + PendingMarker(backup));
-            HSM_LOG("save: %ls kept aside as %ls (%s); GameProgress not touched", backup.c_str(), b, why);
+            if (backup != kSave) DeleteIfPresent(dir + PendingMarker(backup));
+            HSM_LOG("save: %ls kept aside as %ls (%s)", backup.c_str(), b, why);
             return true;
         }
         const DWORD error = GetLastError();
@@ -313,25 +396,43 @@ bool KeepAside(const std::wstring& dir, const std::wstring& backup, const char* 
     return false;
 }
 
-// The player's own save back into the GameProgress slot after the career borrowed it; the backup stays (the session goes
-// on). An empty backup means there was no save, so none is left in the slot.
-bool RefillSlot(const std::wstring& dir, const std::wstring& backup) {
-    std::vector<uint8_t> own;
-    bool exists = false;
-    if (!ReadAll(dir + backup, own, exists) || !exists) return false;
-    if (own.empty()) return DeleteFileW((dir + kSave).c_str()) != 0 || GetLastError() == ERROR_FILE_NOT_FOUND;
-    return WriteAll(dir + kSave, own);
+// While the slot holds a career, only that write may be replaced. Keep the expected identity even if the refill fails.
+bool RefillSlot(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected) {
+    bool captured = true;
+    const auto result = PutBack(dir, backup, "career refill", expected, captured, true);
+    if (result == PutBackResult::Conflict) WritePendingMarker(dir + PendingMarker(backup), expected);
+    return result == PutBackResult::Restored;
 }
 
-// Before the career borrows the slot, the backup's time moves to now: a crash while the slot holds the career is then no
-// "save newer than its backup" at the next start (hsm_save_guard.h DecideLeftBackup), so the backup still goes back.
-void TouchBackup(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    FILETIME now;
-    GetSystemTimeAsFileTime(&now);
-    SetFileTime(h, nullptr, nullptr, &now);
-    CloseHandle(h);
+// Clear only the file verified on this handle. Keep the marker through the operation so a denied clear cannot
+// fall back to file age on restart. A crash after clearance may leave the target absent until the engine writes.
+bool BeginBorrow(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected) {
+    std::vector<uint8_t> bytes;
+    bool exists = false;
+    if (!ReadAll(dir + backup, bytes, exists) || !exists || !BackupMatches(expected, bytes)) return false;
+    const std::wstring target = dir + kSave, marker = dir + PendingMarker(backup);
+    SaveFileIdentity current;
+    if (!expected.exists)
+        return ReadIdentity(target, current) && SameIdentity(expected, current) && WritePendingMarker(marker, expected);
+    return ClearSlot(target, marker, expected, bytes);
+}
+
+// Publish only after a durable marker identifies the staged career. Until the rename succeeds
+// an absent slot is also expected, just as it is during clearance. Never replace a new solo save.
+bool PublishCareer(const std::wstring& dir, const std::wstring& backup, const std::vector<uint8_t>& bytes,
+                   SaveFileIdentity& expected) {
+    const std::wstring target = dir + kSave, staged = dir + backup + L".borrow";
+    if (!WriteAll(staged, bytes)) return false;
+    SaveFileIdentity next = expected;
+    const bool ready = ReadIdentity(staged, next) && next.exists && next.bytes == bytes.size();
+    next.digest = SlotDigest(bytes);
+    if (!ready || !WritePendingMarker(dir + PendingMarker(backup), next, true) ||
+        !MoveFileExW(staged.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(staged.c_str());
+        return false;
+    }
+    expected = next;
+    return true;
 }
 
 // A career file that is no save: renamed HSMMP_Progression_bad_<utc>_<n>.sav (slot 1; _slotN_bad_ for the others), never
@@ -415,7 +516,7 @@ bool SweepLeftBackups(const std::wstring& dir, const char* who) {
             if (KeepAside(dir, f.name, "a prior recovery conflict")) DeleteIfPresent(dir + ConflictMarker(f.name));
             continue;
         }
-        const PendingInfo pending = ReadPendingMarker(dir + PendingMarker(f.name));
+        PendingInfo pending = ReadPendingMarker(dir + PendingMarker(f.name));
         if (pending.unreadable) {
             HSM_LOG("save: recovery marker for %ls cannot be read, leaving both files alone", f.name.c_str());
             continue;
@@ -423,7 +524,16 @@ bool SweepLeftBackups(const std::wstring& dir, const char* who) {
         bool pendingMatches = false;
         if (pending.present && !completed) {
             SaveFileIdentity current;
-            pendingMatches = pending.valid && ReadIdentity(dir + kSave, current) && SameIdentity(pending.identity, current);
+            if (pending.valid) {
+                if (!ReadIdentity(dir + kSave, current)) continue;   // retry an unreadable slot on the next sweep
+                if (pending.clearing && pending.identity.original.digest && !current.exists)
+                    pending.identity.SetSlot(current);
+                // Windows can carry the old slot's creation time across a rename. The staged
+                // career still has to match the write time, size and digest checked by PutBack.
+                if (pending.clearing && pending.identity.digest && pending.identity.digest != pending.identity.original.digest)
+                    pending.identity.creation = current.creation;
+                pendingMatches = SameIdentity(pending.identity, current);
+            }
             if (!pendingMatches) {
                 MarkConflict(dir, f.name, "the saved recovery target changed before restart");
                 continue;
@@ -434,7 +544,7 @@ bool SweepLeftBackups(const std::wstring& dir, const char* who) {
         session::LeftBackup decision = session::DecideLeftBackup(true, false, false, f.bytes, f.mtime, saveExists, smtime, completed);
         // An exact pending identity is stronger than the coarse 60-second fallback: if the target did not change, it is
         // safe to resume recovery even when a delayed restart crossed that age boundary.
-        if (pendingMatches) decision = f.bytes == 0 ? session::LeftBackup::KeepAside : session::LeftBackup::Restore;
+        if (pendingMatches) decision = f.bytes == 0 && !pending.identity.original.digest ? session::LeftBackup::KeepAside : session::LeftBackup::Restore;
         switch (decision) {
         case session::LeftBackup::Ignore: break;
         case session::LeftBackup::Cleanup:
@@ -460,6 +570,239 @@ bool SweepLeftBackups(const std::wstring& dir, const char* who) {
     return restored;
 }
 
+constexpr size_t kPathMax = MAX_PATH * 2;
+bool Join(wchar_t* out, const wchar_t* a, const wchar_t* b, const wchar_t* c = L"") {
+    if (std::wcslen(a) + std::wcslen(b) + std::wcslen(c) + 1 > kPathMax) return false;
+    std::wcscpy(out, a);
+    std::wcscat(out, b);
+    std::wcscat(out, c);
+    return true;
+}
+
+bool IsFile(const WIN32_FIND_DATAW& fd) { return !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY); }
+
+// Use only stack buffers and Win32 here. DllMain also calls this during process exit.
+template<class Visit>
+bool VisitSaves(const wchar_t* dir, Visit visit) {
+    wchar_t pattern[kPathMax];
+    if (!Join(pattern, dir, L"*.sav")) return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool ok = true;
+    do {
+        if (IsFile(fd) && !visit(fd.cFileName)) { ok = false; break; }
+    } while (FindNextFileW(h, &fd));
+    ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(h);
+    return ok;
+}
+
+// Freeze the targets before the first replacement. A retry after a partial restore must leave both
+// already replaced slots and saves made during the next ordinary game alone.
+struct SandboxTarget {
+    wchar_t name[MAX_PATH];
+    uint32_t backed;
+    uint64_t file, created, written, size, digest;
+};
+
+bool ReadSandboxHandle(HANDLE h, SandboxTarget& entry) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    bool ok = GetFileInformationByHandle(h, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    uint8_t block[16384];
+    uint32_t crc = 0;
+    DWORD got = 0;
+    while (ok) {
+        ok = ReadFile(h, block, sizeof block, &got, nullptr) != 0;
+        if (!ok || !got) break;
+        crc = util::Crc32(block, got, crc);
+    }
+    entry.digest = uint64_t(crc) + 1;
+    if (!ok) return false;
+    entry.file = (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    entry.created = FileTimeKey(info.ftCreationTime);
+    entry.written = FileTimeKey(info.ftLastWriteTime);
+    entry.size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    return true;
+}
+
+bool SandboxIdentity(const wchar_t* path, SandboxTarget& entry) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    const bool ok = ReadSandboxHandle(h, entry);
+    CloseHandle(h);
+    return ok;
+}
+
+bool SameSandboxTarget(const SandboxTarget& a, const SandboxTarget& b) {
+    return a.file == b.file && a.created == b.created && a.written == b.written &&
+           a.size == b.size && a.digest == b.digest;
+}
+
+bool RetireSandboxTarget(HANDLE h, const wchar_t* dest) {
+    alignas(FILE_RENAME_INFO) unsigned char bytes[sizeof(FILE_RENAME_INFO) + kPathMax * sizeof(wchar_t)]{};
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(bytes);
+    rename->FileNameLength = DWORD(std::wcslen(dest) * sizeof(wchar_t));
+    std::memcpy(bytes + offsetof(FILE_RENAME_INFO, FileName), dest, rename->FileNameLength);
+    return SetFileInformationByHandle(h, FileRenameInfo, rename, sizeof bytes) != 0;
+}
+
+std::string ReadSmall(const std::wstring& path) {
+    std::vector<uint8_t> b;
+    bool exists = false;
+    if (!ReadAll(path, b, exists) || b.size() > 256) return {};
+    std::string s(b.begin(), b.end());
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+
+bool ReadRecoveryNote(const std::wstring& marker, const std::wstring& recovering, const std::wstring& blocked,
+                      const std::wstring& inSaves, bool& retry, std::string& left) {
+    // A new install can lack the whole directory. Other lookup failures are not proof of absence.
+    bool unknown = false;
+    const auto present = [&](const std::wstring& path) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) unknown = true;
+        return false;
+    };
+    retry = present(recovering);
+    const bool pending = present(marker);
+    const bool clean = !pending && !retry && !unknown;
+    if (present(blocked) || present(inSaves)) return false;
+    if (clean) { left.clear(); return !unknown; }
+    if (!unknown && pending != retry) {
+        left = ReadSmall(retry ? recovering : marker);
+        if (session::IsBackupFolderName(left)) return true;
+    }
+    // The game can write new progress after this failure. Never take a fresh baseline on a later launch.
+    const auto block = [](const std::wstring& path) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(file);
+        return true;
+    };
+    if (!unknown && !retry && (MoveFileExW(marker.c_str(), recovering.c_str(), MOVEFILE_WRITE_THROUGH) ||
+                               block(recovering))) return false;
+    // SaveGames can remain writable even when neither the backup directory nor its parent is.
+    if (!block(blocked)) block(inSaves);
+    return false;
+}
+
+bool PlanSandboxRestore(const wchar_t* saves, const wchar_t* folder, const wchar_t* plan) {
+    wchar_t tmp[kPathMax];
+    if (!Join(tmp, plan, L".tmp")) return false;
+    // Never truncate an interrupted scan and take newer user data as its baseline.
+    // An incomplete directory listing requires manual recovery from the intact folder.
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    if (GetFileAttributesW(saves) == INVALID_FILE_ATTRIBUTES) { CloseHandle(h); return false; }
+    const auto record = [&](const wchar_t* name, bool backed) {
+        if (!session::SandboxedName(name)) return true;
+        wchar_t path[kPathMax];
+        if (!backed) {
+            if (!Join(path, folder, name)) return false;
+            if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return true;
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+        }
+        SandboxTarget entry{};
+        if (!Join(path, saves, name)) return false;
+        std::wcscpy(entry.name, name);   // WIN32_FIND_DATAW::cFileName is MAX_PATH
+        // An unreadable target has no trustworthy baseline. Keep both copies.
+        entry.backed = SandboxIdentity(path, entry) ? uint32_t(backed) : 2u;
+        DWORD written = 0;
+        return WriteFile(h, &entry, sizeof entry, &written, nullptr) && written == sizeof entry;
+    };
+    bool ok = VisitSaves(folder, [&](const wchar_t* n) { return record(n, true); }) &&
+              VisitSaves(saves, [&](const wchar_t* n) { return record(n, false); }) && FlushFileBuffers(h);
+    ok = CloseHandle(h) && ok;
+    return ok && MoveFileExW(tmp, plan, MOVEFILE_WRITE_THROUGH);
+}
+
+#ifdef HSM_SAVE_GUARD_RESTORE_TEST
+void (*g_afterSandboxStage)(const wchar_t*) = nullptr;
+#endif
+
+bool RestoreSandboxEntry(const wchar_t* saves, const wchar_t* folder, const SandboxTarget& entry, int& put, int& made) {
+    wchar_t target[kPathMax], parked[kPathMax], source[kPathMax], tmp[kPathMax];
+    if (!Join(target, saves, entry.name) || !Join(parked, folder, entry.name, entry.backed ? L".retired" : L".new")) return false;
+    if (entry.backed) {
+        if (!Join(source, folder, entry.name) || !Join(tmp, target, L".hsmtmp") || !CopyFileW(source, tmp, FALSE)) return false;
+#ifdef HSM_SAVE_GUARD_RESTORE_TEST
+        if (g_afterSandboxStage) g_afterSandboxStage(target);
+#endif
+    }
+    const auto finish = [&](bool ok) {
+        if (entry.backed) DeleteFileW(tmp);
+        return ok;
+    };
+    HANDLE slot = CreateFileW(target, GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (slot == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return finish(false);
+        if (!entry.backed) return true;
+        if (entry.digest) {
+            // A crash after the guarded rename leaves the verified previous file here.
+            SandboxTarget prior{};
+            if (!SandboxIdentity(parked, prior)) return finish(false);
+            if (!SameSandboxTarget(entry, prior)) return finish(true);
+        }
+    } else {
+        SandboxTarget current{};
+        const bool read = ReadSandboxHandle(slot, current);
+        const bool same = read && SameSandboxTarget(entry, current);
+        const bool moved = same && RetireSandboxTarget(slot, parked);
+        CloseHandle(slot);
+        if (!moved) return finish(read && !same);
+        if (!entry.backed) { ++made; return true; }
+    }
+    if (!MoveFileExW(tmp, target, MOVEFILE_WRITE_THROUGH)) {
+        if (entry.digest) MoveFileExW(parked, target, MOVEFILE_WRITE_THROUGH);   // rollback never replaces a new save
+        return finish(false);
+    }
+    if (entry.digest) DeleteFileW(parked);
+    ++put;
+    return true;
+}
+
+// Consume the first attempt before inspecting any slots. Even if the plan cannot be
+// created, a later launch must never take a newer solo save as the original target.
+bool PutBackFolder(const wchar_t* saves, const wchar_t* folder, const wchar_t* pending, const wchar_t* recovering,
+                   int& put, int& made, bool& manual) {
+    put = made = 0;
+    manual = true;
+    wchar_t plan[kPathMax];
+    if (!Join(plan, folder, L"restore-v1.dat")) return false;
+    if (pending && !MoveFileExW(pending, recovering, MOVEFILE_WRITE_THROUGH)) {
+        // If the marker itself is locked, also block a fresh scan in the backup folder.
+        wchar_t tmp[kPathMax];
+        if (Join(tmp, plan, L".tmp")) {
+            HANDLE file = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        }
+        return false;
+    }
+    if (GetFileAttributesW(plan) == INVALID_FILE_ATTRIBUTES &&
+        (GetLastError() != ERROR_FILE_NOT_FOUND || !pending || !PlanSandboxRestore(saves, folder, plan))) return false;
+    HANDLE h = CreateFileW(plan, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    manual = false;
+    bool ok = true;
+    for (;;) {
+        SandboxTarget entry{};
+        DWORD got = 0;
+        if (!ReadFile(h, &entry, sizeof entry, &got, nullptr)) { ok = false; break; }
+        if (!got) break;
+        if (got != sizeof entry || entry.name[MAX_PATH - 1] || !session::SandboxedName(entry.name) || entry.backed > 1) {
+            manual = true;   // includes a slot that was unreadable during the first scan
+            ok = false;
+            continue;
+        }
+        if (!RestoreSandboxEntry(saves, folder, entry, put, made)) ok = false;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
 }  // namespace
 
 #ifdef HSM_SAVE_GUARD_RESTORE_TEST
@@ -475,7 +818,41 @@ SaveRestoreTestResult TestRestoreFiles(const std::wstring& dir, const std::wstri
     }
     return SaveRestoreTestResult::Pending;
 }
+bool TestTrackSlot(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected) {
+    std::vector<uint8_t> bytes;
+    return (expected.original.digest ? ReadSlot(dir + kSave, bytes, expected) : ReadOriginalSlot(dir + kSave, bytes, expected)) &&
+           WritePendingMarker(dir + PendingMarker(backup), expected);
+}
+bool TestBeginBorrow(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected) {
+    return BeginBorrow(dir, backup, expected);
+}
+bool TestRefillSlot(const std::wstring& dir, const std::wstring& backup, SaveFileIdentity& expected) {
+    return RefillSlot(dir, backup, expected);
+}
+bool TestWriteCareerFiles(const std::wstring& dir, int slot, const std::vector<uint8_t>& bytes) {
+    return WriteAll(dir + CareerName(slot), bytes, dir + CareerPrevName(slot));
+}
 bool TestCleanupRestoreFiles(const std::wstring& dir, const std::wstring& backup) { return CleanupCompleted(dir, backup); }
+bool TestPublishCareer(const std::wstring& dir, const std::wstring& backup, const std::vector<uint8_t>& bytes,
+                       SaveFileIdentity& expected) {
+    return PublishCareer(dir, backup, bytes, expected);
+}
+bool TestRecoveryNote(const std::wstring& marker, const std::wstring& blocked, const std::wstring& inSaves,
+                      bool& retry, std::string& left) {
+    return ReadRecoveryNote(marker, marker + L".recovering", blocked, inSaves, retry, left);
+}
+bool TestPutBackFolder(const std::wstring& saves, const std::wstring& folder, void (*afterStage)(const wchar_t*), bool* manual) {
+    const std::wstring pending = folder + L"pending.txt", recovering = folder + L"recovering.txt";
+    const bool first = GetFileAttributesW(recovering.c_str()) == INVALID_FILE_ATTRIBUTES;
+    if (first && !WriteMarker(pending, "test")) return false;
+    int put, made;
+    bool needsHelp = false;
+    g_afterSandboxStage = afterStage;
+    const bool ok = PutBackFolder(saves.c_str(), folder.c_str(), first ? pending.c_str() : nullptr, recovering.c_str(), put, made, needsHelp);
+    g_afterSandboxStage = nullptr;
+    if (manual) *manual = needsHelp;
+    return ok;
+}
 bool TestSweepRestoreFiles(const std::wstring& dir) { return SweepLeftBackups(dir, "restore regression test"); }
 #else
 
@@ -568,6 +945,10 @@ void SaveGuard::RetryPutBack(Adapter& adapter) {
             FinishRestore(adapter, "the newer save was kept");
         }
     } else if (++putBackTries_ >= 12) {
+        // The timeout may release an unchanged solo slot. A borrowed slot still needs its backup and recovery marker.
+        const auto& original = restoreTarget_.original;
+        if (!restoreTarget_.known || restoreTarget_.exists != original.exists ||
+            (original.exists && (restoreTarget_.bytes != original.bytes || restoreTarget_.digest != original.digest))) return;
         if (KeepAside(dir, backup_, "put-back failed 12 times")) {
             backup_.clear();
             restoreTarget_ = {};
@@ -601,23 +982,28 @@ void SaveGuard::Backup(Adapter& adapter) {
     }
     if (dir.empty()) { HSM_LOG("save: no save folder; the game's own saves are still blocked for this session"); return; }
     std::vector<uint8_t> bytes;
-    bool exists = false;
-    if (!ReadAll(dir + kSave, bytes, exists)) { HSM_LOG("save: could not read %ls; blocked for this session, no backup", kSave); return; }
+    SaveFileIdentity original;
+    if (!ReadOriginalSlot(dir + kSave, bytes, original)) { HSM_LOG("save: could not read %ls; blocked for this session, no backup", kSave); return; }
     std::wstring name;
     for (unsigned tries = 0; tries < 100 && name.empty(); ++tries) {
         const std::wstring candidate = BackupName(GetCurrentProcessId(), ++backupSequence_);
         if (GetFileAttributesW((dir + candidate).c_str()) == INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesW((dir + DoneMarker(candidate)).c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW((dir + PendingMarker(candidate)).c_str()) == INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesW((dir + ConflictMarker(candidate)).c_str()) == INVALID_FILE_ATTRIBUTES)
             name = candidate;
     }
-    if (name.empty() || !WriteAll(dir + name, bytes)) { HSM_LOG("save: could not write the backup; blocked for this session"); return; }
-    backup_ = name;   // an empty backup: there was no save, and none is kept after the session
-    restoreTarget_ = {};
+    if (name.empty() || !WritePendingMarker(dir + PendingMarker(name), original) || !WriteAll(dir + name, bytes)) {
+        if (!name.empty()) DeleteIfPresent(dir + PendingMarker(name));
+        HSM_LOG("save: could not write the backup; blocked for this session");
+        return;
+    }
+    backup_ = name;
+    restoreTarget_ = original;
     restoreTargetCaptured_ = false;
     putBackTicks_ = 0;
     HSM_LOG("save: GameProgress backed up (%zu bytes%s); the game's own saves are off until the session is over",
-            bytes.size(), exists ? "" : ", no save yet");
+            bytes.size(), original.exists ? "" : ", no save yet");
 }
 
 void SaveGuard::Reload(Adapter& adapter) {
@@ -641,6 +1027,7 @@ void SaveGuard::Restore(Adapter& adapter) {
     if (career_.SessionOver() == session::CareerStep::Save) career_.Done(session::CareerStep::Save, SaveCareer(adapter, "session over"));
     const std::wstring dir = adapter.SaveGamesDir();
     if (!backup_.empty()) {
+        restoreTargetCaptured_ = true;   // use the tracked identity even if the folder is missing until a retry
         if (dir.empty()) {
             HSM_LOG("save: putting the backup back is waiting for the save folder; the guard stays on");
             return;
@@ -691,12 +1078,13 @@ bool SaveGuard::BackupOnDisk(const std::wstring& dir) const {
 void SaveGuard::CareerTravel(Adapter& adapter, bool progression, bool host, int slot) {
     career_.ChooseSlot(slot);   // takes only while no career is held: a held one is written back to the slot it was read from
     if (!policy_.Blocking()) Tick(adapter, true, matchLevel_, holdLevel_);   // a travel heard in the tick the session began: the backup first
-    const bool guarded = policy_.Blocking() && BackupOnDisk(adapter.SaveGamesDir());
+    // Rejoining can turn blocking back on during a pending restore. Leave its target alone until recovery checks it.
+    const bool guarded = policy_.Blocking() && !restoreTargetCaptured_ && BackupOnDisk(adapter.SaveGamesDir());
     const session::CareerStep step = career_.Travel(progression, guarded);
     if (step == session::CareerStep::Load) career_.Done(step, LoadCareer(adapter, host));
     else if (step == session::CareerStep::Save) career_.Done(step, SaveCareer(adapter, "Progression left"));
     else if (progression && !career_.Loaded() && !guarded)
-        HSM_LOG("career: your own save has no backup this session, so its slot is not borrowed; Progression plays on the career in memory and keeps nothing");
+        HSM_LOG("career: your own save has no backup or is awaiting recovery, so its slot is not borrowed; Progression plays on the career in memory and keeps nothing");
 }
 
 bool SaveGuard::CaptureFightEnd(Adapter& adapter) {
@@ -731,39 +1119,51 @@ bool SaveGuard::LoadCareer(Adapter& adapter, bool host) {
         HSM_LOG("career: %ls could not be read; it is left as it is, and Progression plays on the career in memory and keeps nothing", kCareer.c_str());
         return false;
     }
-    if (from == session::CareerSource::FreshSetAside) {
-        std::wstring aside;
-        if (!SetAsideCareer(dir, slot, aside)) {
-            HSM_LOG("career: %ls is no career save (%s) and could not be moved aside; Progression plays on the career in memory and keeps nothing", kCareer.c_str(), bad.c_str());
-            return false;
-        }
-        HSM_LOG("career: %ls is no career save (%s); kept aside as %ls, and a new career starts", kCareer.c_str(), bad.c_str(), aside.c_str());
-    }
     // What a career load leaves as it was: the travel's settings (the modes, Free Mode's choices; on the host the Day Time
     // and Day Count are the career's) and the player's own passports, held in a blank save object over the load.
     std::vector<Setting> keep = CaptureGameSettings();
     if (host) keep.erase(std::remove_if(keep.begin(), keep.end(), [](const Setting& s) { return s.name == "Day Time" || s.name == "Day Count"; }), keep.end());
     UObject* holder = adapter.NewSaveObject();
     const size_t held = holder ? CopyPassports(gi, holder) : 0;
-    TouchBackup(dir + backup_);
+    if (!BeginBorrow(dir, backup_, restoreTarget_)) {
+        HSM_LOG("career: solo save changed or unavailable; its slot is not borrowed");
+        return false;
+    }
+    if (from == session::CareerSource::FreshSetAside) {
+        std::wstring aside;
+        if (!SetAsideCareer(dir, slot, aside)) {
+            RefillSlot(dir, backup_, restoreTarget_);
+            HSM_LOG("career: %ls is no career save (%s) and could not be moved aside; Progression plays on the career in memory and keeps nothing", kCareer.c_str(), bad.c_str());
+            return false;
+        }
+        HSM_LOG("career: %ls is no career save (%s); kept aside as %ls, and a new career starts", kCareer.c_str(), bad.c_str(), aside.c_str());
+    }
     bool ok = false;
     own_ = true;
     if (from == session::CareerSource::File) {
         Call load(gi, "Load Game");   // GI_Settings.cpp:653: every saved field from the slot "GameProgress", the career's for this call
-        ok = WriteAll(dir + kSave, bytes) && load.valid() && load.invoke();
+        if (PublishCareer(dir, backup_, bytes, restoreTarget_)) {
+            SaveFileIdentity current;
+            if (ReadIdentity(dir + kSave, current)) restoreTarget_.creation = current.creation;
+            ok = WritePendingMarker(dir + PendingMarker(backup_), restoreTarget_) && load.valid() && load.invoke();
+        }
     } else {
         // A new career: the game's own Delete Save (GI_Settings.cpp:309) resets every career field, makes a character and
         // fills the fight board. First Start stays on, so the Tavern opens with character creation (Map_Hub_Tavern_Frank);
         // the intro video is marked as played (UI_Startup_Menu.cpp:99, 173). Character creation no longer opens the Cellar
         // tutorial, and nothing reads First Start Tutorial Played any more (UI_CharacterCreation.cpp, build 26568321).
         Call reset(gi, "Delete Save");
-        ok = reset.valid() && reset.invoke();
-        if (ok) SetBool(gi, "First Start Intro Played", true);
+        ok = reset.valid() && SlotAbsent(dir + kSave) && reset.invoke();
+        if (ok) {
+            // Delete Save also calls Reset Player Character, which can save a fresh character into the slot.
+            ReadSlot(dir + kSave, bytes, restoreTarget_);
+            SetBool(gi, "First Start Intro Played", true);
+        }
     }
     own_ = false;
     if (held) CopyPassports(holder, gi);
     const size_t kept = ApplyGameSettings(keep);
-    const bool back = RefillSlot(dir, backup_);
+    const bool back = RefillSlot(dir, backup_, restoreTarget_);
     if (!ok) HSM_LOG("career: the multiplayer career could not be %s; Progression plays on the career in memory and keeps nothing",
                      from == session::CareerSource::File ? "read in" : "made");
     else if (from == session::CareerSource::File) HSM_LOG("career: multiplayer career read in from %ls (%zu bytes); %zu setting(s) and %zu own passport(s) kept", kCareer.c_str(), bytes.size(), kept, held);
@@ -779,7 +1179,8 @@ bool SaveGuard::DeleteCareer() {
     const std::wstring file = careerDir_ + kCareer, prev = careerDir_ + kCareerPrev;
     const bool had = GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES;
     // One step back, as every career write keeps (HSMMP_Progression.prev.sav): a misclick is not the end of a career.
-    const bool gone = !had || MoveFileExW(file.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    const bool gone = had ? MoveFileExW(file.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0
+                          : GetLastError() == ERROR_FILE_NOT_FOUND;
     if (!gone) {
         HSM_LOG("career: Delete Save: %ls could not be removed (Windows error %lu); the multiplayer career stays", kCareer.c_str(), GetLastError());
         return false;
@@ -807,29 +1208,26 @@ bool SaveGuard::SaveCareer(Adapter& adapter, const char* why) {
     if (!mode) { HSM_LOG("career: NOT saved (%s): Current Play Mode was not found on the game instance", why); return false; }
     // The game's own Save Game writes the career into the slot, emptied first so it makes a fresh save object and nothing
     // of the player's own save rides along into the career's file.
-    TouchBackup(dir + backup_);
-    DeleteFileW((dir + kSave).c_str());
+    if (!BeginBorrow(dir, backup_, restoreTarget_)) {
+        HSM_LOG("career: NOT saved (%s): solo save changed or unavailable; its slot is not borrowed", why);
+        return false;
+    }
     if (wasMode != 0) { *mode = 0; HSM_LOG("career: saving (%s): Current Play Mode was %u, set to 0 for the save (the career block is written only at 0)", why, unsigned(wasMode)); }
     Call save(gi, "Save Game");   // GI_Settings.cpp:1119
     own_ = true;
-    const bool called = save.valid() && save.invoke();
+    const bool called = save.valid() && SlotAbsent(dir + kSave) && save.invoke();
     own_ = false;
     *mode = wasMode;
     std::vector<uint8_t> bytes;
-    bool exists = false;
     std::string bad;
-    const bool read = called && ReadAll(dir + kSave, bytes, exists) && exists;
+    const bool read = called && ReadSlot(dir + kSave, bytes, restoreTarget_) && restoreTarget_.exists;
     const bool good = read && CheckCareerSave(bytes.data(), bytes.size(), &bad);
-    bool kept = false;
-    if (good) {
-        if (GetFileAttributesW((dir + kCareer).c_str()) != INVALID_FILE_ATTRIBUTES)
-            CopyFileW((dir + kCareer).c_str(), (dir + kCareerPrev).c_str(), FALSE);   // one step back, should a write go wrong
-        kept = WriteAll(dir + kCareer, bytes);
-    }
-    const bool back = RefillSlot(dir, backup_);
+    const bool kept = good && WritePendingMarker(dir + PendingMarker(backup_), restoreTarget_) &&
+                      WriteAll(dir + kCareer, bytes, dir + kCareerPrev);
+    const bool back = RefillSlot(dir, backup_, restoreTarget_);
     if (kept) HSM_LOG("career: saved (%s): %zu bytes to %ls", why, bytes.size(), kCareer.c_str());
     else if (called && read && !good) HSM_LOG("career: NOT saved (%s): the game's file is refused (%s); %ls is kept as it was", why, bad.c_str(), kCareer.c_str());
-    else HSM_LOG("career: NOT saved (%s): %s", why, !called ? "Save Game could not be called" : !read ? "the game wrote no save" : !good ? bad.c_str() : "the file could not be written");
+    else HSM_LOG("career: NOT saved (%s): %s", why, !called ? "Save Game could not be called" : !read ? "the game wrote no save" : "the career or its previous copy could not be written");
     if (!back) HSM_LOG("career: putting your own save back in its slot FAILED; the backup still holds it and goes back when the session ends");
     return kept;
 }
@@ -838,7 +1236,8 @@ bool SaveGuard::SaveCareer(Adapter& adapter, const char* why) {
 // SaveSandboxEarly runs in DllMain before the engine starts and SaveSandboxAtExit at a process exit: Win32 file calls,
 // no log. SaveSandboxLog writes what the start did once the log is open.
 namespace {
-constexpr size_t kPathMax = MAX_PATH * 2;
+bool g_sbRetry = false;
+wchar_t g_sbRecovering[kPathMax] = {};
 bool g_sbActive = false;              // this game's saves go back from g_sbFolder when it closes
 wchar_t g_sbSaves[kPathMax] = {};     // ...\Saved\SaveGames\ (with the backslash)
 wchar_t g_sbFolder[kPathMax] = {};    // the pending backup folder (with the backslash)
@@ -848,59 +1247,6 @@ wchar_t g_sbSession[kPathMax] = {};   // this process's session backup (BackupNa
 char g_sbStampText[64] = {};          // the pending folder's name, written into the stamp
 std::vector<std::string> g_sbLog;     // what the start did, for SaveSandboxLog
 
-bool Join(wchar_t* out, const wchar_t* a, const wchar_t* b, const wchar_t* c = L"") {
-    if (std::wcslen(a) + std::wcslen(b) + std::wcslen(c) + 1 > kPathMax) return false;
-    std::wcscpy(out, a);
-    std::wcscat(out, b);
-    std::wcscat(out, c);
-    return true;
-}
-
-bool IsFile(const WIN32_FIND_DATAW& fd) { return !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY); }
-
-// Every sandboxed save in `folder` goes back over its slot in `saves` (copied beside it, then moved over it); a sandboxed
-// save in `saves` that `folder` does not have (the game with mods off made it) moves into `folder` as "<name>.new",
-// never deleted. Stack buffers and Win32 only: it also runs at a process exit. False when a file could not be handled.
-bool PutBackFolder(const wchar_t* saves, const wchar_t* folder, int& put, int& made) {
-    put = made = 0;
-    bool ok = true;
-    wchar_t pattern[kPathMax], from[kPathMax], to[kPathMax], tmp[kPathMax];
-    WIN32_FIND_DATAW fd;
-    if (!Join(pattern, folder, L"*.sav")) return false;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (!IsFile(fd) || !session::SandboxedName(fd.cFileName)) continue;
-            if (!Join(from, folder, fd.cFileName) || !Join(to, saves, fd.cFileName) || !Join(tmp, saves, fd.cFileName, L".hsmtmp")) { ok = false; continue; }
-            if (CopyFileW(from, tmp, FALSE) && MoveFileExW(tmp, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ++put;
-            else { DeleteFileW(tmp); ok = false; }
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
-    if (!Join(pattern, saves, L"*.sav")) return false;
-    h = FindFirstFileW(pattern, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (!IsFile(fd) || !session::SandboxedName(fd.cFileName)) continue;
-            if (!Join(from, folder, fd.cFileName) || GetFileAttributesW(from) != INVALID_FILE_ATTRIBUTES) continue;   // backed up: put back above
-            if (!Join(from, saves, fd.cFileName) || !Join(to, folder, fd.cFileName, L".new")) { ok = false; continue; }
-            if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING)) ++made;
-            else ok = false;
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
-    return ok;
-}
-
-std::string ReadSmall(const std::wstring& path) {
-    std::vector<uint8_t> b;
-    bool exists = false;
-    if (!ReadAll(path, b, exists) || b.size() > 256) return {};
-    std::string s(b.begin(), b.end());
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-    return s;
-}
-
 std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }   // backup folder names are ASCII
 std::string Narrow(const std::wstring& w) {
     std::string s;
@@ -908,15 +1254,13 @@ std::string Narrow(const std::wstring& w) {
     return s;
 }
 
-std::vector<std::wstring> PlayerSaves(const std::wstring& dir) {
-    std::vector<std::wstring> out;
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((dir + L"*.sav").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return out;
-    do { if (IsFile(fd) && session::IsPlayerSaveName(fd.cFileName)) out.push_back(fd.cFileName); } while (FindNextFileW(h, &fd));
-    FindClose(h);
+bool PlayerSaves(const std::wstring& dir, std::vector<std::wstring>& out) {
+    if (!VisitSaves(dir.c_str(), [&](const wchar_t* name) {
+        if (session::IsPlayerSaveName(name)) out.emplace_back(name);
+        return true;
+    })) return false;
     std::sort(out.begin(), out.end());
-    return out;
+    return true;
 }
 
 std::vector<std::string> BackupFolders(const std::wstring& root) {
@@ -936,7 +1280,8 @@ std::vector<std::string> BackupFolders(const std::wstring& root) {
 
 // The saves now are the ones in `folder`: the same player saves, byte for byte.
 bool SameAs(const std::wstring& saves, const std::vector<std::wstring>& names, const std::wstring& folder) {
-    if (PlayerSaves(folder) != names) return false;
+    std::vector<std::wstring> previous;
+    if (!PlayerSaves(folder, previous) || previous != names) return false;
     for (const std::wstring& n : names) {
         std::vector<uint8_t> a, b;
         bool ea = false, eb = false;
@@ -964,12 +1309,14 @@ void WaitForRestartParent() {
 }
 
 // This game's exit puts its saves back from `folder` (and clears `marker`).
-bool ArmPutBack(const std::wstring& saves, const std::wstring& folder, const std::wstring& marker, const std::wstring& stamp, const std::string& name) {
+bool ArmPutBack(const std::wstring& saves, const std::wstring& folder, const std::wstring& marker, const std::wstring& stamp, const std::string& name, bool retry = false) {
     if (name.size() >= sizeof g_sbStampText || !Join(g_sbSaves, saves.c_str(), L"") || !Join(g_sbFolder, folder.c_str(), L"") ||
+        !Join(g_sbRecovering, marker.c_str(), L".recovering") ||
         !Join(g_sbMarker, marker.c_str(), L"") || !Join(g_sbStamp, stamp.c_str(), L"") ||
         !Join(g_sbSession, saves.c_str(), BackupName(GetCurrentProcessId()).c_str()))
         return false;
     std::strcpy(g_sbStampText, name.c_str());
+    g_sbRetry = retry;
     g_sbActive = true;
     return true;
 }
@@ -992,7 +1339,14 @@ void SaveSandboxEarly() {
         DeleteFileW(stamp.c_str());
     }
     const bool modsOff = modrules::ModsOffAtStart();   // after the wait: the game before set it
-    const std::string left = ReadSmall(marker);
+    const std::wstring recovering = marker + L".recovering";
+    bool retry = false;
+    std::string left;
+    const wchar_t* stop = L"HSMMP_SaveBackups.blocked";
+    if (!ReadRecoveryNote(marker, recovering, saved + stop, saves + stop, retry, left)) {
+        g_sbLog.push_back("save: manual recovery needed. Keep both the live saves and HSMMP_SaveBackups. Check pending.txt, pending.txt.recovering and HSMMP_SaveBackups.blocked in Saved and SaveGames before retrying");
+        return;
+    }
     const session::SandboxStart plan = session::DecideSandboxStart(!left.empty(), modsOff, backupOn, sandboxOn);
     if (!backupOn && !plan.pending) g_sbLog.push_back("save: no backup of your saves at start (save_backup=0)");
     if (modsOff && !sandboxOn) g_sbLog.push_back("save: some mods are off for this game, and your saves are NOT put back when it closes (mods_off_save_restore=0)");
@@ -1003,19 +1357,29 @@ void SaveSandboxEarly() {
         const bool named = session::IsBackupFolderName(left);
         const std::wstring folder = named ? root + Wide(left) + L"\\" : std::wstring();
         int put = 0, made = 0;
-        const bool ok = named && PutBackFolder(saves.c_str(), folder.c_str(), put, made);
+        bool manual = true;
+        const bool ok = named && PutBackFolder(saves.c_str(), folder.c_str(), retry ? nullptr : marker.c_str(),
+                                               recovering.c_str(), put, made, manual);
         std::snprintf(b, sizeof b, "save: a game with some mods off did not close normally; %s HSMMP_SaveBackups\\%s (%d file(s) put back, %d it made moved there as .new)",
                       !named ? "its note is unreadable, nothing put back from" : ok ? "your saves are put back from" : "putting your saves back FAILED from",
                       left.c_str(), put, made);
         g_sbLog.push_back(b);
-        if (!ok && named) {   // the copies stay pending: this game's exit tries again, else the next start
-            if (!ArmPutBack(saves, folder, marker, stamp, left)) g_sbLog.push_back("save: could not prepare the put-back for this game's exit; the next start tries again");
+        if (manual) {
+            g_sbLog.push_back("save: manual recovery needed. Keep the live saves and the original backup in HSMMP_SaveBackups\\" + left);
             return;
         }
-        DeleteFileW(marker.c_str());
+        if (!ok) {
+            if (!ArmPutBack(saves, folder, marker, stamp, left, true)) g_sbLog.push_back("save: could not prepare the put-back for this game's exit; the next start tries again");
+            return;
+        }
+        if (!DeleteFileW(recovering.c_str())) return;
     }
     if (!plan.snapshot) return;
-    const std::vector<std::wstring> names = PlayerSaves(saves);
+    std::vector<std::wstring> names;
+    if (!PlayerSaves(saves, names)) {
+        g_sbLog.push_back("save: could not list the player saves completely, no snapshot made");
+        return;
+    }
     if (names.empty()) {
         if (plan.pending) g_sbLog.push_back("save: some mods are off for this game; you have no saves yet to keep");
         return;
@@ -1064,11 +1428,12 @@ void SaveSandboxAtExit() {
     if (!g_sbActive) return;
     g_sbActive = false;
     int put = 0, made = 0;
-    if (!PutBackFolder(g_sbSaves, g_sbFolder, put, made)) return;   // the note stays: the next start tries again
+    bool manual;
+    if (!PutBackFolder(g_sbSaves, g_sbFolder, g_sbRetry ? nullptr : g_sbMarker, g_sbRecovering, put, made, manual)) return;
     // Closed in a session: its backup holds GameProgress as this game had it (maybe already saved without the modded
     // items), and the next start's sweep would put it back over the save just put back.
     DeleteFileW(g_sbSession);
-    DeleteFileW(g_sbMarker);
+    DeleteFileW(g_sbRecovering);
     HANDLE h = CreateFileW(g_sbStamp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD w = 0;

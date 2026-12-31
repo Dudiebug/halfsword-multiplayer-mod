@@ -73,6 +73,44 @@ static void TestStaleInputNeutralises() {
     CHECK(!a.stale() && fresh.axes[size_t(Axis::RightArm)] == 0.4f && Has(fresh.pressed, Action::ThrustGamepad));
 }
 
+// A fresh packet every frame keeps the host's stale timeout from firing, even after the pawn stops producing input.
+static void TestCaptureRelease() {
+    InputCapture c;
+    InputApplier host;
+    c.OnReplicaAxis(Axis::RightGuard, 1.f);
+    c.OnAxis(Axis::MoveForward, 1.f);
+    c.OnAxis(Axis::TurnGamepad, .5f);
+    c.OnAction(Action::Thrust, true);
+    const InputFrame down = c.Take(100);
+    CHECK(host.Receive(down));
+    const auto held = host.Tick(16);
+    CHECK(Has(held.pressed, Action::GuardRight) && Has(held.pressed, Action::Thrust));
+    c.OnAxis(Axis::TurnMouse, 4.f);
+    c.ReleaseControls(false);
+    c.ReleaseControls(false);
+    const InputFrame up = c.Take(116);
+    CHECK(up.seq == down.seq + 1 && up.buttons == 0);
+    for (float x : up.axes) CHECK(x == 0.f);
+    for (size_t i = 0; i < kActionCount; ++i)
+        CHECK(up.toggles[i] == (i == size_t(Action::GuardRight) || i == size_t(Action::Thrust) ? 2 : 0));
+    CHECK(host.Receive(up));
+    const auto off = host.Tick(16);
+    CHECK(Has(off.released, Action::GuardRight) && Has(off.released, Action::Thrust));
+    CHECK(!off.skip[size_t(Axis::RightGuard)] && off.axes[size_t(Axis::RightGuard)] == 0.f);
+    CHECK(host.Receive(c.Take(132)));
+    const auto quiet = host.Tick(16);
+    CHECK(quiet.released.empty() && quiet.pressed.empty());
+    c.OnReplicaAxis(Axis::RightGuard, 1.f);
+    CHECK(host.Receive(c.Take(148)) && Has(host.Tick(16).pressed, Action::GuardRight));
+
+    // Photo mode keeps the look axes until its free camera starts.
+    for (size_t i = 0; i < kAxisCount; ++i) c.OnReplicaAxis(Axis(i), 1.f);
+    c.ReleaseControls(true);
+    const auto orbit = c.Take(164);
+    CHECK(orbit.buttons == 0);
+    for (size_t i = 0; i < kAxisCount; ++i) CHECK(orbit.axes[i] == (IsLookAxis(Axis(i)) ? 1.f : 0.f));
+}
+
 static void TestReplicaInput() {
     CHECK(ReplicaLocalAction(Action::Thrust) && ReplicaLocalAction(Action::ThrustGamepad));
     CHECK(ReplicaLocalAction(Action::ToggleCameraLock) && !ReplicaLocalAction(Action::GrabLeft));
@@ -265,6 +303,29 @@ static void TestDeltaSpreadOverHostFrames() {
     CHECK(a.Tick().axes[size_t(Axis::TurnMouse)] == 0);
 }
 
+static void TestLastMovementRelease() {
+    constexpr size_t fwd = size_t(Axis::MoveForward), side = size_t(Axis::MoveRight);
+    for (Action key : {Action::KeyForward, Action::KeyBack, Action::KeyLeft, Action::KeyRight}) {
+        InputCapture c;
+        InputApplier drive;
+        c.OnAction(key, true);
+        for (uint32_t i = 0; i < 40; ++i) {
+            CHECK(drive.Receive(c.Take(i * 16)));
+            drive.Tick(16.f);
+        }
+        auto s = drive.Tick(16.f);
+        CHECK(s.skip[fwd] && s.skip[side]);
+        c.OnAction(key, false);
+        c.OnAction(Action::Run, true);
+        CHECK(drive.Receive(c.Take(656)));
+        s = drive.Tick(16.f);
+        CHECK(Has(s.released, key) && Has(s.pressed, Action::Run));
+        CHECK(!s.skip[fwd] && !s.skip[side] && s.axes[fwd] == 0.f && s.axes[side] == 0.f);
+        s = drive.Tick(16.f);
+        CHECK(s.skip[fwd] && s.skip[side]);
+    }
+}
+
 static void TestQuietAxes() {
     InputApplier a;
     const size_t arm = size_t(Axis::RightArm), fwd = size_t(Axis::MoveForward), tm = size_t(Axis::TurnMouse),
@@ -338,10 +399,11 @@ static void TestCaptureDrainsWithoutUplink() {
 int main() {
     TestInputStreamNeeded();
     TestCaptureDrainsWithoutUplink();
+    TestLastMovementRelease();
     TestQuietAxes();
     TestDeltaSpreadOverHostFrames();
     TestDeltaFloodBounded();
-    TestCapture(); TestApplier(); TestStaleInputNeutralises(); TestReplicaInput(); TestReplicaCamera();
+    TestCapture(); TestCaptureRelease(); TestApplier(); TestStaleInputNeutralises(); TestReplicaInput(); TestReplicaCamera();
     TestEdgesSubFrameTap(); TestEdgesLostFrame(); TestEdgesReorderedAndDuplicate(); TestEdgesWrapAndMaskWins(); TestInputFrameWire();
     std::printf(g_fail ? "%d FAILED\n" : "all input tests passed\n", g_fail);
     return g_fail ? 1 : 0;

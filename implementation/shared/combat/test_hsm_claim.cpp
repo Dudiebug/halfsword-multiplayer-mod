@@ -422,6 +422,23 @@ static void TestCoalescerKeys() {
     CHECK(bc.Allow(Key("head"), 50.0, 5) == Verdict::Coalesced);
 }
 
+static void TestOppositePunches() {
+    // Both Weapon_Fists actors hit through Sphere. The second fist reaches the neck within the first fist's window.
+    auto punch = [](BlowKey key, StrikeSource hand) {
+        key.source = hand;
+        return key;
+    };
+    const auto right = punch(Key("head", "Sphere"), StrikeSource::WeaponRight);
+    const auto left = punch(Key("neck_01", "Sphere"), StrikeSource::WeaponLeft);
+    BlowCoalescer bc;
+    CHECK(bc.Allow(right, 50, 0) == Verdict::Send);
+    CHECK(bc.Allow(left, 40, 220) == Verdict::Send);
+    CHECK(bc.Allow(left, 40, 230) == Verdict::Coalesced);
+    CHECK(bc.Allow(right, 50, 240) == Verdict::Coalesced);
+    CHECK(bc.Allow(right, 50, 250) == Verdict::Send);
+    CHECK(bc.Allow(left, 40, 260) == Verdict::Coalesced);
+}
+
 static void TestCoalescerCap() {
     // Forty strengthening contacts in one second on eight parts: each would send five times (a window opens every
     // 400 ms, one stronger contact 200 ms later), the cap lets the first twenty through.
@@ -494,6 +511,35 @@ static void TestReplayQueue() {
     CHECK(cap.Push(QClaim(8, 1)));                         // another victim still has room
     CHECK(cap.Drain(2).size() == 3);
     CHECK(cap.Push(QClaim(7, 1001)));                      // room again after a drain
+
+    // A waiting front hit holds back even a ready follower, without blocking another victim.
+    struct QueuedHit : HitClaim {
+        double until;
+        QueuedHit(const HitClaim& hit, double deadline) : HitClaim(hit), until(deadline) {}
+    };
+    ReplayQueueFor<QueuedHit> held;
+    CHECK(held.Push(QClaim(5, 1), 110.0));
+    CHECK(held.Push(QClaim(5, 2), 120.0));
+    CHECK(held.Push(QClaim(5, 3), 120.0));
+    CHECK(held.Push(QClaim(6, 4), 120.0));
+    CHECK(held.Push(QClaim(6, 5), 120.0));
+    double now = 100.0;
+    bool paused = true;
+    auto check = [&](const QueuedHit& hit) {
+        if (now >= hit.until) return ReplayState::Lost;
+        return paused && hit.claimId == 1 ? ReplayState::Waiting : ReplayState::Ready;
+    };
+    auto batch = held.DrainReady(check, 1);
+    CHECK(batch.size() == 1 && batch[0].claimId == 4 && held.Size(5) == 3 && held.Size(6) == 1);
+    now = 110.0;   // expired at the boundary: discard it without spending victim 5's replay budget
+    batch = held.DrainReady(check, 1);
+    CHECK(batch.size() == 2 && batch[0].claimId == 2 && batch[1].claimId == 5 && held.Size(5) == 1);
+    CHECK(held.Push(QClaim(6, 1), 120.0));
+    batch = held.DrainReady(check);
+    CHECK(batch.size() == 1 && batch[0].claimId == 3 && held.Size(6) == 1);
+    paused = false;
+    batch = held.DrainReady(check);
+    CHECK(batch.size() == 1 && batch[0].claimId == 1 && batch[0].victim == 6 && held.DrainReady(check).empty());
 }
 
 // ---------------------------------------------------------------- serialisation round trip
@@ -964,6 +1010,7 @@ int main() {
     TestCoalescerWindow();
     TestCoalescerStronger();
     TestCoalescerKeys();
+    TestOppositePunches();
     TestCoalescerCap();
     TestCoalescerForget();
     TestStuckDamageLimiter();

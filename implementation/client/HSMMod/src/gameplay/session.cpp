@@ -243,6 +243,20 @@ double ArrivalMs(const NetEvent& ev) {
     return ev.rxMs > 0 && ev.rxMs <= now ? ev.rxMs : now;
 }
 
+// Each item goes through its usual receive budget and authority checks. Reuse one
+// payload buffer and preserve the outer datagram's arrival time and sender.
+template<class Handle>
+bool DispatchBatch(const NetEvent& ev, Handle handle) {
+    BatchView b;
+    if (!Decode(ev.data.data(), ev.data.size(), b)) return false;
+    NetEvent item{ev.kind, ev.peer, ev.steamId, ev.channel, {}, ev.rxMs};
+    for (size_t i = 0; i < b.count; ++i) {
+        item.data.assign(b.items[i].begin(), b.items[i].end());
+        handle(item);
+    }
+    return true;
+}
+
 // What a level gate that timed out was still waiting for, in log words.
 const char* GateWaitingName(LevelSpawnGate::Waiting w) {
     switch (w) {
@@ -280,7 +294,13 @@ bool ValidateForHost(const uint8_t* d, size_t n, uint8_t) {
         case MsgType::Ping: case MsgType::Pong: { Ping m; bool p; return DecodePing(d, n, m, p); }
         case MsgType::Pose: { PoseMsg m; return DecodePoseEnvelope(d, n, m); }   // fully decoded once, after the receive budget
         case MsgType::PoseAck: { PoseAckMsg m; return Decode(d, n, m); }   // rev 58
-        case MsgType::Batch: { BatchMsg m; if (!Decode(d, n, m)) return false; for (const auto& it : m.items) if (!ValidateForHost(it.data(), it.size(), 0)) return false; return true; }   // rev 57: each item passes as if alone
+        case MsgType::Batch: {
+            BatchView b;
+            if (!Decode(d, n, b)) return false;
+            for (size_t i = 0; i < b.count; ++i)
+                if (!ValidateForHost(b.items[i].data(), b.items[i].size(), 0)) return false;
+            return true;
+        }
         case MsgType::Vitals: { VitalsMsg m; return Decode(d, n, m); }
         case MsgType::DeathReport: { DeathReport m; return Decode(d, n, m); }
         case MsgType::GiveUp: { GiveUpMsg m; return Decode(d, n, m); }
@@ -313,6 +333,7 @@ bool ValidateForClient(const uint8_t* d, size_t n, uint8_t) {
     MsgType t; if (!PeekType(d, n, t)) return false;
     switch (t) {
         case MsgType::Welcome: { Welcome m; return Decode(d, n, m); }
+        case MsgType::Ready: { Ready m; return Decode(d, n, m) && m.travelSeq != 0 && m.level.empty(); }
         case MsgType::Reject: { Reject m; return Decode(d, n, m); }
         case MsgType::Snapshot: { Snapshot m; return Decode(d, n, m); }
         case MsgType::Event: { Event m; return Decode(d, n, m); }
@@ -338,7 +359,13 @@ bool ValidateForClient(const uint8_t* d, size_t n, uint8_t) {
         case MsgType::Ping: case MsgType::Pong: { Ping m; bool p; return DecodePing(d, n, m, p); }
         case MsgType::Pose: { PoseMsg m; return DecodePoseEnvelope(d, n, m); }   // session checks the skeleton before use/relay
         case MsgType::PoseAck: { PoseAckMsg m; return Decode(d, n, m); }   // rev 58
-        case MsgType::Batch: { BatchMsg m; if (!Decode(d, n, m)) return false; for (const auto& it : m.items) if (!ValidateForClient(it.data(), it.size(), 0)) return false; return true; }   // rev 57: each item passes as if alone
+        case MsgType::Batch: {
+            BatchView b;
+            if (!Decode(d, n, b)) return false;
+            for (size_t i = 0; i < b.count; ++i)
+                if (!ValidateForClient(b.items[i].data(), b.items[i].size(), 0)) return false;
+            return true;
+        }
         case MsgType::Vitals: { VitalsMsg m; return Decode(d, n, m); }
         case MsgType::HitClaim: { HitClaimMsg m; return Decode(d, n, m); }
         case MsgType::HitFx: { HitFxMsg m; return Decode(d, n, m); }
@@ -401,17 +428,23 @@ public:
         adapter_.SetHairHideFirst(cfg_.hairHideFirst);
         adapter_.SetHairPauseFirst(cfg_.hairPauseFirst);
         spawnPace_.SetGap(uint32_t(cfg_.spawnGapMs));
-        lobby_.onEntered = [this] { OnLobbyEntered(); };
+        lobby_.onEntered = [this] { toldClassesOff_ = false; OnLobbyEntered(); };
         lobby_.onLeft = [this] {
             if (menuAfterResults_ && crypt::ResultsShowing(NowMs(), cryptResultsAt_)) { HSM_LOG("client: lobby gone; the run's results first, then the main menu"); return; }
-            bool strandedInFight = welcomed_ && InFightLevel();   // a client whose host left: back to the menu
+            // A migration belongs to the lobby we just left. Its next tick could otherwise cancel StrandTick's rejoin.
+            const bool strandedInFight = (welcomed_ || migration_.Active()) && InFightLevel();
+            EndMigrationOnLeave("left lobby");
             ResetNetwork("left lobby");
             if (strandedInFight) { HSM_LOG("client: lobby gone; returning to the main menu"); game::OpenLevel(lastGameMode_, kMenuLevel, true, ""); }
         };
         lobby_.onOwnerChanged = [this](steam::SteamId old, steam::SteamId now) { return OnLobbyOwnerChanged(old, now); };
         lobby_.onStranded = [](bool rejoining) { ui::Notify(rejoining ? notices::Id::LobbyRejoin : notices::Id::LobbyLost); };
-        lobby_.onMemberJoined = [this](steam::SteamId id) { if (steamNet_ && lobby_.IsHost()) steamNet_->AllowPeer(id); };
-        lobby_.onMemberLeft = [this](steam::SteamId id) { lobbyGate_.Forget(id); meshPeers_.Forget(id); if (steamNet_) steamNet_->DropPeer(id); };
+        lobby_.onMemberJoined = [this](steam::SteamId id) {
+            if (!steamNet_) return;
+            if (lobby_.IsHost()) steamNet_->AllowPeer(id);
+            else if (meshPeers_.Has(id)) meshPeers_.Bind(id, steamNet_->AllowPeer(id));
+        };
+        lobby_.onMemberLeft = [this](steam::SteamId id) { lobbyGate_.Forget(id); meshHearing_.Forget(meshPeers_.SlotOfSteam(id)); meshPeers_.Forget(id); if (steamNet_) steamNet_->DropPeer(id); };
         lobby_.onChat = [this](steam::SteamId from, const std::string& text) { OnLobbyChat(from, text); };
         lobby_.onEnterCard = [] { ui::BuildCardClear(); };
         lobby_.SetNickname(cfg_.nickname); lobby_.SetHideNames(cfg_.hideNames); lobby_.SetName(cfg_.lobbyName);   // the region follows once Auto has a guess (RegionTick)
@@ -1155,6 +1188,7 @@ public:
             ui::Notify(notices::StartWhy(v.text));
             return;
         }
+        progressionEliminations_.Clear();   // a new career run, including after a host aborted to the lobby
         HSM_LOG("session: starting Progression in the hub");
         adapter_.ClearFreeMode();
         HostTravel(kHubLevel);
@@ -1309,16 +1343,19 @@ public:
         }
         const bool pauseEvent = std::exchange(escPauseEvent_, false);
         if (!modPauseMatch_) {
-            if (modPanel_ || settingsVisit_ || loadoutVisit_) CloseModPanel("no longer in a session match");
+            if (modPanel_ || adapter_.SettingsVisit().Active() || loadoutVisit_) CloseModPanel("no longer in a session match");
             ui::PausePanelTick(*this, {});
             return;
         }
         const bool chat = ui::Typing(), textBox = ui::MenuTyping(), fetch = game::fetchlink::KeysHeld(), lobby = ui::PanelOpen();
-        const bool settings = settingsVisit_ || adapter_.SettingsScreenOpen();
-        if (settingsVisit_) {   // the game's settings screen: its Back or Esc makes the pause class, which the Construct hook swallowed
-            const bool back = adapter_.TakePauseSwallowed() > 0;
-            if (back || (now - settingsVisitAt_ > 1500 && !adapter_.SettingsScreenOpen())) {
-                settingsVisit_ = false;
+        auto& visit = adapter_.SettingsVisit();
+        const bool settings = visit.Active() || adapter_.SettingsScreenOpen();
+        if (visit.Active()) {
+            const bool back = visit.state() == PauseSettingsVisit::State::Panel;
+            if (visit.state() == PauseSettingsVisit::State::Stock) {
+                CloseModPanel("stock pause took over on Back");
+            } else if (back || (now - settingsVisitAt_ > 1500 && !adapter_.SettingsScreenOpen())) {
+                visit.Close();
                 HSM_LOG("pause: back from the game's settings (%s); the panel shows again", back ? "Back" : "the screen closed");
             }
         }
@@ -1327,23 +1364,28 @@ public:
             const LoadoutVisitEnd end = LoadoutVisitEnds(adapter_.ScreenUp(loadoutScreen_, loadoutScreenIndex_), esc, now - loadoutVisitAt_);
             if (end != LoadoutVisitEnd::None) EndLoadoutVisit(end);
         } else if (esc) {
-            const bool ready = ui::PausePanelReady(true);
             EscContext c;
-            c.sessionMatch = ready;
+            c.sessionMatch = modPauseMatch_;
+            c.panelReady = ui::PausePanelReady();
+            c.stockPauseOpen = adapter_.PauseMenu() != nullptr;
+            // Results ends the camera handoff, but a benched player can still have no pawn to handle Esc.
+            const bool watching = spectateEngaged_ || info_.phase == uint8_t(MatchPhase::Results);
+            c.spectatorWithoutPawn = !c.panelReady && localFighter_ && watching && !adapter_.PlayerWillie(0);
             c.chatOpen = chat || escBusyWas_[0]; c.textFocused = textBox || escBusyWas_[1]; c.fetchMenu = fetch || escBusyWas_[2];
             c.lobbyPage = lobby || escBusyWas_[3]; c.settingsScreen = settings || escBusyWas_[4]; c.panelOpen = modPanel_;
             c.dropdownOpen = ui::DropdownOpen() || escBusyWas_[5];   // an open list takes the key and closes
             const EscOwner owner = EscOwnerOf(c);
-            if (!ready) HSM_LOG("pause: Esc -> the game's menu (the mod panel is not on the HUD yet)");
-            else if (owner != EscOwner::Game) HSM_LOG("pause: Esc -> %s", owner == EscOwner::Fetch && photoOn_.load() ? "photo mode (the key is its screen's)" : EscOwnerText(owner));
+            if (!c.panelReady && owner == EscOwner::Game) HSM_LOG("pause: Esc -> the game's menu (the mod panel is not on the HUD yet)");
+            else if (owner != EscOwner::Game && owner != EscOwner::ClosePanel) HSM_LOG("pause: Esc -> %s", owner == EscOwner::Fetch && photoOn_.load() ? "photo mode (the key is its screen's)" : EscOwnerText(owner));
             if (owner == EscOwner::Dropdown) ui::CloseDropdowns("esc");
-            if (owner == EscOwner::OpenPanel) OpenModPanel();
-            else if (owner == EscOwner::ClosePanel) CloseModPanel("Esc");
+            if (owner == EscOwner::OpenStockMenu) adapter_.OpenStockScreen(game::Adapter::kStockPauseClassPath);
+            else if (owner == EscOwner::OpenPanel) OpenModPanel();
+            else if (owner == EscOwner::ClosePanel && !ui::CancelPauseBinding()) CloseModPanel("Esc");
         }
         escBusyWas_[0] = chat; escBusyWas_[1] = textBox; escBusyWas_[2] = fetch; escBusyWas_[3] = lobby; escBusyWas_[4] = settings;
         escBusyWas_[5] = ui::DropdownOpen();
         ui::PausePanelWant want;
-        want.match = true; want.open = modPanel_; want.hidden = settingsVisit_ || loadoutVisit_;
+        want.match = true; want.open = modPanel_; want.hidden = visit.Active() || loadoutVisit_;
         want.reportOn = report::Enabled() && net_ && InFightLevel();
         want.loadoutTrial = cfg_.loadoutTrial;
         want.host = IsHost();                                      // BACK TO LOBBY: the host takes everyone back, a guest leaves its own match
@@ -1357,9 +1399,9 @@ public:
         adapter_.SetModPanelOpen(true);   // the pause menu for the input-mode logic: the cursor shows, the game's input comes back on close
     }
     void CloseModPanel(const char* why) {
-        if (!modPanel_ && !settingsVisit_ && !loadoutVisit_) return;
+        if (!modPanel_ && !adapter_.SettingsVisit().Active() && !loadoutVisit_) return;
         if (loadoutVisit_) EndLoadoutVisit(LoadoutVisitEnd::None);   // the panel goes: the trial's screen goes with it
-        modPanel_ = false; settingsVisit_ = false;
+        modPanel_ = false; adapter_.SettingsVisit().Close();
         adapter_.SetModPanelOpen(false);
         HSM_LOG("pause: panel closed (%s)", why);
     }
@@ -1429,11 +1471,11 @@ public:
                 HSM_LOG("pause: CHANGE LOADOUT: %s", ChangeLoadout().c_str());
                 break;
             case PauseButton::GameSettings:
-                // The game's own settings screen, opened as its pause menu opens it; its Back makes the pause class, which is
-                // swallowed (adapter.cpp SuppressStockScreens), so the panel shows again.
+                adapter_.SettingsVisit().Begin();
                 if (adapter_.OpenStockScreen("/Game/UI/UI_DisplaySettings2.UI_DisplaySettings2_C", game::Adapter::kStockPauseClassPath)) {
-                    settingsVisit_ = true; settingsVisitAt_ = NowMs();
+                    settingsVisitAt_ = NowMs();
                 } else {
+                    adapter_.SettingsVisit().Close();
                     HSM_LOG("pause: GAME SETTINGS: the game's settings screen would not open");
                     ui::Notify(notices::Id::SettingsFailed);
                 }
@@ -1571,7 +1613,8 @@ public:
             // HS Enhancer gets no input while one of the mod's text boxes is open; its open menu holds the mod's keys (#1290).
             enhancer::hold::Share(cfg_.hseShareKeys);
             enhancer::hold::Typing(link.typing);
-            game::fetchlink::Tick(link, uint32_t(std::isfinite(dt) ? std::clamp(dt, 0.f, 10.f) * 1000.f : 0.f));
+            const uint32_t now = NowMs();
+            game::fetchlink::Tick(link, now - std::exchange(lastLinkMs_, now));
         }
         // Where the rest of the tick goes: the pump parts cover about 1 ms a frame of a mod tick that averaged 3 to 8 ms in the
         // 2026-11-05 playtest. Each lap adds the time since the last one to its part (only while the health line samples).
@@ -1652,7 +1695,7 @@ public:
         pauseLiftArmed_ = stockFlowGuard_ || (cfg_.cryptsPauseLift && joined && InCryptsRun());   // Crypts: a paused world stops the keep-alive
         modPauseMatch_ = joined && MatchLevel() && FighterLevel();
         adapter_.SwallowTavernHub(cfg_.loadoutTrial && modPauseMatch_);   // the trial's inventory screen makes the Tavern's hub menu on its way out
-        adapter_.SuppressStockScreens(joined && MatchLevel(), true, modPauseMatch_ && ui::PausePanelReady());   // the panel is the pause menu: a pause screen the game makes is skipped
+        adapter_.SuppressStockScreens(joined && MatchLevel(), true, modPauseMatch_ ? ui::PausePanelReady : nullptr);
         if (stockFlowGuard_ && adapter_.ResetTimeDilation() && ++timeReset_ % 100 == 1)
             HSM_LOG("session: stock global/local slow motion was active during a session match; reset (%u time(s))", timeReset_);
         if (stockFlowGuard_ && adapter_.GamePaused()) {   // owner sync: a paused game stops this player's stream
@@ -1819,7 +1862,7 @@ public:
             HSM_LOG("%s: mesh: hears directly:%s relays skipped %u", who, heard.empty() ? " (no clients)" : heard.c_str(), meshRelaySkipped_);
         } else {
             HSM_LOG("%s: mesh: %zu direct peers, %u messages received directly, %u dropped from non-host peers, %u direct copies sent, "
-                    "%u second copies dropped, hearing 0x%02x", who, meshSend_.size(), meshRx_, meshDropped_, meshDirectTx_, meshDupes_,
+                    "%u second copies dropped, hearing 0x%02x", who, meshOn_ ? meshPeers_.Peers().size() : size_t(0), meshRx_, meshDropped_, meshDirectTx_, meshDupes_,
                     unsigned(meshHearing_.Mask(NowMs())));
         }
         meshRx_ = meshDropped_ = meshRelaySkipped_ = 0;
@@ -1955,16 +1998,24 @@ public:
     // and a slow link both look like lag on the other screen; this line tells them apart.
     std::string FrameAndPingLine() {
         char b[160];
+        char tails[80] = {};
         std::string line;
         if (frameMs_.empty()) line = "frames none";
         else {
             std::vector<double> ms = frameMs_;
             double sum = 0;
-            for (double v : ms) sum += v;
+            size_t slow = 0;
+            for (double v : ms) {
+                sum += v;
+                if (v > double(0.050f) * 1000.0) ++slow;   // dt comes in as a float. Exactly 50 ms is not a hitch.
+            }
             const size_t k = std::min(ms.size() - 1, (ms.size() * 99) / 100);
             std::nth_element(ms.begin(), ms.begin() + std::ptrdiff_t(k), ms.end());
             std::snprintf(b, sizeof b, "frames %zu avg %.1f ms p99 %.1f ms", ms.size(), sum / double(ms.size()), ms[k]);
             line = b;
+            const size_t p95 = ms.size() * 95 / 100;
+            std::nth_element(ms.begin(), ms.begin() + std::ptrdiff_t(p95), ms.end());
+            std::snprintf(tails, sizeof tails, " | p95 %.1f ms, frames over 50 ms %zu", ms[p95], slow);
         }
         frameMs_.clear();
         // Our share: the pump (stand-in servo, streams, our replays of claims including the game code they run), the VM
@@ -2013,6 +2064,7 @@ public:
         }
         tickMs_.clear();
         ClearPumpCost();
+        line += tails;   // keep the frames/p99 and mod tick prefix readable by existing log tools
         line += " | rtt";
         size_t links = 0;
         auto add = [&](uint32_t peer, int slot) {
@@ -2877,12 +2929,12 @@ public:
         if (!before || ClassWolverinePartsDiffer(*before, sheet)) RefreshWolverine();   // Half Wolverine reads its file once: stats alone don't need it
         lobby_.RepublishMyCard();
     }
-    void SetClassName(const std::string& name) override {
+    void SetClassName(const std::string& name, bool picked = true) override {
         if (!ResolveClass(name, cfg_.classCustom)) return;
         cfg_.className = name;
         HSM_LOG("classes: picked %s", name.c_str());
         if (!SaveIniValues({{"class", name}})) HSM_LOG("classes: could not write class=%s to HSMMod.ini", name.c_str());
-        RefreshWolverine();
+        if (picked) RefreshWolverine();
         lobby_.RepublishMyCard();
     }
     bool ClassSlotUsed(const std::string& name) const override {
@@ -2904,6 +2956,7 @@ public:
     // its mods, by its own hot reload key (Ctrl+R). Only in the menus, where nothing is using what's being reloaded. It's not been wrong to
     // skip this: the class screen still says to restart until the file and the mod agree.
     void RefreshWolverine() {
+        if (!cfg_.classWolverine || !cfg_.ue4ss) return;
         game::modrules::ApplyWolverineFile(cfg_);
         if (cfg_.wolverineRefresh && HasWolverine()) wolverineReload_.Changed(NowMs());
     }
@@ -3001,7 +3054,7 @@ public:
         if (!problems.empty()) note += " Can't be used: " + problems[0] + " (the limit is +" + std::to_string(ClassPowerShown(PowerLimitHere())) + ").";
         if (ClassNeedsWolverine(sheet)) {
             if (ue4ss::ReportMods().find("HalfWolverine") == std::string::npos) note += " Needs Half Wolverine, which isn't on.";
-            else if (!WolverineFileMatches(ReadWolverineIni(), sheet)) note += " Restart the game to put on its Half Wolverine parts.";
+            else if (!WolverineFileMatches(ReadWolverineIni(), sheet)) note += " Pick this class again to set its Half Wolverine parts.";
         }
         return note;
     }
@@ -3149,6 +3202,7 @@ public:
         cfg_.helpImprove = on;
         if (!on) ClearReportFactsSnapshot();
         hitProbe_.SetOn(on);
+        claims_.SetAudit(on);
         standIns_.SetAudit(on);   // stop and discard motion diagnostics immediately when consent is withdrawn
         cfg_.helpImproveAsked = true;
         HSM_LOG("report: help improve the mod: %s", on ? "on" : "off");
@@ -3464,7 +3518,7 @@ public:
     // the panel is built on the HUD that is on screen: until then the game's own menu stays the way out. ModPauseTick reads the
     // press from the flag.
     bool BlockPauseInput() {
-        if (!modPauseMatch_ || !ui::PausePanelReady(true)) return false;
+        if (!modPauseMatch_ || !ui::PausePanelReady()) return false;
         escPauseEvent_ = true;
         return true;
     }
@@ -3571,7 +3625,7 @@ private:
     // The class picked in the menu; the plain fighter when nothing is picked.
     bool UnrestrictedHere() const { return lobby_.InLobby() ? lobby_.InUnrestrictedLobby() : ChoiceFromKeys(cfg_.modRule, cfg_.modClasses).classes == ClassesMode::Unrestricted; }
     // The class budget: the lobby's Class power (#2125, hsm_cpow), the usual +15 outside one.
-    double PowerLimitHere() const { return lobby_.InLobby() ? ClassPowerPoints(lobby_.config().classPower) : kRuleMaxPoints; }
+    double PowerLimitHere() const { return lobby_.InLobby() ? ClassPowerPoints(lobby_.ClassPower()) : kRuleMaxPoints; }
     ClassSheet MyClass() const { return ClassesOff() ? ClassSheet{} : ResolveClass(cfg_.className, cfg_.classCustom).value_or(ClassSheet{}); }
     // What this machine reports under mod_rule=classes.
     std::string MyRuleSheet() const {
@@ -3656,7 +3710,15 @@ private:
             warnedUnrestricted_ = true;
             ui::Notify(notices::Id::UnrestrictedWarn);
         }
-        if (!lobby_.InClassesLobby()) { selfFailedAt_ = 0; powerLogged_ = -1; return; }
+        if (!lobby_.InClassesLobby()) {
+            // A host-physics guest skips local class stats, but still needs the same notice.
+            if (!toldClassesOff_ && lobby_.InLobby() && FighterLevel() && ResolveClass(cfg_.className, cfg_.classCustom) && !ChaosSheetOf(MyEntity())) {
+                toldClassesOff_ = true;
+                ui::Notify(notices::Id::ClassesOffHere);
+                HSM_LOG("classes: this lobby's Classes row is off; my class %s is not used here", cfg_.className.c_str());
+            }
+            selfFailedAt_ = 0; powerLogged_ = -1; return;
+        }
         if (const int power = lobby_.InUnrestrictedLobby() ? 0 : ClassPowerShown(PowerLimitHere()); power != powerLogged_) {
             powerLogged_ = power;
             if (power) HSM_LOG("classes: this lobby's class power limit is +%d (my class: %+d)", power, ClassPowerShown(ClassPoints(MyClass())));
@@ -3771,7 +3833,7 @@ private:
         const ClassSheet mine = MyClass();
         std::vector<std::string> broken = ClassProblems(mine, mode == ClassesMode::Unrestricted, powerLimit);
         if (ClassNeedsWolverine(mine) && !wolverine) broken.push_back("it needs Half Wolverine");
-        if (wolverine && !WolverineFileMatches(ReadWolverineIni(), mine)) broken.push_back(ClassNeedsWolverine(mine) ? "Half Wolverine hasn't picked up this class yet, so restart the game" : "this class doesn't use Half Wolverine, so turn it off and restart, or give the class some of its options");
+        if (wolverine && !WolverineFileMatches(ReadWolverineIni(), mine)) broken.push_back(ClassNeedsWolverine(mine) ? "pick this class again to set its Half Wolverine parts" : "this class doesn't use Half Wolverine, so turn it off and restart, or give the class some of its options");
         if (!broken.empty()) {
             LogBlockOnce("rules: online blocked: " + broken[0] + " (" + std::to_string(broken.size()) + " problem(s))");
             return "Your class breaks the rules: " + broken[0] + ".";
@@ -3938,11 +4000,11 @@ private:
             const Spawn* sp = world_.Find(world_.myEntity());
             if (!sp) return;                                  // wait for the host's announcement
             o.at = {sp->x, sp->y, sp->z}; o.yawDeg = sp->yaw;
-            o.blob = sp->blobId ? clientBlobs_.AtLeast(sp->blobId) : nullptr;
-            if (!o.blob && !lastUpload_.empty()) o.blob = &lastUpload_;
+            const auto* assigned = sp->blobId ? clientBlobs_.AtLeast(sp->blobId) : nullptr;
+            o.blob = ClientSpawnLoadout(Gear(info_.gear), lastUpload_, assigned);
         } else {
             std::vector<FVector> pts = adapter_.SpawnCandidates();
-            o.at = pts.empty() ? FVector{} : pts.front();
+            o.at = Grounded(pts.empty() ? FVector{} : pts.front(), SpawnIgnore());
             if (adapter_.ExportPassport(own)) o.blob = &own;
         }
         HSM_LOG("session: no player pawn in %s after %.0f ms; spawning the local fighter", currentLevel_.c_str(), graceMs);
@@ -4020,7 +4082,8 @@ private:
     void OnLobbyEntered() {
         ui::ChatClearLines();   // the last lobby's chat is not this one's
         lobbyGate_.Clear();
-        auto st = std::make_unique<SteamTransport>(lobby_.IsHost() ? ValidateForHost : ValidateForClient);
+        auto st = std::make_unique<SteamTransport>(lobby_.IsHost() ? ValidateForHost : ValidateForClient,
+                                                   [this](uint64_t id) { return lobby_.Verified(id); });
         steamNet_ = st.get();
         steamNet_->SetCoalesce(cfg_.coalesceSends, cfg_.batchSends);
         net_ = std::move(st);
@@ -4054,7 +4117,8 @@ private:
         roster_.Clear(); director_ = HostDirector{}; hostBlobs_.Clear(); peers_.clear(); helloWatch_.Clear(); helloWaiting_.clear(); blobVersion_.fill(0); dealtBlob_.fill(0); hostExport_.clear();
         for (auto& b : ownLoadout_) b.clear();
         ownBlobId_.fill(0);
-        picksValid_ = false; hostPending_ = false; travelSeq_ = 0; bench_.Clear(); benchedFrom_.clear();
+        barrelTravel_.reset(); bossBarrel_.Clear();
+        picksValid_ = false; hostPending_ = false; openedAsHost_ = false; followingTravel_ = false; travelSeq_ = 0; bench_.Clear(); benchedFrom_.clear();
         for (auto& [e, ref] : bots_) adapter_.DestroyFighter(ref.obj, ref.index);
         bots_.clear(); botWatch_.Clear(); botKillAt_.clear(); botLoseLogged_ = 0; match_ = Match{}; kills_ = KillLog{}; info_ = MatchInfo{}; vanillaGrabbing_ = false; groundSeen_ = false; groundClearSeen_ = false; clearCount_ = 0; nextGroundClear_ = 0; feed_.clear(); banner_.Reset(); tints_.clear();
         keptMatch_.reset(); reloadPending_ = false;
@@ -4089,6 +4153,7 @@ private:
         hostLoss_ = HostLossMonitor(NowMs());
         // owner sync
         standIns_.Clear(); grabs_.Clear(); chests_.Clear(); boxes_.Clear(); abyss_.Clear(adapter_); streams_.Clear(); lives_.clear(); respawnQueue_.clear();
+        lateDue_ = false; lateOwned_.clear();
         // host physics: back to owner sync until a host says otherwise (Welcome, MatchInfo)
         syncMode_ = nextSync_ = clientNextSync_ = SyncMode::Owner; standIns_.SetReplica(false);
         capture_ = InputCapture{}; replicaLook_ = {}; inputCadence_.Reset(); inputsTx_ = 0; inputSending_.reset();
@@ -4097,7 +4162,7 @@ private:
         rouletteView_ = {}; rouletteBody_.clear(); rouletteShot_ = 0;
         seekerHeld_.store(false); if (seekerBlind_) { adapter_.SetBlind(false); seekerBlind_ = false; }   // Hide and Seek: nobody stays blind after the session
         ownDeathReported_ = false; nextKeepAlive_ = 0; streamsDropped_ = claimsRejected_ = 0;
-        lifeBook_.Clear(); poseIds_.Clear(); poseLink_.Clear(); poseLink_.SetSendDeltas(cfg_.poseDelta); clientLife_.fill(0); staleLife_ = 0;
+        lifeBook_.Clear(); poseLink_.SetSendDeltas(cfg_.poseDelta); clientLife_.fill(0); staleLife_ = 0;
         vote_.Clear(); pendingDrops_.clear(); rejected_.reset(); rejectedDetail_.clear();
         modListSent_ = ~0u; sessionMods_ = SessionModsMsg{}; sessionModsSeen_ = false; sessionModsDirty_ = true; hostRuleSet_ = false; nextModTick_ = 0;
         if (cryptsLeft) { gatherMenuAt_ = NowMs() + 1000; HSM_LOG("crypts: the session is over; leaving the Crypts run"); }
@@ -4150,6 +4215,7 @@ private:
     }
 
     void FollowTravel(const Travel& tr) {
+        if (followingTravel_ && tr.seq == travelSeq_ && pendingLevel_ == tr.level) return;
         benchedFrom_.clear();                         // the host has moved on: a lobby wait is over (session/hsm_bench.h MigrationReopenLevel)
         // Back in the lobby already (a BACK TO LOBBY of this guest, then the host's): the menu is not opened again, only confirmed.
         if (IsMenuLevel(tr.level) && IsMenuLevel(currentLevel_) && net_ && welcomed_) {
@@ -4172,12 +4238,35 @@ private:
         fightSettings_ = tr.settings;
         travelSeq_ = tr.seq; pendingLevel_ = tr.level;
         HSM_LOG("client: following host to %s (%zu settings applied)", tr.level.c_str(), applied);
+        followingTravel_ = true;
         game::OpenLevel(lastGameMode_, tr.level, tr.absolute, tr.options);
         // The host's shared Crypts: this level builds the rooms the host's director places (crypts_layout.cpp, coop mode). The rooms of
         // an earlier run are forgotten here: the host sends the new run's after this Travel, never before.
         const bool shared = net_ && !IsHost() && GatherOn() && gatherClock_.together() && IsSoloLevel(tr.level);
         game::cryptslayout::ArmCoop(shared);
         if (shared) { cryptRooms_.Clear(); cryptBuilt_.Clear(); cryptAckSent_ = 0; game::cryptsloot::Reset(); }
+    }
+
+    bool CellarErrand(const std::string& level) {
+        if (FindMap(level) != FindMap("Map_Arena_Cellar") || !steamMode() || !lobby_.Progression() || IsServer() ||
+            !cfg_.progressionSave || !saveGuard_.Blocking() || !saveGuard_.CareerLoaded() ||
+            adapter_.FreeModeActive() || adapter_.CareerGameMode() != 2) return false;
+        UObject* gi = adapter_.GameInstance();
+        bool split = false, crash = false;
+        if (!gi || !GetBool(gi, "Progression Multiplayer", split) || split || !GetBool(gi, "Crash Open", crash) || crash) return false;
+        int64_t won = -1, total = -1, due = -1, amount = -1;
+        return adapter_.CareerCombatMode() == 1 && adapter_.GetCareerInt("Combatants Amount", amount) && amount == 0 &&
+               adapter_.GetCareerInt("Rounds Won", won) && won == 0 && adapter_.GetCareerInt("Rounds to WIn", total) && total == 0 &&
+               adapter_.GetCareerInt("Due Reward", due) && due == 5;
+    }
+
+    bool BarrelTravelHere() const {
+        return barrelTravel_ == travelSeq_ && openedAsHost_ && IsHost() && lastTravel_ && lastTravel_->seq == travelSeq_ &&
+               FindMap(currentLevel_) == FindMap("Map_Arena_Cellar") && FindMap(lastTravel_->level) == FindMap(currentLevel_);
+    }
+
+    bool OwnBarrelTravel() {
+        return BarrelTravelHere() && CellarErrand(lastTravel_->level);
     }
 
     bool OnOpenLevel(const std::string& level, bool absolute, const std::string& options) {
@@ -4209,7 +4298,10 @@ private:
             if (!IsHost() || !gatherClock_.together()) return GatherLevelOpen(level);
             if (!IsSoloLevel(level)) TogetherHostLeaves(level);   // the shared Crypts is the dungeon level; any other level is a leave
         }
-        if (joined && IsHost() && !IsMenuLevel(level) && adapter_.EndErrandMode())
+        // The Innkeeper accepts with relative travel. A crash reload already cleared Crash Open but travels absolute.
+        const bool barrel = joined && IsHost() && cfg_.progressionBarrel && !absolute && options.empty() &&
+                            FindMap(currentLevel_) == FindMap(kHubLevel) && CellarErrand(level);
+        if (joined && IsHost() && !barrel && !IsMenuLevel(level) && adapter_.EndErrandMode())
             HSM_LOG("session: %s opened as an errand (Game Mode 2); a session plays it as a normal fight", level.c_str());
         // The host's multiplayer career in or out, before its settings are captured for the travel: a load keeps the
         // fight's settings (StartProgression set them) and brings the career's Day Time, which the clients then light by.
@@ -4225,6 +4317,10 @@ private:
         }
         if (IsHost()) {
             Travel& t = *lastTravel_; t.seq = ++travelSeq_;
+            openedAsHost_ = true;
+            barrelTravel_ = barrel ? std::optional<uint32_t>(t.seq) : std::nullopt;
+            bossBarrel_.Clear();
+            if (barrel) HSM_LOG("progression: following the Cellar barrel for travel #%u", t.seq);
             for (uint8_t e : bench_.Lifted(travelSeq_)) {   // a travel ends every guest's wait in the lobby (session/hsm_bench.h): it comes along
                 match_.Return(e); infoDirty_ = true;
                 HSM_LOG("host: entity %u is back from the lobby with travel #%u", unsigned(e), t.seq);
@@ -4254,6 +4350,7 @@ private:
     }
 
     void OnLevelLoaded() {
+        followingTravel_ = false;
         game::GameCheckSweep();   // the classes this level brought in
         abyss_.Clear(adapter_);   // its tiles went with the old level
         const bool fromFight = InFightLevel();
@@ -4264,6 +4361,9 @@ private:
         progressionHub_ = InFightLevel() && currentLevel_.find("Hub") != std::string::npos && !adapter_.FreeModeActive();
         if (progressionHub_) {
             HSM_LOG("session: %s is the Progression hub; no fighters, the game keeps its own input", currentLevel_.c_str());
+            // A host elected in the Tavern can number the next fight like the previous one. Keep the receipt
+            // across a reconnect to a fight, and retire it only on a completed multiplayer Tavern visit.
+            if (steamMode() ? lobby_.InLobby() : net_ != nullptr) progResultOnce_ = {};
             progressionEliminated_ = false;              // a Tavern/new fight resets the client's carried spectator state
             progHubListSeen_ = false;   // a new hub visit: the fight list's diagnostics and refill get their one shot again (#621)
             // The multiplayer career is written as the last fight left it (its purse paid): a crash loses that fight at most.
@@ -4301,7 +4401,7 @@ private:
         if (ScriptHookActive()) ResolveScriptHooks();   // the level's Blueprint classes and overrides are loaded now
         snappedOwn_ = false; picksValid_ = false;
         held_.fill(Held{});                          // agent-held axes do not carry into the next level
-        groundValid_ = false; foesStopped_ = false;
+        groundOffset_.reset(); foesStopped_ = false;
         if (FighterLevel() && !fightSettings_.empty()) {   // a session fight: the mode its travel set, whatever the load did
             const std::string changed = game::ChangedGameSettings(fightSettings_);
             if (!changed.empty())
@@ -4370,6 +4470,7 @@ private:
         grabs_.Clear();
         props_.Clear();                              // every prop actor died with the level
         lives_.clear(); gaveUp_.clear(); ownDeathReported_ = false; respawnQueue_.clear();
+        lateDue_ = false; lateOwned_.clear();
         if (!net_) return;
         if (SoloHere()) return;                      // a Crypts run: nothing to share, no Ready (its InCrypts note says it is in)
         if (IsHost()) { ShareHostLoadout(); return; }
@@ -4497,7 +4598,11 @@ private:
             SessionModsMsg m = BuildSessionMods(SessionReports());
             if (!(m.entries == sessionMods_.entries) || m.truncated != sessionMods_.truncated) {
                 sessionMods_ = std::move(m);
-                for (const auto& [id, p] : peers_) if (!p.mods.held) net_->Send(id, kChanReliable, Encode(sessionMods_), true);
+                std::vector<uint8_t> encoded;
+                for (const auto& [id, p] : peers_) if (!p.mods.held) {
+                    if (encoded.empty()) encoded = Encode(sessionMods_);
+                    net_->Send(id, kChanReliable, encoded, true);
+                }
                 HSM_LOG("host: session mods: %zu item(s)%s", sessionMods_.entries.size(), sessionMods_.truncated ? " (cut)" : "");
             }
         }
@@ -4651,19 +4756,23 @@ private:
         game::cryptscoop::InstallScripts();   // the shared Crypts keeps its rooms and its remote players (inert elsewhere)
         game::Claims::Env env;
         env.ownedEntity = [this](const UObject* w) { return OwnedEntityOf(w); };
+        env.checkBody = [this](uint8_t e, game::ReplayBody& b, double now) { return CheckReplayBody(e, b, now); };
         env.ownedActor = [this](uint8_t e) { return OwnedActorOf(e); };
         env.send = [this](const combat::HitClaim& c0) {
             if (HostPhysics() && !IsHost()) return;   // host physics: every blow is the host's own
-            combat::HitClaim c = c0; c.victimLife = LifeOf(c.victim);
+            HitClaimMsg m{c0};
+            auto& c = m.claim;
+            c.victimLife = LifeOf(c.victim);
             if (IsHost()) RouteHostClaim(kHostSlot, c, game::SteadyNowMs());
             else if (net_ && hostPeer_) {
-                net_->Send(hostPeer_, kChanReliable, Encode(HitClaimMsg{c}), true);
-                MeshCopy(MsgType::HitClaim, c.victim, Encode(HitClaimMsg{c}), true);   // to the victim's owner
+                const auto bytes = Encode(m);
+                net_->Send(hostPeer_, kChanReliable, bytes, true);
+                MeshCopy(MsgType::HitClaim, c.victim, bytes, true);   // to the victim's owner
                 if (cfg_.combatCopies) {   // rev 42: once more unreliably, so a lost packet waits for no resend (dropped by id)
-                    net_->Send(hostPeer_, kChanUnreliable, Encode(HitClaimMsg{c}), false);
-                    MeshCopy(MsgType::HitClaim, c.victim, Encode(HitClaimMsg{c}), false);
+                    net_->Send(hostPeer_, kChanUnreliable, bytes, false);
+                    MeshCopy(MsgType::HitClaim, c.victim, bytes, false);
                 }
-                MeshCopy(MsgType::HitFx, c.victim, Encode(HitFxMsg{c}), true);         // to everyone else
+                if (meshOn_ && !meshPeers_.Peers().empty()) MeshCopy(MsgType::HitFx, c.victim, Encode(HitFxMsg{c}), true);
             }
         };
         env.allowed = [this](uint8_t attacker, uint8_t victim) {
@@ -4677,6 +4786,7 @@ private:
         env.armorGate = cfg_.stuckArmorGate;
         if (!claims_.Start(adapter_, standIns_, streams_, std::move(env)))
             HSM_LOG("session: WARNING owner sync without the script VM hook: blows between this machine and stand-ins do nothing");
+        claims_.SetAudit(cfg_.helpImprove);
         // Blood and wounds on fighters simulated here, shown on every other machine's stand-in of them.
         game::FxSync::Env fenv;
         fenv.ownedEntity = [this](const UObject* w) { return OwnedEntityOf(w); };
@@ -4693,8 +4803,9 @@ private:
                 if (std::optional<uint32_t> to = PeerOfSlot(OwnerSlotOf(m.entity, leases_.holders()))) net_->Send(*to, kChanReliable, Encode(m), true);
             } else if (IsHost()) net_->Broadcast(kChanReliable, Encode(m), true);
             else if (hostPeer_) {
-                net_->Send(hostPeer_, kChanReliable, Encode(m), true);
-                if (!combat::IsStripRequest(m)) MeshCopy(MsgType::PaintFx, 0, Encode(m), true);   // a strip request goes through the host
+                const auto bytes = Encode(m);
+                net_->Send(hostPeer_, kChanReliable, bytes, true);
+                if (!combat::IsStripRequest(m)) MeshCopy(MsgType::PaintFx, 0, bytes, true);   // a strip request goes through the host
             }
         };
         fx_.Start(adapter_, standIns_, std::move(fenv));
@@ -4703,32 +4814,47 @@ private:
         eenv.send = [this](const combat::EquipStateMsg& m) {
             if (!net_) return;
             if (IsHost()) net_->Broadcast(kChanReliable, Encode(m), true);
-            else if (hostPeer_) { net_->Send(hostPeer_, kChanReliable, Encode(m), true); MeshCopy(MsgType::Equip, 0, Encode(m), true); }
+            else if (hostPeer_) {
+                const auto bytes = Encode(m);
+                net_->Send(hostPeer_, kChanReliable, bytes, true);
+                MeshCopy(MsgType::Equip, 0, bytes, true);
+            }
         };
         eenv.gearChanged = [this](uint8_t e) { RetintEntity(e); };
         equip_.Start(adapter_, standIns_, std::move(eenv));
         game::Severs::Env sev;
         sev.ownedEntity = [this](const UObject* w) { return OwnedEntityOf(w); };
+        sev.checkBody = [this](uint8_t e, game::ReplayBody& b, double now) { return CheckReplayBody(e, b, now); };
         sev.ownedActor = [this](uint8_t e) { return OwnedActorOf(e); };
         sev.sendSever = [this](const combat::SeverClaim& c0) {
-            combat::SeverClaim c = c0; c.victimLife = LifeOf(c.victim);
+            combat::SeverClaimMsg m{c0};
+            auto& c = m.claim;
+            c.victimLife = LifeOf(c.victim);
             if (IsHost()) RouteHostSever(kHostSlot, c, game::SteadyNowMs());
             else if (net_ && hostPeer_) {
-                net_->Send(hostPeer_, kChanReliable, Encode(combat::SeverClaimMsg{c}), true);
-                MeshCopy(MsgType::SeverClaim, c.victim, Encode(combat::SeverClaimMsg{c}), true);
+                const auto bytes = Encode(m);
+                net_->Send(hostPeer_, kChanReliable, bytes, true);
+                MeshCopy(MsgType::SeverClaim, c.victim, bytes, true);
             }
         };
         sev.sendNotice = [this](const combat::SeverClaim& c0) {
-            combat::SeverClaim c = c0; c.victimLife = LifeOf(c.victim);
+            combat::SeverNoticeMsg m{c0};
+            auto& c = m.claim;
+            c.victimLife = LifeOf(c.victim);
             if (IsHost()) RouteHostNotice(kHostSlot, c);
             else if (net_ && hostPeer_) {
-                net_->Send(hostPeer_, kChanReliable, Encode(combat::SeverNoticeMsg{c}), true);
-                MeshCopy(MsgType::SeverNotice, c.victim, Encode(combat::SeverNoticeMsg{c}), true);
+                const auto bytes = Encode(m);
+                net_->Send(hostPeer_, kChanReliable, bytes, true);
+                MeshCopy(MsgType::SeverNotice, c.victim, bytes, true);
             }
         };
         sev.sendStuck = [this](const combat::StuckBladeMsg& m) {
             if (IsHost()) RouteHostStuck(kHostSlot, m);
-            else if (net_ && hostPeer_) { net_->Send(hostPeer_, kChanReliable, Encode(m), true); MeshCopy(MsgType::StuckBlade, m.victim, Encode(m), true); }
+            else if (net_ && hostPeer_) {
+                const auto bytes = Encode(m);
+                net_->Send(hostPeer_, kChanReliable, bytes, true);
+                MeshCopy(MsgType::StuckBlade, m.victim, bytes, true);
+            }
         };
         sev.allowed = [this](uint8_t attacker, uint8_t victim) {
             return CombatEnabled() && HitAllowed(true, KnownTeam(attacker), KnownTeam(victim), IsHost() ? match_.config().friendlyFire : info_.friendlyFire);
@@ -4831,6 +4957,8 @@ private:
         auto block = [this](const char* what) {
             return [this, what](ScriptCall& c) {
                 if (!stockFlowGuard_) return false;
+                // The stock loss event can set Give Up after our entry hook, then call Minus Enemy before the next scan.
+                if (progression_ && std::strcmp(what, "Call Minus Enemy") == 0) NoteBotLoseMatch(c.self(), true);
                 if (std::strcmp(what, "Event Lose Match") == 0) {
                     bool player = false;
                     if (!GetBool(c.self(), "Player", player) || !player) { NoteBotLoseMatch(c.self()); return false; }
@@ -4921,6 +5049,7 @@ private:
     // My own fighter as an (object, index) pair, so a level change that frees it (the menu after a fight) is seen as stale
     // instead of read through (public #43: a StuckBlade right after the load reached ObjectIndex on the old world's Willie).
     void SetMyWillie(UObject* w) {
+        if (!w && myWillie_.load()) capture_.ReleaseControls(false);   // SendInputs still runs while there is no pawn to send releases
         myWillie_.store(w);
         myWillieIndex_.store(w ? ue::ObjectIndex(w) : -1);   // w is the engine's current pawn, read this frame
     }
@@ -5000,7 +5129,7 @@ private:
     }
     void GuestClassTick() {
         if (!IsHost() || !HostPhysics()) return;
-        const bool classes = lobby_.InClassesLobby() && !ClassesOff();
+        const bool classes = lobby_.InClassesLobby();   // Each guest reports their own sheet. ClassesOff() is about the host.
         const bool tagging = cfg_.taggerSpeed && IsTag(match_.config().format);
         const bool chaosOn = IsChaos(match_.config().format) && match_.phase() != MatchPhase::Idle;   // Chaos (#2151): the round's own stats for every guest
         if (!classes && !tagging && !chaosOn) return;
@@ -5095,14 +5224,8 @@ private:
         warnedClassReplica_ = false;
         const std::optional<ClassSheet> picked = ResolveClass(cfg_.className, cfg_.classCustom);
         const std::optional<ClassSheet> chaos = ChaosSheetOf(MyEntity());   // Chaos (#2151): the round's own stats, in place of a picked class
-        // #4580: a picked class is dropped without a word in a lobby whose Classes row is Off; say so once per lobby.
-        if (!lobby_.InLobby()) toldClassesOff_ = false;
-        else if (picked && !chaos && !lobby_.InClassesLobby() && !toldClassesOff_) {
-            toldClassesOff_ = true;
-            ui::Notify(notices::Id::ClassesOffHere);
-            HSM_LOG("classes: this lobby's Classes row is off; my class %s is not used here", cfg_.className.c_str());
-        }
-        const bool applies = !chaos && picked && !ClassesOff() && ClassProblems(*picked, UnrestrictedHere(), PowerLimitHere()).empty() && ClassAppliesHere(lobby_.InLobby(), lobby_.InClassesLobby());
+        const bool applies = !chaos && picked && ClassAppliesHere(lobby_.InLobby(), lobby_.InClassesLobby()) &&
+                             !ClassesOff() && ClassProblems(*picked, UnrestrictedHere(), PowerLimitHere()).empty();
         UObject* const me = adapter_.PlayerWillie(0);
         if (applies && picked->noPain) adapter_.ClearPain(me);
         if (applies && picked->noDislocation) adapter_.HoldNoDislocation(me);
@@ -5157,6 +5280,20 @@ private:
                t == MsgType::PaintFx || t == MsgType::Equip || t == MsgType::GrabState || t == MsgType::RemoteWrite;
     }
     bool FightMsgsOpen() const { return hsm::FightMsgsOpen(IsHost(), welcomed_, FighterLevel()); }
+    game::ReplayBody::State CheckReplayBody(uint8_t e, game::ReplayBody& body, double nowMs) {
+        using Body = game::ReplayBody::State;
+        const bool returning = ownLeased_ && e == MyEntity() && !MyFighterHanded();
+        const bool pending = !HostPhysics() && (returning || (HeldHere(e) && !taken_[e]));
+        if (!body.actor && !pending) return Body::Ready;
+        if (HostPhysics() || !FightMsgsOpen() || !CombatEnabled()) return Body::Lost;
+        if (!IsHost() && e == MyEntity() && ownDeadPending_) return Body::Lost;
+        UObject* w = pending ? (returning ? MyWillieLive() : HeldActor(e)) : OwnedActorOf(e);
+        if (!w || (pending && standIns_.ActorOf(e) != w)) return Body::Lost;
+        if (!body.actor) body = {w, IdentityOf(w), LifeOf(e), leases_.Epoch(e), body.untilMs};
+        if (w != body.actor || body.life != LifeOf(e) || body.epoch != leases_.Epoch(e) || std::max(nowMs, game::SteadyNowMs()) >= body.untilMs ||
+            !util::CacheEntryCurrent(body.id, w, ObjectAt(body.id.index), [w] { return IdentityOf(w); }) || IsGarbage(w)) return Body::Lost;
+        return pending ? Body::Waiting : Body::Ready;
+    }
     UObject* OwnedActorOf(uint8_t e) {
         if (!e || (!IsHost() && (HostPhysics() || MyFighterHanded() || ownLeased_))) return nullptr;
         if (e == MyEntity()) return MyFighterHanded() || ownLeased_ ? nullptr : MyWillieLive();
@@ -5199,12 +5336,15 @@ private:
         const MatchConfig c = IsServer() ? ServerMatchConfig() : steamMode() && lobby_.InLobby() ? lobby_.config() : MatchConfig{};
         return c.hostPhysics ? SyncMode::Host : SyncMode::Owner;
     }
+    void ClearReplicaGuards() {
+        capture_.OnAction(Action::GuardLeft, false);
+        capture_.OnAction(Action::GuardRight, false);
+    }
     void SetSyncMode(SyncMode m) {
         if (m != syncMode_) {
             replicaLook_ = {};
             lock_.Drop(); lockTarget_ = 0;
-            capture_.OnAction(Action::GuardLeft, false);
-            capture_.OnAction(Action::GuardRight, false);
+            ClearReplicaGuards();
         }
         if (m != syncMode_) HSM_LOG("session: %s from this level on (was %s)", SyncName(m), SyncName(syncMode_));
         syncMode_ = m;
@@ -5256,6 +5396,17 @@ private:
             adapter_.ApplyAxis(w, Axis(i), s.axes[i]);
         }
     }
+    void ReleaseDrivenInput(UObject* w, const InputApplier& in, const InputApplier::Step& s, bool driven) {
+        if (w) for (Action act : s.released)
+            if (act != Action::ToggleCameraLock && act != Action::GuardLeft && act != Action::GuardRight)
+                adapter_.FireAction(w, act, false);
+        if (!driven) return;
+        leanFeed_.erase(&in);
+        if (!w) return;
+        // The release of a short tap can still be queued when the lease or connection ends.
+        adapter_.ApplyAxis(w, Axis::LeftGuard, 0.f);
+        adapter_.ApplyAxis(w, Axis::RightGuard, 0.f);
+    }
     // Host: a client's held buttons let go (it left; its body stays for a rejoin).
     void ReleaseInputs(uint8_t slot) {
         if (slot == 0 || slot >= kMaxFighters) return;
@@ -5264,17 +5415,7 @@ private:
         const InputApplier& in = fighters_[slot].input;
         if (in.replayed() + in.maskFixes()) HSM_LOG("input: e%u left: %u button edge(s) played from the counts, %u from the held mask", unsigned(slot) + 1u, in.replayed(), in.maskFixes());
         const ActorRef& a = fighters_[slot].actor;
-        if (a.obj && adapter_.StillValid(a.obj, a.index)) {
-            for (Action act : s.released)
-                if (act != Action::ToggleCameraLock && act != Action::GuardLeft && act != Action::GuardRight)
-                    adapter_.FireAction(a.obj, act, false);
-            // Axis guards have no native button release. Also clear an outstanding tap on a disconnect.
-            if (HostPhysics()) {
-                adapter_.ApplyAxis(a.obj, Axis::LeftGuard, 0.f);
-                adapter_.ApplyAxis(a.obj, Axis::RightGuard, 0.f);
-                leanFeed_.erase(&fighters_[slot].input);
-            }
-        }
+        ReleaseDrivenInput(a.obj && adapter_.StillValid(a.obj, a.index) ? a.obj : nullptr, in, s, HostPhysics());
     }
 
     // ------------------------------------------------------------------ hand-off (rev 32, sync/hsm_handoff.h)
@@ -5290,6 +5431,9 @@ private:
         bool r = false, l = false;
         GetBool(a, "R Grab Pressed", r); GetBool(a, "L Grab Pressed", l);
         if (!r && !l) return false;
+        FVector pa, pb;
+        if (!adapter_.BoneLocation(a, "pelvis", pa) || !adapter_.BoneLocation(b, "pelvis", pb) ||
+            sync::HandOffDist({pa.x, pa.y, pa.z}, {pb.x, pb.y, pb.z}) > sync::kCoupleNearUu) return false;
         static const char* const kBodyBones[] = {"pelvis", "spine_02", "spine_03", "neck_01", "head", "upperarm_l", "upperarm_r", "lowerarm_l",
                                                  "lowerarm_r", "hand_l", "hand_r", "thigh_l", "thigh_r", "calf_l", "calf_r"};
         std::vector<sync::HandOffPoint> body;
@@ -5322,22 +5466,21 @@ private:
     static constexpr double kLatchMs = 600.0, kReAskMs = 500.0;
     bool StillCoupled(UObject* b, UObject* v, double now, uint8_t e) {
         if (GrabLatched(b, v) || GrabLatched(v, b)) return true;
-        if (CoupledWhy(b, v, true, true)) return true;
+        if (CoupledWhy(b, v, true)) return true;
         return now - leaseSince_[e] < kLatchMs;
     }
-    // Why a and b are coupled now (Couple bits): a grabs b or a's blade is stuck in b; both: either way round.
-    uint8_t CoupledWhy(UObject* a, UObject* b, bool keep, bool both) {
+    // New handoffs look from a to b. An existing one stays coupled in either direction.
+    uint8_t CoupledWhy(UObject* a, UObject* b, bool keep) {
         auto stuckIn = [&](UObject* x, UObject* y) {
             for (UObject* t : adapter_.StuckTargets(x)) if (t == y) return true;
             return false;
         };
         uint8_t why = 0;
-        if (stuckIn(a, b) || (both && stuckIn(b, a))) why |= sync::kCoupleStuck;
-        FVector pa, pb;
-        if (adapter_.BoneLocation(a, "pelvis", pa) && adapter_.BoneLocation(b, "pelvis", pb) &&
-            sync::HandOffDist({pa.x, pa.y, pa.z}, {pb.x, pb.y, pb.z}) <= sync::kCoupleNearUu &&
-            (GrabOn(a, b, keep) || (both && GrabOn(b, a, keep))))
-            why |= sync::kCoupleGrab;
+        if ((keep || cfg_.handOff) && (stuckIn(a, b) || (keep && stuckIn(b, a)))) {
+            if (keep) return sync::kCoupleStuck;
+            why |= sync::kCoupleStuck;
+        }
+        if (GrabOn(a, b, keep) || (keep && GrabOn(b, a, keep))) why |= sync::kCoupleGrab;
         return why;
     }
     bool StandInDead(uint8_t e) { const VitalsMsg* v = standIns_.Vitals(e); return v && (v->flags & 1); }
@@ -5351,11 +5494,10 @@ private:
             UObject* v = HeldActor(e);
             UObject* b = AnyActor(l.by);
             if (!v) { WriteLease(e, kNoSlot, 0, 0, "no body here"); continue; }
-            if (!taken_[e]) {
-                TakeFighter(e);   // a saved grip reference may have been unavailable when the lease arrived
-                if (!taken_[e]) continue;   // keep the stand-in neutralised and retry before driving native input
-            }
-            if (adapter_.IsDead(v)) { ReportHeldDeath(e, v, now); continue; }   // kept until its respawn
+            // Even while grip restoration is pending, give the lease back if the fighters part.
+            // Only a fighter taken here can report a death or receive native input.
+            if (!taken_[e]) TakeFighter(e);
+            if (taken_[e] && adapter_.IsDead(v)) { ReportHeldDeath(e, v, now); continue; }   // kept until its respawn
             if (!b) { WriteLease(e, kNoSlot, 0, 0, "no grabber here"); continue; }
             if (!StillCoupled(b, v, now, e)) WriteLease(e, kNoSlot, 0, 0, "they parted");
         }
@@ -5369,8 +5511,7 @@ private:
                 if (e == h || e == MyEntity() || HeldHere(e) || (IsHost() && e >= kFirstBotEntity)) continue;
                 UObject* ow = AnyActor(e);
                 if (!ow || standIns_.ActorOf(e) != ow || StandInDead(e)) continue;
-                uint8_t why = CoupledWhy(hw, ow, false, false);
-                if (!cfg_.handOff) why &= sync::kCoupleGrab;   // vanilla_grabbing does not change stuck-blade hand-off
+                const uint8_t why = CoupledWhy(hw, ow, false);
                 if (!why) { if (asking_[e] == h) asking_[e] = 0; continue; }
                 if (now - askedAt_[e] < sync::kAskEveryMs || now < reAskAt_[e] || now < reAskAt_[h]) continue;
                 if (e >= kFirstBotEntity) {
@@ -5456,6 +5597,9 @@ private:
     void OnLeaseChanged(uint8_t e, const sync::Lease& was, const char* reason) {
         const sync::Lease& l = leases_.Of(e);
         const double now = game::SteadyNowMs();
+        std::erase_if(lateOwned_, [e](const LateOwned& entry) { return entry.entity == e; });
+        if (was.holder != l.holder) claims_.DropReplays(e);   // discard work routed under the old owner
+        poseIds_.TakePending(e, l.epoch, pendingPoseIds_);
         deflectSeen_.Reset(e);   // another machine now sends this fighter's knocks, with its own count
         if (!was.Active() && l.Active()) leaseSince_[e] = now;
         if (was.Active() && !l.Active()) reAskAt_[e] = now + kReAskMs;
@@ -5486,7 +5630,7 @@ private:
         taken_[e] = false;
         UObject* w = HeldActor(e);
         InputApplier::Step s = HeldInput(e).ReleaseAll();
-        if (w) for (Action a : s.released) adapter_.FireAction(w, a, false);
+        ReleaseDrivenInput(w, HeldInput(e), s, heldDrives_[e] != 0);
         standIns_.Detach(e);
         standIns_.ResetFeed(e);
         if (w) standIns_.Attach(e, w);
@@ -5511,6 +5655,7 @@ private:
         } else if (!leased && ownLeased_) {
             if (!standIns_.Release(mine)) return;
             ownLeased_ = false;
+            ClearReplicaGuards();   // the local fighter reads guard axes, never the synthetic buttons
             // What I pressed while it was held never reached my fighter: the difference is played now.
             const uint32_t held = capture_.buttons(), diff = held ^ nativeButtons_;
             int fired = 0;
@@ -5534,9 +5679,12 @@ private:
         net_->Send(hostPeer_, kChanReliable, Encode(r), true);
         HSM_LOG("client: entity %u died while held here; reported to the host (last blow from entity %u)", e, r.killer);
     }
-    // Client: who dealt the last blow: a native one here (both bodies simulated here, a hand-off) within 5 s, else a claim.
+    // Compare local replay and native contact times on the same machine.
     uint8_t LastAttacker(uint8_t v, double now) {
-        if (v <= kMaxFighters && nativeHits_[v].first && now - nativeHits_[v].second < 5000.0) return nativeHits_[v].first;
+        if (v <= kMaxFighters && nativeHits_[v].first && now - nativeHits_[v].second < 5000.0) {
+            const auto newer = claims_.RecentAttacker(v, now, nativeHits_[v].second);
+            return newer ? newer : nativeHits_[v].first;
+        }
         return claims_.RecentAttacker(v, now);
     }
     // Host: a slot left; a lease it held, or of its fighter, ends.
@@ -5546,17 +5694,32 @@ private:
     }
     // Host: every hand-off ends (the bodies are going away); everyone starts the next level from a clear table.
     void EndLeases(const char* why) {
+        lateDue_ = false; lateOwned_.clear();
         for (uint8_t e = 1; e <= kMaxFighters; ++e) if (taken_[e]) GiveBackFighter(e);
         const bool any = leases_.Any();
         leases_.Clear();
         if (net_) net_->Broadcast(kChanReliable, Encode(leases_.Snapshot()), true);
         if (any) HSM_LOG("host: every hand-off ended (%s)", why);
     }
+    void ForgetPoseStream(uint8_t e) {
+        poseIds_.Forget(e);
+        pendingPoseIds_.Forget(e);
+        poseLink_.ForgetEntity(e);
+    }
     void ResetLeases() {
+        if (!HostPhysics()) ClearReplicaGuards();
         leases_.Clear();
+        poseIds_.Clear();
+        pendingPoseIds_.Clear();
+        poseLink_.Clear();
         taken_ = {}; heldDeathSent_ = {}; askedAt_ = {}; asking_ = {}; leaseSince_ = {}; nativeHits_ = {}; reAskAt_ = {};
         heldRx_ = {}; heldDrives_ = {};
         for (InputApplier& in : heldInput_) in = InputApplier{};
+    }
+    bool MayCacheClientPose(const uint8_t* d, const PoseMsg& m, sync::PoseFrame& frame, bool viaHost) {
+        if (HostPhysics() || AdmitPoseEpoch(d, m, leases_.Epoch(m.entity), frame, viaHost ? &pendingPoseIds_ : nullptr)) return true;
+        ++streamsDropped_;
+        return false;
     }
     // Client: a Pose or Vitals against the leases known here: another epoch is from before a switch. My own fighter's
     // comes in only while another machine holds it; a fighter held here streams from here.
@@ -5601,12 +5764,12 @@ private:
                 if (bind.isAxis) {
                     const Axis a = Axis(bind.index);
                     const float value = game::Adapter::ReadAxisParam(f, params);
+                    if (hostPlays) capture_.OnReplicaAxis(a, value);
+                    else capture_.OnAxis(a, value);
                     if (replica) {
-                        capture_.OnReplicaAxis(a, value);
                         if (cfg_.hostInputRecovery) replicaLook_.OnAxis(a, value);
                         return !ReplicaLocalAxis(a);
                     }
-                    capture_.OnAxis(a, value);
                     // Host input delay: not the look axes (they turn the host's own camera as well as aim, Willie_BP.cpp:18261-18431).
                     if (LocalDelays() && !IsLookAxis(a)) { delayedIn_.PushAxis(NowMs(), uint8_t(bind.index), value); return true; }
                     return hostPlays && !(a == Axis::TurnMouse || a == Axis::LookMouse || a == Axis::TurnGamepad || a == Axis::LookGamepad);
@@ -5644,23 +5807,13 @@ private:
     // The match input delay (hsm_inputdelay.h): picked by the host when a match starts (input_delay in its HSMMod.ini),
     // published as the lobby's hsm_delay, and taken by every machine when a fight level starts; 0 between fights.
     void PickMatchDelay() {
-        std::vector<uint32_t> rtts;
-        if (net_) for (const auto& [peer, p] : peers_) rtts.push_back(net_->RoundTripMs(peer));
         const int frames = 0;   // 0.9.1-beta2: input delay removed
-        (void)rtts;
         nextMatchDelayMs_ = MatchDelayFramesToMs(frames);
         if (steamMode()) steam::SetLobbyData(lobby_.id(), "hsm_delay", std::to_string(nextMatchDelayMs_));
         HSM_LOG("host: match input delay %u ms (%d frame(s); input delay removed in 0.9.1-beta2)", unsigned(nextMatchDelayMs_), frames);
     }
     void AdoptMatchDelay() {
         uint16_t ms = 0;
-        if (false) {   // 0.9.1-beta2: input delay removed; an older host's hsm_delay is ignored
-            if (IsHost()) ms = nextMatchDelayMs_;
-            else if (steamMode()) {
-                const long v = std::strtol(steam::LobbyData(lobby_.id(), "hsm_delay").c_str(), nullptr, 10);
-                ms = uint16_t(std::clamp(v, 0L, long(MatchDelayFramesToMs(kMatchDelayMaxFrames))));
-            }
-        }
         if (ms != matchDelayMs_ || ms > 0) HSM_LOG("session: match input delay %u ms for this %s", unsigned(ms), inFight_ ? "fight" : "menu");
         matchDelayMs_ = ms;
         if (!ms) FlushDelayed();
@@ -5685,7 +5838,7 @@ private:
         if (IsHost()) net_->Broadcast(kChanUnreliable, bytes, false);
         else {
             if (hostPeer_) net_->Send(hostPeer_, kChanUnreliable, bytes, false);
-            for (uint32_t p : meshSend_) net_->Send(p, kChanUnreliable, bytes, false);
+            if (meshOn_) for (const auto& link : meshPeers_.Peers()) net_->Send(link.peer, kChanUnreliable, bytes, false);
         }
         ++inputBatchesTx_;
     }
@@ -5737,8 +5890,13 @@ private:
                 return;
             }
             if (hostPeer_) to(hostPeer_);
-            for (uint32_t p : meshSend_) to(p);   // Pose and Vitals also go straight to the other clients
+            if (meshOn_) for (const auto& link : meshPeers_.Peers()) to(link.peer);   // Pose and Vitals also go straight to the other clients
             DetourSend(b);                        // ...and through a relay where the host planned one (key frames: the relay re-sends them as they are)
+        });
+    }
+    void OnPoseAck(uint32_t peer, const PoseAckMsg& a) {
+        poseLink_.OnAck(peer, a, game::SteadyNowMs(), [this](const PoseAckMsg::Entry& e) {
+            streams_.FirstPoseAck(e.entity, e.epoch, e.ts);
         });
     }
     // The end of every tick (FlushAtEnd): this machine's pose acknowledgements, then whatever the transport held for one
@@ -5769,7 +5927,8 @@ public:
         lateDue_ = false;
         if (!net_ || !streams_.Started()) return;
         std::vector<std::pair<uint8_t, UObject*>> owned;
-        for (const LateOwned& o : lateOwned_) if (adapter_.StillValid(o.obj, o.index)) owned.push_back({o.entity, o.obj});
+        for (const LateOwned& o : lateOwned_) if (adapter_.StillValid(o.obj, o.index) && OwnedActorOf(o.entity) == o.obj)
+            owned.push_back({o.entity, o.obj});
         ++lateSends_;
         StreamNow(game::SteadyNowMs(), lateDt_, owned);
         if (net_) net_->FlushSends();   // a widget tick may come after the game mode's tick ended: nothing waits for the next one
@@ -5914,7 +6073,7 @@ private:
     void ReplicaCamera(UObject* me, float dt, float& yaw, float& pitch) {
         if (cfg_.hostInputRecovery && replicaLook_.NeedsInput() && !lockTarget_ && !spectating_ && !ownDeadPending_
             && !seekerHeld_.load() && !photoOn_.load() && !ui::MenuTyping() && !ui::PanelOpen() && !modPanel_
-            && !settingsVisit_ && !loadoutVisit_ && GameWindowInput()) {
+            && !adapter_.SettingsVisit().Active() && !loadoutVisit_ && GameWindowInput()) {
             float sens = 1.f; bool invert = false;
             adapter_.MouseLook(sens, invert);
             float y = yaw, p = pitch;
@@ -6013,7 +6172,7 @@ private:
         boxes_.Tick(now, StandInActors(), none);
         Timed(kPumpProps, [&] { props_.Tick(now, none); });
         Timed(kPumpEquip, [&] { equip_.Tick(now, none); });
-        fx_.Tick();
+        fx_.Tick(claims_.BoltProbe());
     }
 
     void HostTick(float dt) {
@@ -6123,7 +6282,7 @@ private:
         boxes_.Tick(now, StandInActors(), owned);
         Timed(kPumpProps, [&] { props_.Tick(now, owned); });
         Timed(kPumpEquip, [&] { equip_.Tick(now, owned); });
-        fx_.Tick();
+        fx_.Tick(claims_.BoltProbe());
         if (!peers_.empty() && NowMs() >= nextKeepAlive_) {
             nextKeepAlive_ = NowMs() + kKeepAliveMs;
             net_->Broadcast(kChanUnreliable, EncodePing(NowMs(), false), false);
@@ -6139,26 +6298,28 @@ private:
             const uint8_t slot = uint8_t(e - 1);   // Roster::EntityForSlot is slot + 1
             if (slot < 1 || slot >= kMaxFighters || !fighters_[slot].actor.obj || HostDrives(e)) continue;
             HSM_LOG("host: entity %u's stand-in left the world; destroying it to re-create it", e);
-            adapter_.DestroyFighter(fighters_[slot].actor.obj, fighters_[slot].actor.index);
+            // Quarantine can keep the retired actor engine-valid long after it stops simulating.
+            DespawnFighter(slot, false);   // same life, including an unconsumed crossbow gift
+            lostSlots_.insert(slot);
         }
         for (uint8_t slot = 1; slot < kMaxFighters; ++slot) if (fighters_[slot].actor.obj) FighterActor(slot);   // records losses
         for (auto it = lostSlots_.begin(); it != lostSlots_.end();) {
             const uint8_t slot = *it, e = Roster::EntityForSlot(slot);
-            const Spawn* sp = nullptr;
-            std::vector<Spawn> live = director_.LiveSpawns();
-            for (const Spawn& s : live) if (s.entity == e) sp = &s;
+            const Spawn* sp = director_.ReservedSpawn(e, false);
             if (!roster_.BySlot(slot) || !sp || fighters_[slot].actor.obj) { it = lostSlots_.erase(it); continue; }
+            if (!spawnPace_.Ready(NowMs())) break;
             if (!recreate_.Allow(e, now)) { ++it; continue; }
             game::Adapter::SpawnOptions o; o.blob = sp->blobId ? hostBlobs_.Get(sp->blobId) : nullptr;
             o.at = {sp->x, sp->y, sp->z}; o.yawDeg = sp->yaw; o.teamInt = TeamIntFor(sp->team, e); o.brain = HostDrives(e);
             o.fighterClass = (sp->flags & kSpawnZombie) ? FighterClassFor(false, false, true) : "Willie_BP_C";   // #561: the class as at the first spawn
             ApplyRole(o, e);
+            const auto team = sp->team;   // an engine callback can change the live spawn list
             UObject* w = SpawnFighterNow(o);
             if (!w) { HSM_LOG("host: re-creating entity %u's stand-in failed; retrying", e); ++it; continue; }
             fighters_[slot].actor.Set(w);
             standIns_.Detach(e);
             if (!HostDrives(e)) standIns_.Attach(e, w);
-            QueueTint(w, sp->team);
+            QueueTint(w, team);
             HSM_LOG("host: entity %u's stand-in was destroyed by the game; re-created", e);
             it = lostSlots_.erase(it);
         }
@@ -6187,16 +6348,14 @@ private:
         const uint8_t* d = ev.data.data(); size_t n = ev.data.size();
         if (t == MsgType::Pose) {
             PoseMsg m; sync::PoseFrame frame;
-            // A hand-off: a stream of another epoch than the lease's for that fighter is a straggler from before a switch.
-            if (!DecodePoseEnvelope(d, n, m) || !MayStream(peer.slot, m.entity, leases_.holders()) || m.epoch != leases_.Epoch(m.entity)) { ++streamsDropped_; return; }
-            // Rev 58: a delta payload back to the key frame (a missing baseline asks the client for a key frame).
+            VitalsMsg v;
             std::vector<uint8_t>& key = poseKeyMsg_;
-            const PoseDeltaLink::In in = poseLink_.Receive(ev.peer, d, n, game::SteadyNowMs(), key);
+            const auto in = poseLink_.ReceiveIf(ev.peer, d, n, game::SteadyNowMs(), key, m, v, [&](const PoseMsg& pose) {
+                return MayStream(peer.slot, pose.entity, leases_.holders()) && pose.epoch == leases_.Epoch(pose.entity);
+            });
             if ((in != PoseDeltaLink::In::Key && in != PoseDeltaLink::In::Delta) || !DecodePoseBody(key.data(), m, frame, &poseIds_)) { ++streamsDropped_; return; }   // rev 57: the identity cache only hears who may stream
             standIns_.OnPose(m, frame, ArrivalMs(ev));
-            VitalsMsg v;   // rev 56: the Vitals riding in the pose (same entity and epoch, checked by the decoder)
-            if (PoseVitals(key.data(), key.size(), v)) {
-                standIns_.OnVitals(v);
+            if (v.entity && standIns_.OnPoseVitals(m, frame.tsMs, v)) {
                 gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
                 severs_.OnVitals(v, game::SteadyNowMs());
                 NoteVitals(v);
@@ -6224,9 +6383,17 @@ private:
     // poseDelta (rev 58): data is a Pose with its key frame payload; each client gets it coded against its own acknowledgement.
     void RelayToClients(uint8_t fromSlot, const std::vector<uint8_t>& data, uint8_t chan, bool reliable, bool skipMesh, bool poseDelta = false) {
         static const MeshMasks kNoMeshMasks;
-        const bool pose = poseDelta && poseLink_.Prepare(data);
-        const double now = game::SteadyNowMs();   // the pose link's one clock
-        auto payloadFor = [&](uint32_t p) -> const std::vector<uint8_t>& { return pose ? poseLink_.For(p, now) : data; };
+        // Receive already saved this baseline. A duel or a fully connected mesh may have no relay targets.
+        bool prepared = false;
+        double now = 0;
+        auto payloadFor = [&](uint32_t p) -> const std::vector<uint8_t>& {
+            if (poseDelta && !prepared) {
+                poseDelta = poseLink_.Prepare(data);
+                prepared = true;
+                now = game::SteadyNowMs();
+            }
+            return poseDelta ? poseLink_.For(p, now) : data;
+        };
         uint32_t connected = 1u << kHostSlot;
         std::array<uint32_t, kMaxFighters> peerOf{};
         bool slotPastRoster = false;
@@ -6535,31 +6702,32 @@ private:
     // the ground).
     // The trace looks through every fighter and what it carries (test 5: a respawn landed on top of the fighter standing
     // at the spot); the stand height is measured once per level and never below a standing fighter's (SaneStandOffset;
-    // pre49 hosts read 86 cm and the Abyss -96 cm), so a spawn is never put in the floor it traced. Unchanged when a
-    // trace fails.
+    // pre49 hosts read 86 cm and the Abyss -96 cm), so a spawn is never put in the floor it traced. Keep the marker height only when the destination has no floor trace.
     FVector Grounded(FVector at, const std::vector<UObject*>& ignore) {
-        if (!groundValid_) {
+        const double offset = SpawnStandHeight(groundOffset_, [&]() -> std::optional<double> {
             FVector hp; AnchorKind ak = AnchorKind::StockPawn;
-            if (!HostAnchor(hp, ak)) return at;
+            if (!HostAnchor(hp, ak)) return std::nullopt;
             if (ak != AnchorKind::StockPawn) {   // role=server without a stock pawn: a PlayerStart's height is not a stand height
-                groundOffset_ = StandOffsetFor(ak, 0); groundValid_ = true;
-                HSM_LOG("server: no stock pawn to measure in %s; fighters stand %.0f cm above the floor", currentLevel_.c_str(), groundOffset_);
-                double fz2;
-                if (adapter_.FloorZ(at, ignore, fz2)) at.z = fz2 + groundOffset_;
-                return at;
+                const double height = StandOffsetFor(ak, 0);
+                HSM_LOG("server: no stock pawn to measure in %s; fighters stand %.0f cm above the floor", currentLevel_.c_str(), height);
+                return height;
             }
             double fz;
             std::string hit;
-            if (!adapter_.FloorZ(hp, ignore, fz, &hit)) return at;
+            if (!adapter_.FloorZ(hp, ignore, fz, &hit)) return std::nullopt;
             const double raw = hp.z - fz;
-            groundOffset_ = StandOffsetFor(AnchorKind::StockPawn, raw); groundValid_ = true;
-            if (groundOffset_ != raw)
+            const double height = StandOffsetFor(AnchorKind::StockPawn, raw);
+            if (height != raw)
                 HSM_LOG("host: the floor under the host traced %.0f cm below it in %s (hit %s); fighters stand %.0f cm above the floor",
-                        raw, currentLevel_.c_str(), hit.c_str(), groundOffset_);
-            else HSM_LOG("host: fighters stand %.0f cm above the floor in %s (hit %s)", groundOffset_, currentLevel_.c_str(), hit.c_str());
-        }
+                        raw, currentLevel_.c_str(), hit.c_str(), height);
+            else HSM_LOG("host: fighters stand %.0f cm above the floor in %s (hit %s)", height, currentLevel_.c_str(), hit.c_str());
+            return height;
+        });
         double fz;
-        if (adapter_.FloorZ(at, ignore, fz)) at.z = fz + groundOffset_;
+        if (adapter_.FloorZ(at, ignore, fz)) {
+            at.z = fz + offset;
+            if (!groundOffset_) HSM_LOG("host: no host floor yet in %s; spawn at (%.0f, %.0f) %.0f cm above its floor", currentLevel_.c_str(), at.x, at.y, offset);
+        }
         return at;
     }
 
@@ -6618,7 +6786,7 @@ private:
         if (!respawnInput_.Watching(now) || now - respawnWatchAt_ < 1000) return;
         UObject* own = adapter_.PlayerWillie(0);
         if (!own || adapter_.IsDead(own) || spectating_ || ownDeadPending_ || photoOn_.load()) return;
-        if (ui::MenuTyping() || ui::PanelOpen() || modPanel_ || settingsVisit_ || loadoutVisit_ || !GameWindowInput()) return;
+        if (ui::MenuTyping() || ui::PanelOpen() || modPanel_ || adapter_.SettingsVisit().Active() || loadoutVisit_ || !GameWindowInput()) return;
         game::MouseDelta m;
         if (!game::ReadMouse(adapter_, m) || m.dx != 0 || m.dy != 0) return;
         respawnWatchAt_ = now;
@@ -6693,6 +6861,8 @@ private:
         auto add = [&](uint8_t e) {
             if (e == self) return;
             if (UObject* w = EntityActor(e)) { FVector v = adapter_.ActorLocation(w); out.push_back({v.x, v.y, v.z}); }
+            else if (const Spawn* sp = director_.ReservedSpawn(e, match_.Has(e) && !match_.Alive(e)))
+                out.push_back({sp->x, sp->y, sp->z});
         };
         for (const RosterMember& m : roster_.members()) add(m.entity);
         for (auto& [e, ref] : bots_) add(e);
@@ -6864,6 +7034,12 @@ private:
                 uint32_t id = director_.BlobFor(slot);
                 const std::vector<uint8_t>* blob = hostBlobs_.Get(id);
                 sp.blobId = blob ? id : 0;
+                // A late joiner cleared MatchInfo on load. Its first Spawn can beat the next broadcast,
+                // so tell it which gear was dealt before it decides whether to wear its own upload.
+                if (NeedsJoinGearInfo(match_.config().gear, match_.phase(), sp.blobId, rolesDirty_)) {
+                    if (info_.gear != uint8_t(match_.config().gear)) BroadcastInfo(NowMs());
+                    else if (auto peer = PeerOfSlot(slot)) net_->Send(*peer, kChanReliable, Encode(info_), true);
+                }
                 FlushRoles();
                 game::Adapter::SpawnOptions o; o.blob = blob; o.at = at; o.yawDeg = yaw; o.teamInt = TeamIntFor(sp.team, sp.entity);
                 o.fighterClass = FighterClassFor(false, false, IsInfection(match_.config().format) && sp.team == kInfectedTeam);   // a patient zero
@@ -6871,7 +7047,10 @@ private:
                 o.brain = HostPhysics();                // host physics: played here from its input; else a stand-in, moved by its owner's stream
                 ApplyRole(o, sp.entity);
                 UObject* w = SpawnFighterNow(o);
-                if (!w) HSM_LOG("host: spawning slot %u failed; it stays empty until the next level", slot);
+                if (!w) {
+                    lostSlots_.insert(slot);
+                    HSM_LOG("host: slot %u has no body yet, retrying the announced spawn", slot);
+                }
                 fighters_[slot].actor.Set(w);
                 if (w && !HostPhysics()) standIns_.Attach(sp.entity, w);
                 if (w) QueueTint(w, sp.team);
@@ -6885,11 +7064,11 @@ private:
         }
     }
 
-    void DespawnFighter(uint8_t slot) {
+    void DespawnFighter(uint8_t slot, bool endLife = true) {
         Fighter& f = fighters_[slot];                   // a stand-in: unbound first, its weapons go with it
         f.input.ReleaseAll();                           // host physics: the next body starts with nothing held
         standIns_.Detach(Roster::EntityForSlot(slot));
-        props_.ForgetEntity(Roster::EntityForSlot(slot));
+        if (endLife) props_.ForgetEntity(Roster::EntityForSlot(slot));
         adapter_.DestroyFighter(f.actor.obj, f.actor.index);
         f.actor.Clear();
     }
@@ -6978,9 +7157,15 @@ private:
         director_.OnBlob(slot, id);
         if (!net_) return id;
         std::string to;   // #4496: a rejoiner got the Spawns but none of these; say who each loadout went to
+        bool encoded = false;
         for (const auto& [peer, p] : peers_) {
             if (peer == skipPeer) continue;
-            for (const BlobChunk& c : chunks) net_->Send(peer, kChanReliable, Encode(c), true);
+            for (BlobChunk& c : chunks) {
+                // The first recipient replaces each split payload with its wire bytes for all later sends.
+                if (!encoded) c.data = Encode(c);
+                net_->Send(peer, kChanReliable, c.data, true);
+            }
+            encoded = true;
             to += (to.empty() ? "" : ",") + std::to_string(p.slot);
         }
         HSM_LOG("host: loadout %08x for slot %u sent to slot(s) %s (%zu chunk(s))", id, unsigned(slot), to.empty() ? "none" : to.c_str(), chunks.size());
@@ -7009,11 +7194,10 @@ private:
     }
 
     void SendAllBlobs(uint32_t peer) {
-        for (uint8_t slot = 0; slot < kMaxFighters; ++slot) {
-            uint32_t id = hostBlobs_.LatestFor(slot);
-            if (const std::vector<uint8_t>* b = id ? hostBlobs_.Get(id) : nullptr)
-                for (const BlobChunk& c : SplitBlob(id, *b)) net_->Send(peer, kChanReliable, Encode(c), true);
-        }
+        director_.ForEachJoinBlob(hostBlobs_, [&](uint32_t id, const std::vector<uint8_t>& bytes) {
+            for (const BlobChunk& c : SplitBlob(id, bytes)) net_->Send(peer, kChanReliable, Encode(c), true);
+            if (BlobSlot(id) >= kMaxFighters) HSM_LOG("host: bot loadout %08x sent to a joiner", id);
+        });
     }
 
     // M3: a message over its class's budget was dropped; the first few of a class (then every 2000th) are logged.
@@ -7032,7 +7216,7 @@ private:
         if (typed) CountFrameMsg(t);
         peerSilence_.Seen(ev.peer, NowMs(), typed && t == MsgType::Ping);
         if (!typed) { if (IsForeignHello(d, n)) OnHello(ev); return; }
-        if (t == MsgType::Batch) { BatchMsg b; if (Decode(d, n, b)) for (auto& it : b.items) { NetEvent e = ev; e.data = std::move(it); HostReceive(e); } return; }   // rev 57: each item as if it came alone (its budget, its relay rules)
+        if (t == MsgType::Batch) { DispatchBatch(ev, [this](const NetEvent& item) { HostReceive(item); }); return; }
         if (t == MsgType::Hello) { OnHello(ev); return; }
         if (t == MsgType::Ping) {
             Ping p; bool pong; DecodePing(d, n, p, pong);
@@ -7075,7 +7259,7 @@ private:
             HostOwnerStream(ev, peer, t);
         } else if (t == MsgType::PoseAck) {   // rev 58: what this client holds of each fighter I send it
             PoseAckMsg a;
-            if (Decode(d, n, a)) poseLink_.OnAck(ev.peer, a, game::SteadyNowMs());
+            if (Decode(d, n, a)) OnPoseAck(ev.peer, a);
         } else if (t == MsgType::InputBatch) {   // rev 42
             InputBatch m;
             if (!Decode(d, n, m) || HostPhysics() || !MayStream(peer.slot, m.entity, leases_.holders())) { ++streamsDropped_; return; }
@@ -7189,14 +7373,28 @@ private:
                 HSM_LOG("host: slot %u ready in %s (travel #%u); benched, no fighter, no census", peer.slot, r.level.c_str(), r.travelSeq);
                 return;
             }
-            director_.OnReady(peer.slot, r.travelSeq, NowMs(), travelSeq_);
-            if (r.travelSeq == travelSeq_) peerSilence_.Loaded(ev.peer, NowMs());   // its 15 s count from here
-            for (const Spawn& sp : director_.LiveSpawns()) net_->Send(ev.peer, kChanReliable, Encode(sp), true);
+            if (r.travelSeq != travelSeq_) return;   // never replay this arena's census into an older one
+            if (director_.OnReady(peer.slot, r.travelSeq, NowMs(), travelSeq_)) {
+                // A relay acknowledges poses for itself. Tell the actual owners about a late observer,
+                // including spectators. Send only the host's travel number, never a guest's level text.
+                streams_.NewObserver();
+                if (!HostPhysics() && peers_.size() > 1) {
+                    const auto notice = Encode(Ready{travelSeq_, {}});
+                    for (const auto& [p, other] : peers_)
+                        if (p != ev.peer && director_.Live(Roster::EntityForSlot(other.slot))) net_->Send(p, kChanReliable, notice, true);
+                }
+            }
+            peerSilence_.Loaded(ev.peer, NowMs());   // its 15 s count from here
+            for (const Spawn& sp : director_.LiveSpawns()) {
+                if (sp.kind == EntityKind::Fighter && (match_.Benched(sp.entity) || ProgressionOneLifeEliminated(sp.entity) ||
+                    (sp.entity == HostEntity() && ownRespawn_.attempts()))) continue;
+                net_->Send(ev.peer, kChanReliable, Encode(sp), true);
+            }
             // The level props' census, then every current lease (a client refuses a level prop's Grant its census lacks),
             // after the level load that cleared the joiner's view (props_.Clear).
             for (const std::vector<uint8_t>& c : props_.CensusForJoiner()) net_->Send(ev.peer, kChanReliable, c, true);
-            if (r.travelSeq == travelSeq_)   // the level's loose weapons, when the match already began here (#4297)
-                for (const std::vector<uint8_t>& w : props_.LevelWeaponsForJoiner(travelSeq_)) net_->Send(ev.peer, kChanReliable, w, true);
+            // The level's loose weapons, when the match already began here (#4297).
+            for (const std::vector<uint8_t>& w : props_.LevelWeaponsForJoiner(travelSeq_)) net_->Send(ev.peer, kChanReliable, w, true);
             for (const std::vector<uint8_t>& o : props_.ObjectsForJoiner()) net_->Send(ev.peer, kChanReliable, o, true);   // announces, then events
             for (const std::vector<uint8_t>& g : props_.GrantsForJoiner()) net_->Send(ev.peer, kChanReliable, g, true);
             HSM_LOG("host: slot %u ready in %s (travel #%u)", peer.slot, r.level.c_str(), r.travelSeq);
@@ -7252,6 +7450,22 @@ private:
         }
     }
 
+    // A Hello can follow the Travel broadcast in the same tick, before the engine changes currentLevel_.
+    bool HostHasTravel() const { return openedAsHost_ && lastTravel_ && lastTravel_->seq == travelSeq_; }
+    void SendRunningLevel(uint32_t peer) {
+        Travel t;
+        if (HostHasTravel() || (lastTravel_ && lastTravel_->level.find(currentLevel_) != std::string::npos)) t = *lastTravel_;
+        else { t.level = currentLevel_; t.settings = game::CaptureGameSettings(); }   // short map name resolves too
+        // Hosting can start inside a fight. All joiners must confirm the same arena, including
+        // when a cached Travel predates this lobby or there is no matching record.
+        if (!travelSeq_) travelSeq_ = 1;
+        t.seq = travelSeq_;
+        net_->Send(peer, kChanReliable, Encode(HostModMapFor(t.level)), true);   // modded maps: the pak it needs, before the Travel
+        if (!game::shareddice::Active()) game::shareddice::SetSeed(NewLevelSeed());   // hosting started inside this level: its dice start now
+        net_->Send(peer, kChanReliable, Encode(dice::LevelSeedMsg{t.seq, game::shareddice::Seed()}), true);   // the running level's seed
+        net_->Send(peer, kChanReliable, Encode(t), true);
+    }
+
     void OnHello(const NetEvent& ev) {
         helloWatch_.Hello(ev.peer);
         Hello h;
@@ -7292,7 +7506,7 @@ private:
             const uint8_t e = Roster::EntityForSlot(*slot);
             director_.Forget(e);   // not live any more: SpawnDue respawns it and sends everyone a fresh Spawn
             // A restarted machine: its stream, claim ids, gore and holds start afresh, here and everywhere.
-            standIns_.Forget(e); severs_.Forget(e); gore_.Forget(e); claims_.Forget(e); fx_.Forget(e); equip_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);
+            ForgetPoseStream(e); standIns_.Forget(e); severs_.Forget(e); gore_.Forget(e); claims_.Forget(e); fx_.Forget(e); equip_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);
             deflectSeen_.Reset(e);
             Despawn dp; dp.entity = e;   // the others drop its old body
             for (const auto& [peer, p] : peers_)
@@ -7326,16 +7540,8 @@ private:
         if (!lobby_.Password().empty()) net_->Send(ev.peer, kChanReliable, Encode(LobbySecretMsg{lobby_.Password()}), true);   // so a new host keeps the lobby locked
         net_->Send(ev.peer, kChanReliable, Encode(leases_.Snapshot()), true);   // rev 32: every hand-off lease (its own stream's epoch too)
         SendAllBlobs(ev.peer);
-        if (InFightLevel() && !SoloHere()) {   // late joiner: follow the host into the running level (never its Crypts run)
-            Travel t;
-            if (lastTravel_ && lastTravel_->level.find(currentLevel_) != std::string::npos) t = *lastTravel_;
-            else { t.level = currentLevel_; t.settings = game::CaptureGameSettings(); }   // short map name resolves too
-            if (!t.seq) t.seq = ++travelSeq_;
-            net_->Send(ev.peer, kChanReliable, Encode(HostModMapFor(t.level)), true);   // modded maps: the pak it needs, before the Travel
-            if (!game::shareddice::Active()) game::shareddice::SetSeed(NewLevelSeed());   // hosting started inside this level: its dice start now
-            net_->Send(ev.peer, kChanReliable, Encode(dice::LevelSeedMsg{t.seq, game::shareddice::Seed()}), true);   // the running level's seed
-            net_->Send(ev.peer, kChanReliable, Encode(t), true);
-        }
+        if (!migration_.DeferLevel(travelSeq_) && !SoloHere() && (InFightLevel() ||
+            (HostHasTravel() && !IsMenuLevel(lastTravel_->level) && !IsSoloLevel(lastTravel_->level)))) SendRunningLevel(ev.peer);
         SendCryptRoomsTo(ev.peer);                     // rev 50: a shared Crypts run's rooms so far (none: nothing sent)
         if (gather_.Active()) {                        // Crypts: a gather is on; the joiner opens a run for the time left, or waits
             const bool gathers = gather_.Join(*slot, NowMs());
@@ -7533,6 +7739,7 @@ private:
         kills_.Forget(Roster::EntityForSlot(slot)); kills_.ForgetAttacker(Roster::EntityForSlot(slot));   // K3
         roster_.Remove(key);
         DespawnFighter(slot);
+        ForgetPoseStream(Roster::EntityForSlot(slot));
         standIns_.Forget(Roster::EntityForSlot(slot)); severs_.Forget(Roster::EntityForSlot(slot)); gore_.Forget(Roster::EntityForSlot(slot)); lives_.erase(Roster::EntityForSlot(slot));
         claims_.Forget(Roster::EntityForSlot(slot)); fx_.Forget(Roster::EntityForSlot(slot)); equip_.Forget(Roster::EntityForSlot(slot));
         grabs_.Forget(Roster::EntityForSlot(slot)); deflectSeen_.Reset(Roster::EntityForSlot(slot));
@@ -7614,12 +7821,12 @@ private:
         if (off < 0) return false;
         UObject* other = nullptr;
         if (!HitOtherActor(fn, params, off, other)) return false;
-        props_.NoteContact(obj, other);
-        if (hitProbe_.On()) ProbeContact(obj, other, fn, params);
         // Cheap first (test 5: bodies against the ground were most of the 8970 calls of one Abyss frame): a contact
         // with no weapon on either side has no attacker, so it is never blocked or credited; what a class
         // is gets looked up once per class, whom an actor belongs to once per frame.
         const HitKind selfKind = HitKindOf(obj), otherKind = HitKindOf(other);
+        props_.NoteContact(obj, other, selfKind, otherKind);
+        if (hitProbe_.On()) ProbeContact(obj, other, fn, params);
         const bool selfWeapon = selfKind == HitKind::Weapon, otherWeapon = otherKind == HitKind::Weapon;
         if (selfWeapon && otherWeapon) { NoteWeaponClash(obj, other, fn, params); return false; }
         if (!selfWeapon && !otherWeapon) return false;
@@ -7629,6 +7836,7 @@ private:
         UObject* attacker = FighterOfThisFrame(weapon);
         uint8_t ve = OwnedEntityOf(victim);
         uint8_t ae = attacker ? OwnedEntityOf(attacker) : 0;
+        if (!ve && selfWeapon && other == victim && hitProbe_.On()) claims_.ProbeBoltContact(weapon, victim, ae);
         if (!ve) return false;                        // not a session fighter (e.g. a stock foe being removed), or a stand-in
         if (!CombatEnabled()) { ++hitsBlocked_; return true; }
         bool ff = IsHost() ? match_.config().friendlyFire : info_.friendlyFire;
@@ -7713,14 +7921,16 @@ private:
 
     // What a contact's actor is, per class: hit events fire thousands of times a frame. Not remembered while the
     // fighter class is not known yet (a Willie would read as other); dropped on a level change.
-    enum class HitKind : uint8_t { Other, Willie, Weapon };
+    using HitKind = game::ObjectSync::HitKind;
     HitKind HitKindOf(UObject* o) {
         if (!o) return HitKind::Other;
         UClass* c = ClassOf(o);
+        if (c && c == adapter_.KnownWillieClass()) return HitKind::Willie;
+        const auto id = IdentityOf(reinterpret_cast<const UObject*>(c));
         auto it = hitKind_.find(c);
-        if (it != hitKind_.end()) return it->second;
+        if (it != hitKind_.end() && it->second.ident == id) return it->second.kind;
         const HitKind k = adapter_.IsWillie(o) ? HitKind::Willie : adapter_.IsWeapon(o) ? HitKind::Weapon : HitKind::Other;
-        if (k != HitKind::Other || adapter_.WillieClassKnown()) hitKind_.emplace(c, k);
+        if (k != HitKind::Other || adapter_.KnownWillieClass()) hitKind_.insert_or_assign(c, HitClass{id, k});
         return k;
     }
     // Adapter::FighterOf (attach parents, a weapon's holder) once per actor per frame; Tick starts each frame empty.
@@ -7976,25 +8186,24 @@ private:
         if (ChaosHost()) return ChaosRoundOf(roleSeed_, roleRematch_).damagePct;   // Chaos: the round's own, the host's draw
         if (!IsHost() && IsChaos(Format(info_.format)) && info_.phase != uint8_t(MatchPhase::Idle)) return info_.damagePct;   // ... which the MatchInfo carries
         if (IsServer()) return ServerMatchConfig().damagePct;
-        if (steamMode() && lobby_.InLobby()) return lobby_.config().damagePct;
+        if (steamMode() && lobby_.InLobby()) return lobby_.DamagePct();
         return IsHost() ? kDamageStock : info_.damagePct;
     }
 
     // The lobby's physics overrides apply to host and clients alike. At 100% the host keeps its own
     // Bone Snapping rate and clients still receive that rate through MatchInfo.
     std::array<float, kPinnedPhysics> HostWeights() const {
-        const MatchConfig c = IsServer() ? ServerMatchConfig() : steamMode() && lobby_.InLobby() ? lobby_.config() : MatchConfig{};
+        MatchConfig c;
+        if (IsServer()) c = ServerMatchConfig();
+        else if (steamMode() && lobby_.InLobby()) {
+            c.boneFragilityPct = lobby_.BoneFragilityPct();
+            c.deadWeightPct = lobby_.DeadWeightPct();
+        }
         std::array<float, kPinnedPhysics> p = kUnpinnedPhysics;
         if (c.boneFragilityPct != 100)
             p[kPinnedBoneSnapping] = BoneSnappingRate(game::OwnPhysics()[kPinnedBoneSnapping], c.boneFragilityPct);
-        p[kPinnedDeadWeight] = WeightScale(c.deadWeightPct);
-        p[kPinnedWeaponWeight] = WeightScale(c.weaponWeightPct);
-        if (ChaosHost()) {                                // Chaos: the round's own draw, not the lobby's rows
-            const ChaosRound r = ChaosRoundOf(roleSeed_, roleRematch_);
-            p[kPinnedDeadWeight] = WeightScale(r.deadWeightPct);
-            p[kPinnedWeaponWeight] = WeightScale(r.weaponWeightPct);
-        }
-        p[kPinnedWeaponWeight] = kUnpinnedPhysics[kPinnedWeaponWeight];   // Half Sword 0.6.1.5 has no weapon mass fields (damage_pin.cpp)
+        p[kPinnedDeadWeight] = WeightScale(ChaosHost() ? ChaosRoundOf(roleSeed_, roleRematch_).deadWeightPct : c.deadWeightPct);
+        // Weapon weight stays unpinned. Half Sword 0.6.1.5 has no weapon mass fields (damage_pin.cpp).
         return p;
     }
     // Chaos runs on this host: its rounds draw the damage and the weights (ChaosRoundOf) and every fighter's role.
@@ -8067,6 +8276,9 @@ private:
         progression_ = progression; oneFight_ = progression;
         progressionPaidThisFight_ = false;   // the next fight's purse starts undecided (#620)
         abyssCame_ = 0; abyssTried_ = false; // the Abyss: no soul brought in yet
+        if (!progression || !BarrelTravelHere()) barrelTravel_.reset();
+        bossBarrel_.Clear();
+        emptyFightScans_ = missingFoeScans_ = 0;
         scale_ = ScaleState{};               // Scale fights: this fight's extra opponents not counted yet
         coopOutcome_ = CoopOutcome{};
         outLatch_.Clear();
@@ -8107,6 +8319,10 @@ private:
     bool ProgressionFightEnd() {
         if (progressionPaidThisFight_) return false;      // the rematch event can tick again before the travel
         progressionPaidThisFight_ = true;
+        if (barrelTravel_ && !OwnBarrelTravel()) {
+            HSM_LOG("progression: the Cellar errand changed before the claim, skipping its result");
+            return false;
+        }
         const bool hell = adapter_.CareerGameMode() == kHellGameMode;   // the Abyss: no purse, no round, no Tourney (session/hsm_career.h)
         const bool won = coopOutcome_.TakeWon();           // kept at the match's end: by this rematch event the match has cleared its winner
         const int combatMode = adapter_.CareerCombatMode();
@@ -8176,11 +8392,11 @@ private:
 
     // Client: the host's word on the Progression fight just over. This machine's own career takes it, once.
     void OnProgResult(const ProgResultMsg& m) {
-        if (!progResultOnce_.Take(m.fight)) return;
         if (!FighterLevel() || adapter_.FreeModeActive() || m.fight != travelSeq_) {
             HSM_LOG("progression: the host's result of fight #%u is not for this level (#%u %s); ignored", m.fight, travelSeq_, currentLevel_.c_str());
             return;
         }
+        if (!progResultOnce_.Take(steamMode() ? lobby_.id() : sessionGen_, m.fight)) return;
         if (adapter_.CareerGameMode() == kHellGameMode) LeaveHell();
         if (!cfg_.progressionFightEnd) {
             HSM_LOG("progression: fight #%u %s; progression_fight_end=0 here, so this career takes nothing from it", m.fight, m.won() ? "won" : "lost");
@@ -8287,9 +8503,9 @@ private:
         if (GatherOn() && !TogetherRun()) return;        // Crypts: a new gather is on its way; no match on this map until the battle (Together: the run is this map's match)
         if (serverTravelling_) return;                   // role=server: the next map is on its way; no new match on this one
         uint32_t now = NowMs();
-        bool wanted = HostMatchWanted(roster_.size(), steamMode() && (IsBotFormat(lobby_.config().format) || TogetherRun()), steamMode() && !adapter_.FreeModeActive());
-        if (IsServer()) wanted = roster_.size() >= (IsBotFormat(ServerFormat()) ? size_t(1) : size_t(cfg_.serverMinPlayers));
         if (match_.phase() == MatchPhase::Idle) {
+            bool wanted = HostMatchWanted(roster_.size(), steamMode() && (IsBotFormat(lobby_.config().format) || TogetherRun()), steamMode() && !adapter_.FreeModeActive());
+            if (IsServer()) wanted = roster_.size() >= (IsBotFormat(ServerFormat()) ? size_t(1) : size_t(cfg_.serverMinPlayers));
             // Start once every member's fighter is in (the director's ready/loadout timeouts bound the wait).
             bool allIn = true;
             std::string notLive;
@@ -8309,13 +8525,29 @@ private:
             if (!BuildsAllowStart()) return;
             StartMatch();
         }
-        if (DueAt(now, nextScan_)) { nextScan_ = now + kScanIntervalMs; ScanStockWillies(); }
+        bool barrelWon = false;
+        const bool scannedStock = DueAt(now, nextScan_);
+        if (scannedStock) {
+            nextScan_ = now + kScanIntervalMs;
+            std::vector<UObject*> actors;
+            auto fighters = adapter_.AllWillies(barrelTravel_ ? &actors : nullptr);
+            if (progression_ && barrelTravel_ && match_.phase() == MatchPhase::Live) {
+                bool found = false;
+                barrelWon = BarrelDown(actors, found);
+                if (!found && EmptyFightScan(emptyFightScans_, false) == EmptyFightStep::Explain)
+                    ServerSay("Could not find the errand barrel. To concede and return to the Tavern, everyone still standing must hold G.");
+            }
+            ScanStockWillies(fighters);
+            if (progression_ && !barrelTravel_ && match_.phase() == MatchPhase::Live) EmptyFightTick(now);
+        }
         DetectDeaths(now);
         GiveUpFallbackTick(now);
         match_.SetPlayers(int(roster_.members().size()));   // the host's own fighter is in it as slot 0
+        // A stall through the results can deliver ended and rematch together. Tick clears the winner on rematch.
+        const int winnerBeforeTick = match_.winner();
         Match::Events ev = match_.Tick(now);
         if (graveRun_ && TogetherRun()) ev.respawn.clear();   // Grave Robbers: a fallen player's run is over; nobody is revived
-        if (bench_.Any()) for (uint8_t e : BenchedToLeave(bench_, travelSeq_, match_)) match_.Leave(e, now);   // benched guests count as gone (a rematch forgets it)
+        if (bench_.Any()) for (uint8_t e : BenchedToLeave(bench_, travelSeq_, match_)) match_.Leave(e, now);   // benched guests count as gone
         if (ev.live || ev.ended || ev.rematch || ev.waveStarted || ev.waveCleared || ev.roundReset) infoDirty_ = true;
         if (ev.waveStarted) HSM_LOG("host: wave %d starts (%d bots)", match_.wave() + 1, match_.botsLeft());
         if (ev.waveCleared) HSM_LOG("host: wave cleared");
@@ -8334,8 +8566,9 @@ private:
         GroundClearTick(now);
         if (ev.rematch) HSM_LOG("host: rematch: the results are over, format %u starts again (%zu fighter(s))", unsigned(match_.config().format), roster_.members().size());   // #3549: the decision to rematch
         if (ev.ended) {
-            HSM_LOG("host: match over, winner key %d", match_.winner());
-            coopOutcome_.Ended(match_.winner());         // a Progression fight's end reads it at the rematch (session/hsm_career.h)
+            const int winner = ev.rematch ? winnerBeforeTick : match_.winner();
+            HSM_LOG("host: match over, winner key %d", winner);
+            coopOutcome_.Ended(winner);         // a Progression fight's end reads it at the rematch (session/hsm_career.h)
         }
         if (ev.ended && TogetherRun() && gather_.CollectNow(now)) {   // Together: every player is down; the run is over before its time
             HSM_LOG("crypts: every player is down in the shared Crypts; collecting the last kits (%d of %d in)", gather_.Kits(), gather_.Players());
@@ -8391,8 +8624,15 @@ private:
         }
         if (ev.roundReset && !ev.rematch) DrawCrossbows("round");
         for (uint8_t e : ev.bench) BenchEntity(e, "next pairing");   // Tournament, Pit Bridge Duels: out of the fight, their body goes
+        if (match_.phase() == MatchPhase::Results) {
+            ownRespawn_.Reset();
+            std::erase(respawnQueue_, HostEntity());
+        }
+        if (ev.roundReset) ownRespawn_.Reset();
         for (uint8_t e : ev.respawn)
-            if (!RespawnQueued(e)) respawnQueue_.push_back(e);
+            if (!RespawnQueued(e) && (e != HostEntity() || ownRespawn_.CanQueue(true, now))) respawnQueue_.push_back(e);
+        if (HostEntity() && ownRespawn_.CanQueue(false, now) && !RespawnQueued(HostEntity()))
+            respawnQueue_.push_back(HostEntity());
         if (ev.rematch) { LogPairing("rematch"); RespawnAll(); }
         if (!respawnQueue_.empty()) {
             if (!spawnPace_.Ready(now)) { if (!paceHeldAt_) paceHeldAt_ = now; }   // crash family J (spawn_gap_ms)
@@ -8406,26 +8646,44 @@ private:
             }
         }
         const bool abyss = CareerAbyss();
-        if (progression_ && !abyss && match_.phase() == MatchPhase::Live) ScaleFightsTick(now);
-        if (abyss) match_.SpawnFailed(ev.spawnBots);      // no waves here: given back, or the souls would use the wave up and "clear" it
+        if (progression_ && !barrelTravel_ && !abyss && match_.phase() == MatchPhase::Live) ScaleFightsTick(now);
+        if (progression_) match_.SpawnFailed(ev.spawnBots);   // stock fighters and souls never count toward a Survival wave
         if (abyss && match_.phase() == MatchPhase::Live) AbyssSoulsTick(now);
-        if (progression_ && (abyss || !bots_.empty()) && match_.phase() == MatchPhase::Live) {
+        if (barrelWon && match_.phase() == MatchPhase::Live && OwnBarrelTravel()) {
+            match_.SetResultsMs(CoopResultsMs(true, cfg_.progressionClaimG));
+            match_.Finish(kHumanTeam, now);
+            infoDirty_ = true;
+            HSM_LOG("host: Cellar boss barrel broken, the errand is won");
+        }
+        if (progression_ && !barrelTravel_ && (abyss || !bots_.empty()) && match_.phase() == MatchPhase::Live) {
             // Every opponent out, as the stock Enemy Count takes it: dead, given up or downed (Willie_BP Event Lose Match, build 26568321
             // :16134-16224: "Give Up" is set for every bot but a zombie, Skeletron or a sleeper, so a zombie yields only on the
             // AI controller's "My Give Up"; the Abyss's souls are zombies and are out by their death, Downed from Dying on),
             // and out for good (OutLatch). A hired mercenary need not fall. The fight then waits for G (CoopResultsMs).
             std::vector<CoopFighter> sides;
+            bool missing = false, standing = false;
             int dead = 0, yielded = 0;
             for (auto& [e, ref] : bots_) {
                 const bool alive = match_.Alive(e);
                 bool gaveUp = false, downed = false;
-                if (alive && adapter_.StillValid(ref.obj, ref.index)) { GetBool(ref.obj, "Give Up", gaveUp); GetBool(ref.obj, "Downed", downed); }
+                const bool present = alive && adapter_.StillValid(ref.obj, ref.index);
+                if (present) { GetBool(ref.obj, "Give Up", gaveUp); GetBool(ref.obj, "Downed", downed); }
                 const bool out = !alive || outLatch_.Note(e, gaveUp || downed);
                 const StockSide side = BotSide(e);
-                if (side != StockSide::Ally) { dead += !alive; yielded += alive && out; }
+                if (side != StockSide::Ally) {
+                    dead += !alive; yielded += alive && out;
+                    if (!out) { missing |= !present; standing |= present; }
+                }
                 sides.push_back({side, out});
             }
-            if (abyss ? AbyssWon(abyss_.SoulsLeft(), abyssCame_, bots_.empty() || CoopFoesDown(sides)) : CoopFoesDown(sides)) {
+            const bool awaitingFoes = scale_.extra > 0 && !scale_.done;
+            if (scannedStock && !abyss && adoptStock_ && !wavesEnabled_ && match_.config().format == Format::PlayersVsBots &&
+                MissingFoeNotice(missingFoeScans_, missing, standing || awaitingFoes)) {
+                HSM_LOG("host: career opponent missing without a confirmed defeat after %d scans", missingFoeScans_);
+                ServerSay("An opponent disappeared before defeat was confirmed. To concede and return to the Tavern, everyone still standing must hold G.");
+            }
+            if (abyss ? AbyssWon(abyss_.SoulsLeft(), abyssCame_, bots_.empty() || CoopFoesDown(sides)) :
+                        CoopFoesDown(sides, awaitingFoes) && !ScaleWinPending(now)) {
                 match_.SetResultsMs(CoopResultsMs(true, cfg_.progressionClaimG));
                 HSM_LOG("host: every opponent is out (%d dead, %d gave up or down): the fight is won%s", dead, yielded,
                         cfg_.progressionClaimG ? "; a player holds G to go on" : "");
@@ -9303,8 +9561,9 @@ private:
         if (!roster_.BySlot(slot)) return;
         std::erase(respawnQueue_, e);
         if (slot == 0) {
+            ownRespawn_.Reset();
             if (hostWillie_ && !adapter_.IsDead(hostWillie_)) adapter_.TriggerDeath(hostWillie_);   // the host's own view dies
-            standIns_.Forget(e); gore_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);
+            ForgetPoseStream(e); standIns_.Forget(e); gore_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);
             severs_.Forget(e); claims_.Forget(e); fx_.Forget(e); equip_.Forget(e);
             Despawn dp; dp.entity = e;
             net_->Broadcast(kChanReliable, Encode(dp), true);   // the clients' copies of the body go (their Despawn handler)
@@ -9313,7 +9572,8 @@ private:
         }
         if (leases_.Active(e)) WriteLease(e, kNoSlot, 0, 0, "bench");
         DespawnFighter(slot);
-        standIns_.Forget(e); gore_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);
+        lostSlots_.erase(slot);   // a failed respawn must not put a benched fighter back in the arena
+        ForgetPoseStream(e); standIns_.Forget(e); gore_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);
         severs_.Forget(e); claims_.Forget(e); fx_.Forget(e); equip_.Forget(e);
         Despawn dp; dp.entity = e;
         net_->Broadcast(kChanReliable, Encode(dp), true);
@@ -9376,13 +9636,27 @@ private:
         severs_.Forget(e);                           // a new body: its stuck blades, holds and severs start afresh
         claims_.Forget(e); fx_.Forget(e); equip_.Forget(e);
         if (leases_.Active(e)) WriteLease(e, kNoSlot, 0, 0, "respawn");   // a new body is its owner's: given back ahead of its Spawn
-        if (slot == 0) { w = RespawnLocalNow(o); hostWillie_ = w; }
+        if (slot == 0) {
+            ownRespawn_.Begin();
+            w = RespawnLocalNow(o);
+            if (!w) {
+                const bool retry = ownRespawn_.Failed(NowMs());
+                match_.PlayerSpawnFailed(e);
+                infoDirty_ = true;
+                HSM_LOG("host: own respawn attempt %d/%d failed, %s", ownRespawn_.attempts(), RespawnRetry::kMaxAttempts,
+                        retry ? "retrying in 1 s" : "waiting for the next round");
+                return;
+            }
+            hostWillie_ = w;
+            ownRespawn_.Reset();
+        }
         else {
             DespawnFighter(slot);
-            standIns_.Forget(e); gore_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e); lives_.erase(e);   // the new body's stream starts afresh
+            ForgetPoseStream(e); standIns_.Forget(e); gore_.Forget(e); grabs_.Forget(e); props_.ForgetEntity(e);   // the new body's stream starts afresh
             w = SpawnFighterNow(o); fighters_[slot].actor.Set(w);
             if (w && !HostPhysics()) standIns_.Attach(e, w);
         }
+        lives_.erase(e);   // the last owner's death fallback belongs to the previous body, including slot zero
         Spawn sp; sp.entity = e; sp.ownerSlot = slot; sp.kind = EntityKind::Fighter; sp.team = team; sp.blobId = o.blob ? id : 0; sp.life = lifeBook_.Bump(e);
         sp.x = float(at.x); sp.y = float(at.y); sp.z = float(at.z); sp.yaw = float(yaw);
         // rev 36: the Crossbows row's draw; Crossbow TDM: everybody, a late joiner too. rev 38: kSpawnZombie, every machine
@@ -9461,10 +9735,12 @@ private:
     }
 
     void RespawnAll() {
+        ownRespawn_.Reset();
         respawnQueue_.clear();
         DrawCrossbows(match_.phase() == MatchPhase::Countdown || match_.phase() == MatchPhase::Idle ? "match start" : "rematch");
         respawnBatch_ = true; batchPlaced_.clear();
         for (const RosterMember& m : roster_.members()) {
+            if (match_.Gone(m.entity)) continue;
             if (ProgressionOneLifeEliminated(m.entity)) BenchEntity(m.entity, "Progression One life");
             else if (IsQueueFormat(match_.config().format) && match_.Benched(m.entity)) BenchEntity(m.entity, "match start / rematch");
             else { RespawnEntity(m.entity); batchPlaced_.push_back(m.entity); }
@@ -9496,10 +9772,11 @@ private:
         bots_[e].Set(w);
         botSide_[e] = side;
         std::vector<uint8_t> bytes;
-        if (adapter_.ExportPassportOf(w, bytes)) StoreAndRelay(uint8_t(e - 1), std::move(bytes), 0);
+        const uint32_t id = adapter_.ExportPassportOf(w, bytes) ? StoreAndRelay(uint8_t(e - 1), std::move(bytes), 0) : 0;
+        if (!id) HSM_LOG("host: bot %u has no passport for this spawn", unsigned(e));
         FVector at = adapter_.ActorLocation(w);
         botWatch_.Arm(e, at.z, NowMs());
-        Spawn sp; sp.entity = e; sp.ownerSlot = 0xFF; sp.kind = EntityKind::Bot; sp.team = MatchTeamOf(side); sp.blobId = hostBlobs_.LatestFor(uint8_t(e - 1)); sp.life = lifeBook_.Bump(uint8_t(e));
+        Spawn sp; sp.entity = e; sp.ownerSlot = 0xFF; sp.kind = EntityKind::Bot; sp.team = MatchTeamOf(side); sp.blobId = id; sp.life = lifeBook_.Bump(uint8_t(e));
         sp.x = float(at.x); sp.y = float(at.y); sp.z = float(at.z); sp.yaw = float(adapter_.ActorYaw(w));
         if (adapter_.IsZombieBody(w)) sp.flags |= kSpawnZombie;   // rev 38: the Abyss's own zombies, as built
         director_.MarkSpawned(sp);
@@ -9557,28 +9834,62 @@ private:
         if (!detail.empty()) text += ". " + detail;
         ui::Notify(notices::Plain(kind, "SCALE FIGHTS", text, "scale-fights"));
     }
+    bool ReadScaleDraw(int64_t& won, int64_t& toWin, int64_t& amount) {
+        return adapter_.GetCareerInt("Rounds Won", won) && adapter_.GetCareerInt("Rounds to WIn", toWin) &&
+               adapter_.GetCareerInt("Combatants Amount", amount) && CoopDrawKnown(won, toWin, amount);
+    }
+    int ScaleFighters() {
+        int players = 0;
+        for (const RosterMember& m : roster_.members())
+            if (!match_.Gone(m.entity) && !ProgressionOneLifeEliminated(m.entity)) ++players;
+        return players;
+    }
+    bool CanHoldScaleWin() {
+        if (match_.config().scaleFightsOff || roster_.size() < 2 || !openedAsHost_ || !saveGuard_.Blocking() ||
+            !saveGuard_.CareerLoaded() || adapter_.FreeModeActive() || adapter_.CareerGameMode() != kArenaGameMode) return false;
+        const int foes = int(scale_.seenEntries.size()), mode = adapter_.CareerCombatMode();
+        return mode >= 0 && CoopFoesFor(true, mode, foes, ScaleFighters()) > foes;
+    }
+    // All foes can be out before the first scaling decision. Wait only for a funded draw,
+    // and never move that deadline when a body is replaced. The settled count still decides.
+    bool ScaleWinPending(uint32_t now) {
+        if (scale_.done || scale_.settled || scale_.seenEntries.empty() || now - scale_.changedAt >= kScaleSettleMs) return false;
+        if (scale_.holdWinUntil) return !DueAt(now, *scale_.holdWinUntil);
+        int64_t won = -1, toWin = -1, amount = -1;
+        if (!CanHoldScaleWin() || !ReadScaleDraw(won, toWin, amount)) return false;
+        const int64_t keep = CoopStockRequired(int(won), int(toWin), int(scale_.seenEntries.size()), int(amount));
+        if (adapter_.CareerArrayNum("Available Combatants") <= keep) return false;
+        scale_.holdWinUntil = scale_.changedAt + kScaleSettleMs;
+        return true;
+    }
     void ScaleFightsTick(uint32_t now) {
-        if (scale_.done || !IsHost() || adapter_.FreeModeActive()) return;
+        if (scale_.done || !IsHost()) return;
+        // Recheck a held win at settlement and before each request. Leave outstanding requests to their confirmation timeout.
+        if (scale_.holdWinUntil) {
+            const bool deciding = scale_.settled ? !scale_.pendingAt : now - scale_.changedAt >= kScaleSettleMs;
+            if (deciding && !CanHoldScaleWin()) { scale_.done = true; return; }
+        } else if (adapter_.FreeModeActive()) return;
         const std::vector<ScaleFoeEntry> foeEntries = FoeEntries();
         const int foes = int(foeEntries.size());
-        if (!scale_.steadySince) {                              // count the stock spawn by identity, not just count
+        if (!scale_.settled) {                              // count the stock spawn by identity, not just count
             if (foeEntries != scale_.seenEntries) {
-                scale_.seenEntries = foeEntries; scale_.pendingAt = now;
-                return;                                         // pendingAt: when the entries last moved
+                scale_.seenEntries = foeEntries; scale_.changedAt = now;
+                return;
             }
-            if (foes == 0 || now - scale_.pendingAt < kScaleSettleMs) return;
-            scale_.steadySince = now; scale_.pendingAt = 0;
-            const int players = int(roster_.size()), mode = adapter_.CareerCombatMode();
+            if (foes == 0 || now - scale_.changedAt < kScaleSettleMs) return;
+            scale_.settled = true;
+            const int players = ScaleFighters(), mode = adapter_.CareerCombatMode();
             const bool on = !match_.config().scaleFightsOff;
             const int want = CoopFoesFor(on, mode, foes, players);
-            int64_t won = -1, toWin = -1;
-            const bool rounds = adapter_.GetCareerInt("Rounds Won", won) && adapter_.GetCareerInt("Rounds to WIn", toWin);
-            const int left = adapter_.CareerArrayNum("Available Combatants");
-            const int roundsWon = rounds ? int(won) : -1, roundsToWin = rounds ? int(toWin) : -1;
+            int64_t won = -1, toWin = -1, amount = -1;
+            const bool known = ReadScaleDraw(won, toWin, amount);
+            const int left = known ? adapter_.CareerArrayNum("Available Combatants") : -1;
+            const int roundsWon = known ? int(won) : -1, roundsToWin = known ? int(toWin) : -1, scheduled = known ? int(amount) : 0;
             const int requested = want - foes;
-            const CoopExtrasStatus budget = CoopExtrasStatusOf(requested, left, roundsWon, roundsToWin, foes);
+            const CoopExtrasStatus budget = CoopExtrasStatusOf(requested, left, roundsWon, roundsToWin, foes, scheduled);
             scale_.stock = foes; scale_.players = players;
-            scale_.extra = CoopExtrasAffordable(requested, left, roundsWon, roundsToWin, foes);
+            scale_.keep = CoopStockRequired(roundsWon, roundsToWin, foes, scheduled);
+            scale_.extra = CoopExtrasAffordable(requested, left, roundsWon, roundsToWin, foes, scheduled);
             if (!on) {
                 HSM_LOG("host: Scale fights off: the stock %d foe(s) for %d player(s)", foes, players);
                 ScaleFightsNotice(NoticeKind::Info, foes, foes, players, "Scale fights is off.");
@@ -9596,12 +9907,12 @@ private:
                 ScaleFightsNotice(NoticeKind::Warn, foes, foes, players, "No career reserve remains for another opponent.");
                 scale_.done = true;
             } else if (budget == CoopExtrasStatus::ReservedForLaterRounds) {
-                HSM_LOG("host: Scale fights: the career reserve is kept for later rounds; wanted %d foe(s), stock %d; none added", want, foes);
-                ScaleFightsNotice(NoticeKind::Warn, foes, foes, players, "The remaining opponents are reserved for later rounds.");
+                HSM_LOG("host: Scale fights: the career reserve is kept for the stock draw; wanted %d foe(s), stock %d; none added", want, foes);
+                ScaleFightsNotice(NoticeKind::Warn, foes, foes, players, "The contest needs the remaining opponents.");
                 scale_.done = true;
             } else {
                 HSM_LOG("host: Scale fights: will try up to %d extra foe(s) on top of the stock %d for %d player(s) (combat mode %d; %d wanted, %d left to draw%s)",
-                        scale_.extra, foes, players, mode, requested, left, scale_.extra < requested ? ", the rest kept for the contest's later rounds" : "");
+                        scale_.extra, foes, players, mode, requested, left, scale_.extra < requested ? ", the rest kept for the stock draw" : "");
                 ScaleFightsNotice(NoticeKind::Info, foes, foes, players, "Looking for " + std::to_string(scale_.extra) + " more.");
             }
             return;
@@ -9611,7 +9922,7 @@ private:
             if (!added.empty()) {
                 const int room = std::max(scale_.extra - scale_.spawned, 0);
                 const int confirmed = std::min(int(added.size()), room);
-                scale_.spawned += confirmed; scale_.pendingAt = 0; scale_.pendingEntries.clear();
+                scale_.spawned += confirmed; scale_.pendingAt.reset(); scale_.pendingEntries.clear();
                 HSM_LOG("host: Scale fights: %d new foe entr%s confirmed for request %d of %d (%d foe(s) in the fight; first entity e%u)",
                         confirmed, confirmed == 1 ? "y" : "ies", scale_.spawned, scale_.extra, foes, unsigned(added.front().entity));
                 if (confirmed >= room || scale_.spawned >= scale_.extra) {
@@ -9621,14 +9932,14 @@ private:
                     ScaleFightsNotice(NoticeKind::Info, scale_.stock + scale_.spawned, foes, scale_.players,
                                       "Looking for " + std::to_string(scale_.extra - scale_.spawned) + " more.");
                 }
-            } else if (now - scale_.pendingAt > kScaleConfirmMs) {
+            } else if (now - *scale_.pendingAt > kScaleConfirmMs) {
                 const int left = adapter_.CareerArrayNum("Available Combatants");
                 const char* reason = left == 0 ? "the career reserve ran out" : left < 0 ? "the career reserve could not be read" : "the spawner produced no new opponent identity";
                 HSM_LOG("host: Scale fights: extra foe %d of %d was not confirmed: %s (%d foe(s) in the fight); no more this fight", scale_.spawned + 1, scale_.extra,
                         reason, foes);
                 ScaleFightsNotice(NoticeKind::Warn, scale_.stock + scale_.spawned, foes, scale_.players,
                                   "No new opponent arrived; scaling stopped.");
-                scale_.pendingEntries.clear(); scale_.done = true;
+                scale_.pendingAt.reset(); scale_.pendingEntries.clear(); scale_.done = true;
             }
             return;
         }
@@ -9658,6 +9969,12 @@ private:
             scale_.done = true;
             return;
         }
+        if (left <= scale_.keep) {
+            HSM_LOG("host: Scale fights: keeping the remaining %d opponent(s) for the stock draw", left);
+            ScaleFightsNotice(NoticeKind::Warn, scale_.stock + scale_.spawned, foes, scale_.players, "The contest needs the remaining opponents.");
+            scale_.done = true;
+            return;
+        }
         UObject* own = localFighter_ ? adapter_.PlayerWillie(0) : nullptr;
         const FVector away = own ? adapter_.ActorLocation(own) : coopStart_ ? coopStart_->at : FVector{};
         scale_.pendingEntries = foeEntries;
@@ -9673,11 +9990,71 @@ private:
         scale_.pendingAt = now;
     }
 
+    // Only the current Cellar script's own barrel can win. The regular stock scan already checked the actor classes.
+    bool BarrelDown(const std::vector<UObject*>& actors, bool& found) {
+        if (!OwnBarrelTravel() || !lastGameMode_ || ObjectAt(lastGameModeIndex_) != lastGameMode_ ||
+            adapter_.World() != lastGameMode_) return false;
+        UObject* level = OuterOf(lastGameMode_);
+        if (!level) return false;
+        UObject* script = nullptr;
+        for (UObject* o : actors) {
+            if (OuterOf(o) != level || !SameNameAscii(ObjectName(reinterpret_cast<UObject*>(ClassOf(o))), game::Adapter::kCellarScriptClass) ||
+                game::Adapter::BeingDestroyed(o)) continue;
+            if (script) return false;
+            script = o;
+        }
+        if (!script) return false;
+        FProperty* ref = FindProperty(ClassOf(script), "Boss Barrel");
+        if (!ref || PropertyType(ref) != "ObjectProperty" || PropertySize(ref) != int32_t(sizeof(UObject*))) return false;
+        UObject** boss = Field<UObject*>(script, "Boss Barrel");
+        if (!boss || !*boss || std::find(actors.begin(), actors.end(), *boss) == actors.end()) return false;
+        UObject* b = *boss;
+        if (OuterOf(b) != level || !SameNameAscii(ObjectName(reinterpret_cast<UObject*>(ClassOf(b))), game::Adapter::kCellarBarrelClass) ||
+            game::Adapter::BeingDestroyed(b)) return false;
+        if (bossBarrel_.obj && bossBarrel_.obj != b && ObjectAt(bossBarrel_.index) == bossBarrel_.obj &&
+            !IsGarbage(bossBarrel_.obj) && !game::Adapter::BeingDestroyed(bossBarrel_.obj)) return false;
+        bossBarrel_.Set(b);
+        FProperty* hp = FindProperty(ClassOf(b), "Health");
+        if (!hp || PropertyType(hp) != "DoubleProperty" || PropertySize(hp) != int32_t(sizeof(double))) return false;
+        const double* health = Field<double>(b, "Health");
+        found = health && std::isfinite(*health);
+        return found && *health <= 0;
+    }
+
+    void EmptyFightTick(uint32_t now) {
+        if (emptyFightScans_ >= kEmptyFightEnd || !adoptStock_ || wavesEnabled_ || match_.config().format != Format::PlayersVsBots) return;
+        const bool sawFoe = std::any_of(bots_.begin(), bots_.end(), [&](const auto& bot) {
+            return BotSide(bot.first) != StockSide::Ally && adapter_.StillValid(bot.second.obj, bot.second.index);
+        });
+        const EmptyFightStep step = EmptyFightScan(emptyFightScans_, sawFoe);
+        if (step == EmptyFightStep::Wait) return;
+        const MapInfo* map = FindMap(currentLevel_);
+        if (!map || !map->arena || !map->pick || adapter_.FreeModeActive() || adapter_.CareerGameMode() != kArenaGameMode) return;
+        const int mode = adapter_.CareerCombatMode();
+        if (mode < 0 || mode == kRetributionCombatMode || mode == kTourneyCombatMode) return;
+        if (step == EmptyFightStep::Explain) {
+            ServerSay("No opponent appeared. To concede and return to the Tavern, everyone still standing must hold G.");
+            return;
+        }
+        // A promoted guest can keep the arena, but its local career has a different opponent list.
+        if (!openedAsHost_ || !saveGuard_.Blocking() || !saveGuard_.CareerLoaded()) return;
+        if (!bots_.empty() || !FreeBotEntity() || !spawnPace_.Ready(now)) return;
+        UObject* own = localFighter_ ? adapter_.PlayerWillie(0) : nullptr;
+        if (!own || adapter_.IsDead(own)) return;
+        int64_t amount = -1, won = -1, toWin = -1;
+        if (!adapter_.GetCareerInt("Combatants Amount", amount) || !adapter_.GetCareerInt("Rounds Won", won) ||
+            !adapter_.GetCareerInt("Rounds to WIn", toWin) ||
+            !RetryEmptyDuel(mode, amount, won, toWin, adapter_.CareerArrayNum("Spawned Combatants"), adapter_.CareerArrayNum("Available Combatants"))) return;
+        const bool asked = adapter_.SpawnCareerFoe(adapter_.ActorLocation(own));
+        if (asked) spawnPace_.Note(now);
+        HSM_LOG("host: empty Progression Duel: one stock spawn retry %s", asked ? "requested" : "unavailable");
+    }
+
     // Stock NPCs: adopted as synced bots in players-vs-bots / Progression, removed otherwise.
-    void ScanStockWillies() {
+    void ScanStockWillies(const std::vector<UObject*>& fighters) {
         int purged = 0, seen = 0, adopted = 0;
         const bool cryptEnemies = CryptEnemiesHere();
-        for (UObject* w : adapter_.AllWillies()) {
+        for (UObject* w : fighters) {
             if (EntityOf(w)) continue;
             ++seen;
             if (cryptEnemies) { ScanCryptEnemy(w, adopted); continue; }
@@ -9773,19 +10150,27 @@ private:
     // Host: the stock Event Lose Match ran on a wave bot (the Pit's pit and the other lose volumes; #3370). The stock
     // event only sets Give Up (a zombie gets no flag the mod reads), so BotWatchdogTick's OutBelow rule takes it from
     // here. The height logged says how deep the volume is, for the rule's 3 m.
-    void NoteBotLoseMatch(UObject* w) {
+    void NoteBotLoseMatch(UObject* w, bool atEnemyCount = false) {
         if (!IsHost()) return;
         uint8_t e = 0;
-        for (auto& [b, ref] : bots_) if (ref.obj == w) { e = b; break; }
+        for (auto& [b, ref] : bots_)
+            if (ref.obj == w && adapter_.StillValid(w, ref.index)) { e = b; break; }
         if (!e) return;
-        botWatch_.NoteLoseMatch(e);
-        if (botLoseLogged_ >= 20) return;
+        if (!atEnemyCount) botWatch_.NoteLoseMatch(e);
+        bool downed = false;
+        GetBool(w, "Downed", downed);
+        // Death can set DED and enter Lose Match before the next census. The event alone proves nothing.
+        if (progression_ && !barrelTravel_ && match_.phase() == MatchPhase::Live && match_.Alive(e) && !outLatch_.Out(e)) {
+            bool yielded = false;
+            GetBool(w, "Give Up", yielded);
+            if (outLatch_.Note(e, downed || yielded || adapter_.IsDead(w)))
+                HSM_LOG("host: recorded bot %u out before the next career census at %s", unsigned(e), atEnemyCount ? "Call Minus Enemy" : "Event Lose Match");
+        }
+        if (atEnemyCount || botLoseLogged_ >= 20) return;
         ++botLoseLogged_;
         FVector p;
         if (!adapter_.BoneLocation(w, "pelvis", p)) p = adapter_.ActorLocation(w);
         double spawnZ = 0;
-        bool downed = false;
-        GetBool(w, "Downed", downed);
         if (botWatch_.SpawnZ(e, spawnZ)) HSM_LOG("host: bot %u ran Event Lose Match at %.0f cm from its spawn height (downed %d)", unsigned(e), p.z - spawnZ, int(downed));
         else HSM_LOG("host: bot %u ran Event Lose Match at z %.0f (downed %d)", unsigned(e), p.z, int(downed));
     }
@@ -9848,7 +10233,8 @@ private:
         if (it == bots_.end()) return;
         if (CryptEnemiesHere()) {   // out of the director's list first, or its cap of living enemies would stay full
             const int out = game::cryptscoop::ForgetEnemy(it->second.obj);
-            HSM_LOG("crypt coop: enemy %s (bot e%u) removed (%d director list entr%s dropped)", ObjectName(it->second.obj).c_str(), unsigned(e), out, out == 1 ? "y" : "ies");
+            const std::string name = adapter_.StillValid(it->second.obj, it->second.index) ? ObjectName(it->second.obj) : "<gone>";
+            HSM_LOG("crypt coop: enemy %s (bot e%u) removed (%d director list entr%s dropped)", name.c_str(), unsigned(e), out, out == 1 ? "y" : "ies");
         }
         adapter_.DestroyFighter(it->second.obj, it->second.index);   // its armour and weapons too (DestroyActor left them)
         looted_.erase(e);
@@ -10195,6 +10581,7 @@ private:
         if (ruleOff) for (const FighterEntry& f : info_.fighters) if (f.entity == me) myTeam = f.team;
         tagSight_.Begin(now);
         FVector eye; int eyeKnown = -1;   // the camera, asked for once a frame and only when a trace is due
+        std::vector<UObject*> ownGear;   // both traces in this pass can ignore the same local body and equipment
         for (const FighterEntry& f : info_.fighters) {
             if (f.entity == me || !f.alive || f.name.empty() || out.size() >= kMaxWillies) continue;
             if (NameTagHidden(Format(info_.format), f.role)) continue;   // Hide and Seek: a hider's tag would give its place away
@@ -10208,8 +10595,15 @@ private:
                 bool clear = true;
                 if (eyeKnown) {
                     std::vector<UObject*> skip = adapter_.CarriedActors(actor);
+                    if (ownGear.empty()) {
+                        if (UObject* own = adapter_.PlayerWillie(0)) {
+                            ownGear = adapter_.CarriedActors(own);
+                            ownGear.push_back(own);
+                        }
+                    }
+                    skip.reserve(skip.size() + 1 + ownGear.size());
                     skip.push_back(actor);
-                    if (UObject* own = adapter_.PlayerWillie(0)) { for (UObject* c : adapter_.CarriedActors(own)) skip.push_back(c); skip.push_back(own); }
+                    skip.insert(skip.end(), ownGear.begin(), ownGear.end());
                     clear = adapter_.LineClear(eye, {head.x, head.y, head.z + 10.0}, skip);
                 }
                 tagSight_.Report(f.entity, clear);
@@ -10265,16 +10659,19 @@ private:
         return s.gate.ok();
     }
     void VoiceVitals(const VitalsMsg& v) {
-        if (v.entity == 0 || v.entity >= voice::kMaxSpeakers) return;
-        VoiceState& s = voiceState_[v.entity];
-        s.vitalsAt = std::max(NowMs(), 1u);
-        s.dead = (v.flags & 1) != 0;
-        if (s.dead) {
+        if (v.entity == 0 || v.entity > kMaxWillies) return;
+        const bool dead = (v.flags & 1) != 0;
+        if (dead) {
             // Vitals are authoritative for an owner-sync replica; the stand-in may not have copied DED yet, so pass the
             // confirmed network edge explicitly. The adapter filters this to the two stock looping breath/gurgle cues.
             UObject* const actor = IsHost() ? EntityActor(v.entity) : ClientActor(v.entity);
             if (actor) adapter_.SilenceDeathAudio(actor, true);
         }
+        // The last fighter slot and bots have stock voice audio too. Only chat indexes the speaker array.
+        if (v.entity >= voice::kMaxSpeakers) return;
+        VoiceState& s = voiceState_[v.entity];
+        s.vitalsAt = std::max(NowMs(), 1u);
+        s.dead = dead;
         const bool was = s.gate.ok();
         s.gate.Update(v.consciousness, (v.flags & 5) != 0, cfg_.voiceCutoff);   // dead or knocked out: cut off
         if (s.gate.ok() != was && voiceCutLogs_ < 200) {
@@ -10568,7 +10965,7 @@ private:
         w.fighting = info_.phase != uint8_t(MatchPhase::Idle) && info_.phase != uint8_t(MatchPhase::Results);
         w.alive = own && !adapter_.IsDead(own) && !spectating_ && !ownDeadPending_;
         w.allowed = true;                                // the free camera is always on (0.9.0); an older host's MatchInfo.freeCam 0 is ignored
-        w.busy = ui::Typing() || ui::MenuTyping() || ui::PanelOpen() || modPanel_ || settingsVisit_ || adapter_.PauseMenuOpen();
+        w.busy = ui::Typing() || ui::MenuTyping() || ui::PanelOpen() || modPanel_ || adapter_.SettingsVisit().Active() || adapter_.PauseMenuOpen();
         w.ready = adapter_.SetPhotoUnpaused(own, stockFlowGuard_);
         const game::Adapter::PhotoState s = adapter_.PhotoMode(own);
         const bool was = photoOn_.load();
@@ -10612,6 +11009,8 @@ private:
         }
         game::fetchlink::SetPhotoMode(w.open);
         if (!w.open) return;
+        // Photo mode can disable input before the guard axes or the free camera's look axes send their zeros.
+        if (!was || (s.freeCam && !photoFreeWas_)) capture_.ReleaseControls(!s.freeCam);
         if (s.freeCam != photoFreeWas_) {
             photoFreeWas_ = s.freeCam;
             HSM_LOG("photo: its free camera %s", s.freeCam ? "flies (my fighter's look axes are held too)" : "ended");
@@ -10800,13 +11199,12 @@ private:
         const bool retry = ownRespawn_.Active();       // a later attempt: the first one did the one-time work
         ownRespawn_.Begin();
         const std::vector<uint8_t>* assigned = sp.blobId ? clientBlobs_.Get(sp.blobId) : nullptr;   // e.g. generated gear
-        bool generated = info_.gear != uint8_t(Gear::Own) && info_.gear != uint8_t(Gear::Fists);   // own gear (and Brawl and Tag, stripped at the spawn): the Spawn names this client's upload, never relayed back
+        const bool generated = HostDealsLoadout(Gear(info_.gear));
         if (generated && sp.blobId && !assigned)
             HSM_LOG("client: own Spawn names loadout %08x, which has not arrived; respawning in the uploaded loadout", sp.blobId);
         if (!retry && generated && assigned && ownBlob_ && sp.blobId != ownBlob_ && info_.gear != uint8_t(Gear::HostKit) && info_.gear != uint8_t(Gear::Crypts)) NewGearNotice(info_.tier);   // the host's loadout is no roll
         ownBlob_ = sp.blobId;
-        // Own gear: my upload, even when the Spawn still names a blob I have (a generated one from the last match, #62).
-        game::Adapter::SpawnOptions o; o.blob = generated && assigned ? assigned : !lastUpload_.empty() ? &lastUpload_ : assigned;
+        game::Adapter::SpawnOptions o; o.blob = ClientSpawnLoadout(Gear(info_.gear), lastUpload_, assigned);
         o.at = {sp.x, sp.y, sp.z}; o.yawDeg = sp.yaw; o.teamInt = 1;
         if (sp.flags & kSpawnZombie) { o.fighterClass = FighterClassFor(false, false, true); HSM_LOG("client: my new body is a zombie (infected)"); }
         ApplyRole(o, world_.myEntity());
@@ -10945,10 +11343,17 @@ private:
             const MapInfo* map = level.empty() ? nullptr : FindMap(level);
             const bool replica = migrateReplica_;
             migrateReplica_ = false;
-            if (map && lobby_.members().size() <= 1 && !replica) HSM_LOG("session: host migration: no other member; staying on %s", level.c_str());
+            if (travelSeq_) return;   // the new host already opened a level during the delay
+            if (ReturnToCareerHub(map && map != FindMap(kHubLevel), lobby_.Progression(), adapter_.FreeModeActive())) {
+                migrateBoard_ = ScoreCarry{}; migrateObjects_.clear(); progressionEliminations_.Clear();
+                HSM_LOG("session: host migration: returning to the Tavern without claiming the previous host's fight");
+                HostTravel(kHubLevel);
+            } else if (map && lobby_.members().size() <= 1 && !replica) HSM_LOG("session: host migration: no other member; staying on %s", level.c_str());
             else if (map && FindMap(kHubLevel) == map) StartProgression();
             else if (map) StartOnMap(map->path);
             else if (!level.empty()) HSM_LOG("session: host migration: %s is not a catalog map; staying here", level.c_str());
+            if (net_ && !travelSeq_ && InFightLevel() && !SoloHere())
+                for (const auto& entry : peers_) SendRunningLevel(entry.first);
         }
     }
 
@@ -11141,7 +11546,7 @@ private:
         SendInputs(dt);   // warm for hand-off when enabled; otherwise only host physics or an active lease needs input
         Timed(kPumpHandOff, [&] { HandOffTick(now); });
         std::vector<std::pair<uint8_t, UObject*>> owned;
-        if (me && mine && snappedOwn_ && !ownLeased_) owned.push_back({mine, me});
+        if (me && mine && snappedOwn_ && !ownLeased_ && !MyFighterHanded()) owned.push_back({mine, me});
         Timed(kPumpDrive, [&] {
             for (uint8_t e = 1; e <= kMaxFighters; ++e)   // a hand-off: another's fighter, held here from its player's input
                 if (UObject* w = taken_[e] && HeldHere(e) ? ClientActor(e) : nullptr) { DriveFighter(heldInput_[e], w, dt); owned.push_back({e, w}); ++heldDrives_[e]; }
@@ -11163,7 +11568,7 @@ private:
         boxes_.Tick(now, StandInActors(), owned);
         Timed(kPumpProps, [&] { props_.Tick(now, owned); });
         Timed(kPumpEquip, [&] { equip_.Tick(now, owned); });
-        fx_.Tick();
+        fx_.Tick(claims_.BoltProbe());
     }
 
     // Once per life: my fighter died here, natively; the host referees the match and credits the last blow I took.
@@ -11199,8 +11604,8 @@ private:
         }
         if (bodyWork_) return;                         // one body change per frame: it is made next frame
         for (const Spawn& sp : world_.PendingPuppets(have, now, uint32_t(cfg_.standInBlobWaitMs))) {
-            if (spawnRetry_.Waiting(sp.entity) && !recreate_.Allow(sp.entity, game::SteadyNowMs())) continue;
             if (!spawnPace_.Ready(now)) { if (!paceHeldAt_) paceHeldAt_ = now; return; }   // crash family J (spawn_gap_ms)
+            if (spawnRetry_.Waiting(sp.entity) && !recreate_.Allow(sp.entity, game::SteadyNowMs())) continue;
             game::Adapter::SpawnOptions o;
             o.blob = sp.blobId ? clientBlobs_.AtLeast(sp.blobId) : nullptr;
             const bool stand = sp.blobId && !o.blob;   // #4496 (standin_blob_wait_ms): its loadout never came
@@ -11258,8 +11663,8 @@ private:
     // A passport to the host as LoadoutChange chunks (a CHANGE LOADOUT, or a Crypts kit): the chunks sent, 0 when it is too large.
     size_t SendLoadoutChange(const std::vector<uint8_t>& bytes) {
         if (++uploadId_ == 0) uploadId_ = 1;
-        const std::vector<BlobChunk> chunks = SplitBlob(uploadId_, bytes);
-        for (const BlobChunk& c : chunks) { LoadoutChangeMsg m; m.chunk = c; net_->Send(hostPeer_, kChanReliable, Encode(m), true); }
+        auto chunks = SplitBlob(uploadId_, bytes);
+        for (BlobChunk& c : chunks) net_->Send(hostPeer_, kChanReliable, Encode(LoadoutChangeMsg{std::move(c)}), true);
         return chunks.size();
     }
 
@@ -11323,16 +11728,12 @@ private:
     // Steam client has is a mesh peer the host's PeerMap named.
     bool FromHost(const NetEvent& ev) const { return !steamNet_ || ev.steamId == hostSteam_; }
 
-    // Pose and Vitals go direct only with the mesh on; with per-player pings alone the peers are only pinged.
-    void RefreshMeshSend() { meshSend_ = meshOn_ ? meshPeers_.Peers() : std::vector<uint32_t>{}; }
-
     // The host's roster of mesh peers: allow the new ones (both ends allow each other, so SteamTransport admits them),
     // close the ones that went, and report what is heard again.
     void ApplyPeerMap(const PeerMapMsg& m) {
-        const MeshPeers::Change c = meshPeers_.Apply(m, mySlot_, steam::MySteamId(), hostSteam_);
+        const MeshPeers::Change c = meshPeers_.Apply(m, mySlot_, steam::MySteamId(), hostSteam_, &meshHearing_);
         for (uint64_t id : c.drop) steamNet_->DropPeer(id);
         for (uint64_t id : c.want) meshPeers_.Bind(id, steamNet_->AllowPeer(id));
-        RefreshMeshSend();
         meshHearing_.Invalidate();
         HSM_LOG("client: mesh: %zu direct peers (%zu new, %zu gone)", meshPeers_.Named(), c.want.size(), c.drop.size());
     }
@@ -11344,24 +11745,24 @@ private:
     void MeshEvent(const NetEvent& ev) {
         if (ev.kind == NetEvent::Connected) return;
         if (ev.kind == NetEvent::Disconnected) {
-            if (const uint8_t s = meshPeers_.SlotOfPeer(ev.peer); s < kMaxFighters) { pings_.Forget(s); detour_.Forget(s); }
+            if (const uint8_t s = meshPeers_.SlotOfPeer(ev.peer); s < kMaxFighters) { meshHearing_.Forget(s); pings_.Forget(s); detour_.Forget(s); }
             poseLink_.ForgetPeer(ev.peer);
-            meshPeers_.ForgetPeer(ev.peer); RefreshMeshSend(); return;
+            meshPeers_.ForgetPeer(ev.peer); return;
         }
         const uint8_t* d = ev.data.data(); size_t n = ev.data.size();
         const uint8_t slot = meshPeers_.SlotOfPeer(ev.peer);
         MsgType t;
         if (slot >= kMaxFighters || !PeekType(d, n, t)) { ++meshDropped_; return; }
-        if (t == MsgType::Batch) { BatchMsg b; if (Decode(d, n, b)) for (auto& it : b.items) { NetEvent e = ev; e.data = std::move(it); MeshEvent(e); } else ++meshDropped_; return; }   // rev 57
+        if (t == MsgType::Batch) { if (!DispatchBatch(ev, [this](const NetEvent& item) { MeshEvent(item); })) ++meshDropped_; return; }
         CountFrameMsg(t);
         if (t == MsgType::Ping || t == MsgType::Pong) { if (peerPingOn_) MeshPing(ev.peer, slot, d, n); else ++meshDropped_; return; }
-        if (t == MsgType::PoseAck) { PoseAckMsg a; if (meshOn_ && Decode(d, n, a)) poseLink_.OnAck(ev.peer, a, game::SteadyNowMs()); else ++meshDropped_; return; }   // rev 58: what it holds of my fighter
+        if (t == MsgType::PoseAck) { PoseAckMsg a; if (meshOn_ && Decode(d, n, a)) OnPoseAck(ev.peer, a); else ++meshDropped_; return; }   // rev 58: what it holds of my fighter
         if (!meshOn_ || (t != MsgType::Pose && t != MsgType::Vitals && t != MsgType::InputBatch && t != MsgType::Forward && !MeshDirectType(t))) { ++meshDropped_; return; }
         if (!meshBudget_[slot].Allow(t, NowMs())) { BudgetDropped(meshBudget_[slot], t, "client: mesh", slot); return; }
         if (t == MsgType::Forward) { DetourEvent(ev, slot); return; }
         if (MeshDirectType(t)) {
             if (!ApplyEventMsg(t, d, n, slot, ArrivalMs(ev))) { ++meshDropped_; return; }
-            meshHearing_.Note(slot, NowMs());
+            // Only Pose or Vitals confirms that the direct stream can replace the host relay.
             ++meshRx_;
             return;
         }
@@ -11373,16 +11774,15 @@ private:
     bool MeshStreamIn(MsgType t, const uint8_t* d, size_t n, uint8_t fromSlot, double arrivalMs, uint32_t peer) {
         if (t == MsgType::Pose) {
             PoseMsg m; sync::PoseFrame frame;
-            if (!DecodePoseEnvelope(d, n, m) || !MayStream(fromSlot, m.entity, leases_.holders())) return false;
+            VitalsMsg v;
             std::vector<uint8_t>& key = poseKeyMsg_;
-            const PoseDeltaLink::In in = poseLink_.Receive(peer, d, n, game::SteadyNowMs(), key);   // rev 58
-            // Decoded before the gate, as before rev 58: a gated frame still keeps its baseline and the identity cache current.
+            const auto in = poseLink_.ReceiveIf(peer, d, n, game::SteadyNowMs(), key, m, v, [&](const PoseMsg& pose) {
+                return MayStream(fromSlot, pose.entity, leases_.holders()) && MayCacheClientPose(d, pose, frame, false);
+            });
             if ((in != PoseDeltaLink::In::Key && in != PoseDeltaLink::In::Delta) || !DecodePoseBody(key.data(), m, frame, &poseIds_) ||
                 !ClientStreamGate(m.entity, m.epoch)) return false;
             standIns_.OnPose(m, frame, arrivalMs);
-            VitalsMsg v;   // rev 56: the Vitals riding in the pose
-            if (PoseVitals(key.data(), key.size(), v)) {
-                standIns_.OnVitals(v);
+            if (v.entity && standIns_.OnPoseVitals(m, frame.tsMs, v)) {
                 gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
                 severs_.OnVitals(v, game::SteadyNowMs());
                 VoiceVitals(v);
@@ -11586,6 +11986,7 @@ private:
         const bool direct = fromSlot != kHostSlot;
         const uint8_t me = ClientOwnEntity();   // host physics: none, every fighter here is the host's
         const double now = game::SteadyNowMs();
+        auto mine = [&](uint8_t victim) { return ClientOwnsVictim(me, victim, leases_.holders()); };
         auto sender = [&](uint8_t actor, uint8_t victim, bool strip) {
             if (!direct) return true;
             MeshMsgFacts f; f.actor = actor; f.victim = victim; f.stripRequest = strip;
@@ -11601,35 +12002,36 @@ private:
             case MsgType::HitClaim: {
                 HitClaimMsg m;
                 if (!Decode(d, n, m) || !sender(m.claim.attacker, m.claim.victim, false) || !blowOk(m.claim.attacker, m.claim.victim)) return false;
-                if (m.claim.victim == me && !StaleLife(m.claim.victim, m.claim.victimLife) && first(MeshStream::HitClaim, m.claim.attacker, m.claim.claimId))
+                if (mine(m.claim.victim) && !StaleLife(m.claim.victim, m.claim.victimLife) && first(MeshStream::HitClaim, m.claim.attacker, m.claim.claimId))
                     claims_.Replay(m.claim, now, arrivalMs);
                 return true;
             }
             case MsgType::HitFx: {
                 HitFxMsg m;
                 if (!Decode(d, n, m) || !sender(m.claim.attacker, m.claim.victim, false) || !blowOk(m.claim.attacker, m.claim.victim)) return false;
-                if (first(MeshStream::HitFx, m.claim.attacker, m.claim.claimId)) claims_.Effect(m.claim);
+                if (!StaleLife(m.claim.victim, m.claim.victimLife) && first(MeshStream::HitFx, m.claim.attacker, m.claim.claimId)) claims_.Effect(m.claim);
                 return true;
             }
             case MsgType::SeverClaim: {
                 combat::SeverClaimMsg m;
                 if (!Decode(d, n, m) || !sender(m.claim.attacker, m.claim.victim, false) || !blowOk(m.claim.attacker, m.claim.victim)) return false;
-                if (m.claim.victim == me && StaleLife(m.claim.victim, m.claim.victimLife)) return true;
+                const bool replay = mine(m.claim.victim);
+                if (replay && StaleLife(m.claim.victim, m.claim.victimLife)) return true;
                 if (!first(MeshStream::SeverClaim, m.claim.attacker, m.claim.claimId)) return true;
-                if (m.claim.victim == me) severs_.Replay(m.claim, now, arrivalMs);
+                if (replay) severs_.Replay(m.claim, now, arrivalMs);
                 else severs_.Remember(m.claim, now);
                 return true;
             }
             case MsgType::SeverNotice: {
                 combat::SeverNoticeMsg m;
                 if (!Decode(d, n, m) || !sender(m.claim.victim, 0, false)) return false;
-                if (m.claim.victim != me && first(MeshStream::SeverNotice, m.claim.victim, m.claim.claimId)) severs_.Remember(m.claim, now);
+                if (!mine(m.claim.victim) && first(MeshStream::SeverNotice, m.claim.victim, m.claim.claimId)) severs_.Remember(m.claim, now);
                 return true;
             }
             case MsgType::StuckBlade: {
                 combat::StuckBladeMsg m;
                 if (!Decode(d, n, m) || !sender(m.attacker, m.victim, false) || (m.stuck && !blowOk(m.attacker, m.victim))) return false;
-                if (m.victim == me && first(m.stuck ? MeshStream::StuckAttach : MeshStream::StuckRelease, m.attacker, m.seq)) severs_.OnStuck(m, now);
+                if (mine(m.victim) && first(m.stuck ? MeshStream::StuckAttach : MeshStream::StuckRelease, m.attacker, m.seq)) severs_.OnStuck(m, now);
                 return true;
             }
             case MsgType::GrabState: {
@@ -11643,7 +12045,11 @@ private:
                 if (!Decode(d, n, m)) return false;
                 const bool strip = combat::IsStripRequest(m);
                 if (!sender(m.entity, 0, strip)) return false;
-                if ((m.entity != me) != strip && (strip || first(MeshStream::PaintFx, m.entity, m.seq)) && fx_.Accept(m)) fx_.Apply(m);
+                if (strip) {
+                    // During takeover the lease can arrive before the fighter is ready for a paint check.
+                    if (!mine(m.entity) || !OwnedActorOf(m.entity)) return true;
+                } else if (m.entity == me || !first(MeshStream::PaintFx, m.entity, m.seq)) return true;
+                if (fx_.Accept(m)) fx_.Apply(m);
                 return true;
             }
             case MsgType::Equip: {
@@ -11673,7 +12079,7 @@ private:
     void ClientReceive(const NetEvent& ev) {
         const uint8_t* d = ev.data.data(); size_t n = ev.data.size();
         MsgType t; PeekType(d, n, t);
-        if (t == MsgType::Batch) { BatchMsg b; if (Decode(d, n, b)) for (auto& it : b.items) { NetEvent e = ev; e.data = std::move(it); ClientReceive(e); } return; }   // rev 57: each item as if it came alone
+        if (t == MsgType::Batch) { DispatchBatch(ev, [this](const NetEvent& item) { ClientReceive(item); }); return; }
         CountFrameMsg(t);
         if (!hostBudget_.Allow(t, NowMs())) { BudgetDropped(hostBudget_, t, "client", kHostSlot); return; }   // M3: a hostile host's flood
         switch (t) {
@@ -11693,7 +12099,6 @@ private:
                 meshOn_ = cfg_.mesh && steamNet_ && (w.flags & kWelcomeMesh);
                 peerPingOn_ = cfg_.peerPing && steamNet_ && (w.flags & kWelcomePeerPing);
                 if (!meshOn_ && !peerPingOn_ && meshPeers_.Named()) ApplyPeerMap(PeerMapMsg{});   // the host stopped offering it
-                RefreshMeshSend();
                 if (meshOn_ || peerPingOn_) HSM_LOG("client: mesh %s, per-player pings %s", meshOn_ ? "on" : "off", peerPingOn_ ? "on" : "off");
                 meshHearing_.Invalidate();                                              // a new host-side mask table: report again
                 UploadLoadout();
@@ -11762,6 +12167,11 @@ private:
                 ClearDroppedWeapons(m.mask, "/clear");
                 break;
             }
+            case MsgType::Ready: {
+                Ready r;
+                if (welcomed_ && Decode(d, n, r) && r.travelSeq == travelSeq_ && r.level.empty()) streams_.NewObserver();
+                break;
+            }
             case MsgType::Spawn: {
                 Spawn sp; Decode(d, n, sp);
                 if (sp.entity <= kMaxWillies) clientLife_[sp.entity] = sp.life;
@@ -11774,12 +12184,14 @@ private:
             }
             case MsgType::Despawn: {
                 Despawn dp; Decode(d, n, dp);
+                ForgetPoseStream(dp.entity);
                 if (dp.entity != ClientOwnEntity()) {
                     standIns_.Forget(dp.entity); severs_.Forget(dp.entity); gore_.Forget(dp.entity); claims_.Forget(dp.entity); fx_.Forget(dp.entity); equip_.Forget(dp.entity);
                     grabs_.Forget(dp.entity); props_.ForgetEntity(dp.entity);
                 }
                 deflectSeen_.Reset(dp.entity);   // a rejoined machine numbers its knocks from 1 again
                 meshDedupe_.Forget(dp.entity);             // a rejoined machine numbers its claims and fx from 1 again
+                spawnRetry_.Done(dp.entity);   // the next body gets its own attempts even if this one never spawned
                 if (world_.OnDespawn(dp.entity)) DestroyPuppet(dp.entity);
                 if (dp.entity == world_.myEntity()) ownDeadPending_ = true;   // a respawn follows
                 break;
@@ -11844,14 +12256,15 @@ private:
             case MsgType::Pose: {
                 PoseMsg m; sync::PoseFrame frame;
                 std::vector<uint8_t>& key = poseKeyMsg_;
-                if (DecodePoseEnvelope(d, n, m) &&
-                    [&] { const PoseDeltaLink::In in = poseLink_.Receive(ev.peer, d, n, game::SteadyNowMs(), key); return in == PoseDeltaLink::In::Key || in == PoseDeltaLink::In::Delta; }() &&
+                VitalsMsg v;
+                const auto in = poseLink_.ReceiveIf(ev.peer, d, n, game::SteadyNowMs(), key, m, v, [&](const PoseMsg& pose) {
+                    return MayCacheClientPose(d, pose, frame, true);
+                });
+                if ((in == PoseDeltaLink::In::Key || in == PoseDeltaLink::In::Delta) &&
                     DecodePoseBody(key.data(), m, frame, &poseIds_) &&   // rev 58: a delta back to its key frame first
                     m.entity != ClientOwnEntity() && ClientStreamGate(m.entity, m.epoch)) {
                     standIns_.OnPose(m, frame, ArrivalMs(ev));
-                    VitalsMsg v;   // rev 56: the Vitals riding in the pose
-                    if (PoseVitals(key.data(), key.size(), v)) {
-                        standIns_.OnVitals(v);
+                    if (v.entity && standIns_.OnPoseVitals(m, frame.tsMs, v)) {
                         gore_.OnVitals(v.entity, v.severed, v.dislocated, game::SteadyNowMs());
                         severs_.OnVitals(v, game::SteadyNowMs());
                         VoiceVitals(v);
@@ -11864,7 +12277,7 @@ private:
                 if (Decode(d, n, m) && m.entity != ClientOwnEntity()) OnInputBatch(m, ArrivalMs(ev));
                 break;
             }
-            case MsgType::PoseAck: { PoseAckMsg a; if (Decode(d, n, a)) poseLink_.OnAck(ev.peer, a, game::SteadyNowMs()); break; }   // rev 58: what the host holds of my fighter
+            case MsgType::PoseAck: { PoseAckMsg a; if (Decode(d, n, a)) OnPoseAck(ev.peer, a); break; }   // rev 58: what the host holds of my fighter
             case MsgType::Vitals: {
                 VitalsMsg v;
                 if (Decode(d, n, v) && v.entity != ClientOwnEntity() && ClientStreamGate(v.entity, v.epoch)) {
@@ -11885,7 +12298,12 @@ private:
             case MsgType::LevelWeapons: { props_.OnLevelWeapons(d, n); break; }   // rev 53: the level's loose weapons (#4297)
             case MsgType::RemoteWrite: {
                 sync::RemoteWriteMsg m;
-                if (FightMsgsOpen() && Decode(d, n, m) && m.target == ClientOwnEntity()) ApplyRemote(m);
+                if (FightMsgsOpen() && Decode(d, n, m)) {
+                    const uint8_t mine = ClientOwnEntity();
+                    const bool impulse = m.kind == sync::RemoteKind::Push || m.kind == sync::RemoteKind::Deflect;
+                    if (impulse ? ClientOwnsVictim(mine, m.target, leases_.holders()) : m.target == mine)
+                        ApplyRemote(m);   // OwnedActorOf also requires a completed takeover
+                }
                 break;
             }
             default: break;
@@ -11919,6 +12337,8 @@ private:
     bool progressionHub_ = false;   // currentLevel_ is the Tavern outside Free Mode (FighterLevel)
     uint32_t travelSeq_ = 0;
     std::string pendingLevel_;
+    bool followingTravel_ = false;
+    uint32_t lastLinkMs_ = 0;
     // host
     bool hostPending_ = false, refuseNoHook_ = false;
     HostMigration migration_;      // survives ResetNetwork: it spans the old session and the new one
@@ -11994,6 +12414,10 @@ private:
     std::map<uint8_t, int8_t> slotTeam_;
     std::map<uint8_t, ActorRef> bots_;
     std::map<uint8_t, StockSide> botSide_;            // host: each bot's stock side in a career fight (session/hsm_career.h)
+    std::optional<uint32_t> barrelTravel_;           // only the host's accepted Tavern to Cellar errand
+    ActorRef bossBarrel_;
+    int emptyFightScans_ = 0;                         // host stock scans until the first opponent arrives
+    int missingFoeScans_ = 0;
     OutLatch outLatch_;                               // host: the opponents out of this Progression fight (gave up, downed)
     ProgressionEliminations progressionEliminations_; // host: players out for every later round of the current Progression fight
     bool progressionEliminated_ = false;               // client: the host's One life state for this machine across round travels
@@ -12001,11 +12425,14 @@ private:
     // Scale fights (the Progression row, session/hsm_coop_foes.h): this fight's extra opponents.
     struct ScaleState {
         bool done = false;            // decided (and spawned, or nothing to add) for this fight
-        uint32_t steadySince = 0;     // when that count last changed
+        bool settled = false;
+        uint32_t changedAt = 0;       // last change to the stock opponents
+        std::optional<uint32_t> holdWinUntil;    // keep the first deadline when a defeated fighter is replaced
+        int64_t keep = 0;             // stock opponents needed when each paced spawn is requested
         int stock = 0, extra = 0, spawned = 0, players = 0;
         std::vector<ScaleFoeEntry> seenEntries;    // identities used to settle the stock spawn
         std::vector<ScaleFoeEntry> pendingEntries; // identities present when the last extra spawn was asked for
-        uint32_t pendingAt = 0;       // a spawn asked for and not seen yet (0: none)
+        std::optional<uint32_t> pendingAt;        // request awaiting confirmation, including one sent at tick zero
     } scale_;
     std::optional<CoopStart> coopStart_;              // host: a Progression fight's start, where the stock spawner put the player
     UObject* hostWillie_ = nullptr;
@@ -12024,6 +12451,7 @@ private:
     std::map<uint8_t, uint32_t> botKillAt_;          // bots the watchdog killed, and when
     unsigned botLoseLogged_ = 0;                     // NoteBotLoseMatch lines logged this level (at most 20)
     uint32_t nextBotWatch_ = 0, waveProgressAt_ = 0, waveSig_ = 0;
+    bool openedAsHost_ = false;
     uint32_t nextScan_ = 0, nextInfo_ = 0, nextDraw_ = 0, nextIdleLog_ = 0;
     uint32_t gateOpenAt_ = 0, lastForeignPurgeAt_ = 0;   // client: the level's start-up ended; the last purge of local-only fighters
     DrawCheck draw_;
@@ -12144,12 +12572,11 @@ private:
     // client
     uint32_t hostPeer_ = 0, uploadId_ = 0;
     // Mesh (session/hsm_mesh.h). Client: hostSteam_ is the lobby owner (the only host peer); meshPeers_ the other clients the
-    // PeerMap named; meshSend_ their transport peers; meshHearing_ which of them arrive directly. Host: meshMasks_ per
+    // PeerMap named and their transport peers; meshHearing_ which of them arrive directly. Host: meshMasks_ per
     // client, and the PeerMap goes out when the roster changed.
     uint64_t hostSteam_ = 0;
     bool meshOn_ = false, peerMapDirty_ = false;
     MeshPeers meshPeers_;
-    std::vector<uint32_t> meshSend_;
     MeshHearing meshHearing_;
     MeshMasks meshMasks_;
     uint32_t meshRx_ = 0, meshDropped_ = 0, meshRelaySkipped_ = 0;   // per health window
@@ -12288,7 +12715,6 @@ private:
     uint32_t lastPauseButton_ = 0;                   // PauseReportTick's throttle (ms)
     bool modPauseMatch_ = false;                     // a session match: Esc is the mod's (ModPauseTick)
     bool modPanel_ = false;                          // the mod's pause panel is open
-    bool settingsVisit_ = false;                     // SETTINGS opened the game's screen; the panel waits out of sight
     bool loadoutVisit_ = false;                      // loadout_trial: LOADOUT opened the game's inventory screen; the panel waits out of sight
     UObject* loadoutScreen_ = nullptr; int32_t loadoutScreenIndex_ = 0;   // that screen (OpenLoadoutTrial)
     UObject* loadoutPawn_ = nullptr; int32_t loadoutPawnIndex_ = 0;       // the fighter the player had when it opened
@@ -12317,7 +12743,8 @@ private:
     struct FnOffset { util::ObjectIdent ident; int32_t off = -1; };   // a parameter offset and the function it was read on
     std::unordered_map<UFunction*, FnOffset> otherActorOffset_, normalImpulseOffset_;
     uint64_t hitJunk_ = 0;   // HitOtherActor: OtherActor slots that held no object
-    std::unordered_map<UClass*, HitKind> hitKind_;
+    struct HitClass { util::ObjectIdent ident; HitKind kind; };
+    std::unordered_map<UClass*, HitClass> hitKind_;
     std::unordered_map<UObject*, UObject*> fighterOfFrame_;
     enum class SpawnIgnoreState : uint8_t { Outside, InTick, Cached };
     std::vector<UObject*> spawnIgnore_;     // SpawnIgnore, this Tick only
@@ -12368,8 +12795,8 @@ private:
     std::set<uint32_t> helloWaiting_;   // peers whose Hello is late but who are still lobby members (logged once)
     ReservationTable reservations_;
     PasswordGate passwordGate_;   // host: wrong tries per SteamID, kept across rejected peers
-    double groundOffset_ = 0;
-    bool groundValid_ = false, foesStopped_ = false;
+    std::optional<double> groundOffset_;
+    bool foesStopped_ = false;
     int savedFoes_ = -1;
     uint32_t probeSince_ = 0;   // InputProbeTick: when the fight level loaded, 0 once logged
     uint32_t levelLoadedAt_ = 0;
@@ -12444,6 +12871,7 @@ private:
     PoseDeltaLink poseLink_;               // rev 58: key frames held, acknowledgements, per-receiver deltas (protocol/hsm_pose_link.h)
     std::vector<uint8_t> poseKeyMsg_;      // rev 58: the received Pose with its key frame payload (rebuilt from a delta)
     double poseStatsLogMs_ = 0;
+    PoseIdentityBook pendingPoseIds_;   // next lease, from the host only, never acknowledged early
     PoseIdentityBook poseIds_;   // rev 57: each fighter's last weapon identity from its pose stream (protocol/hsm_owner.h)
     sync::RemoteGate remoteGate_;                          // the owner's side of RemoteWrite revives
     uint64_t remoteApplied_ = 0, remoteDropped_ = 0;

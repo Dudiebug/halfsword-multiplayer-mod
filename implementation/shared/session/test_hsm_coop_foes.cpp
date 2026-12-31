@@ -56,6 +56,19 @@ int main() {
                 if (players >= 1) CHECK(CoopFoesFor(true, mode, foes, players + 1) >= n);
             }
 
+    // One of two scheduled fighters is missing. Allow for a late draw plus two full rounds.
+    CHECK(CoopStockRequired(0, 3, 1, 2) == 5 && CoopStockRequired(2, 3, 1, 2) == 1);
+    CHECK(CoopStockRequired(0, 3, 2, 2) == 4 && CoopStockRequired(0, 3, 3, 2) == 6);
+    CHECK(CoopExtrasAffordable(2, 4, 0, 3, 1, 2) == 0);
+    CHECK(CoopExtrasAffordable(2, 5, 0, 3, 1, 2) == 0);
+    CHECK(CoopExtrasAffordable(2, 6, 0, 3, 1, 2) == 1);
+    CHECK(CoopExtrasStatusOf(1, 5, 0, 3, 1, 2) == CoopExtrasStatus::ReservedForLaterRounds);
+    CHECK(CoopDrawKnown(0, 3, 2) && CoopDrawKnown(2, 3, 2));
+    CHECK(!CoopDrawKnown(0, 3, -1) && !CoopDrawKnown(2, 3, 0));
+    CHECK(!CoopDrawKnown(-1, 3, 2) && !CoopDrawKnown(0, -1, 2) && !CoopDrawKnown(3, 3, 2));
+    CHECK(!CoopDrawKnown(0, 2, INT64_MAX) && !CoopDrawKnown(INT64_MAX, INT64_MAX, 1));
+    CHECK(!CoopDrawKnown(0, kMaxContestRounds + 1, 2));
+
     // Never the opponents a contest's later rounds still need.
     CHECK(CoopExtrasAffordable(1, 10, -1, -1, 1) == 1);                        // rounds unread: no later round
     CHECK(CoopExtrasAffordable(3, 2, 0, 1, 1) == 2);                           // a one-round fight: only what is left
@@ -71,6 +84,41 @@ int main() {
     CHECK(CoopExtrasStatusOf(2, 0, 0, 1, 1) == CoopExtrasStatus::NoReserve);
     CHECK(CoopExtrasStatusOf(2, 2, 0, 3, 1) == CoopExtrasStatus::ReservedForLaterRounds);
     CHECK(CoopExtrasStatusOf(2, -1, 0, 1, 1) == CoopExtrasStatus::Unreadable);
+
+    // An ordinary Duel with no stock foe. Twelve empty scans permit one check. A late
+    // adoption cancels the watch, even if that fighter disappears again.
+    int scans = 0;
+    for (int i = 1; i < 12; ++i) CHECK(EmptyFightScan(scans, false) == EmptyFightStep::Wait);
+    CHECK(EmptyFightScan(scans, false) == EmptyFightStep::CheckDraw);
+    for (int i = 13; i < 17; ++i) CHECK(EmptyFightScan(scans, false) == EmptyFightStep::Wait);
+    CHECK(EmptyFightScan(scans, false) == EmptyFightStep::Explain);
+    CHECK(EmptyFightScan(scans, false) == EmptyFightStep::Wait);
+    for (int arrival : {1, 11, 12, 13, 17}) {
+        scans = 0;
+        for (int i = 1; i <= 24; ++i) {
+            const auto step = EmptyFightScan(scans, i == arrival);
+            if (i >= arrival) CHECK(step == EmptyFightStep::Wait);
+        }
+    }
+    // A lost opponent never reopens the spawn retry. Warn once after uninterrupted missing scans.
+    int missing = 0;
+    for (int i = 1; i < kEmptyFightEnd; ++i) CHECK(!MissingFoeNotice(missing, true, false));
+    CHECK(!MissingFoeNotice(missing, true, true) && missing == 0);  // another fighter or a pending draw
+    for (int i = 1; i <= kEmptyFightEnd + 2; ++i)
+        CHECK(MissingFoeNotice(missing, true, false) == (i == kEmptyFightEnd));
+    CHECK(!MissingFoeNotice(missing, false, false) && missing == 0);
+    CHECK(!RetryEmptyDuel(kDuelCombatMode, 1, 0, 3, 0, 3));
+    CHECK(!RetryEmptyDuel(kDuelCombatMode, 1, 2, 3, 0, 2));
+    CHECK(RetryEmptyDuel(kDuelCombatMode, 1, 2, 3, 0, 1) == (kGameLine == GameLine::V0615));
+    CHECK(RetryEmptyDuel(kDuelCombatMode, 1, 0, 1, 0, 1) == (kGameLine == GameLine::V0615));
+    for (int left : {-1, 0, 1, 2}) CHECK(!RetryEmptyDuel(kDuelCombatMode, 1, 0, 3, 0, left));
+    for (int spawned : {-1, 1, 2}) CHECK(!RetryEmptyDuel(kDuelCombatMode, 1, 2, 3, spawned, 1));
+    for (int mode : {-1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10}) CHECK(!RetryEmptyDuel(mode, 1, 2, 3, 0, 1));
+    CHECK(!RetryEmptyDuel(kDuelCombatMode, 0, 2, 3, 0, 1));
+    CHECK(!RetryEmptyDuel(kDuelCombatMode, 2, 2, 3, 0, 1));
+    CHECK(!RetryEmptyDuel(kDuelCombatMode, 1, -1, 3, 0, 3));
+    CHECK(!RetryEmptyDuel(kDuelCombatMode, 1, 3, 3, 0, 3));
+    CHECK(!RetryEmptyDuel(kDuelCombatMode, 1, 0, INT64_MAX, 0, INT32_MAX));
 
     // The vote's name.
     CHECK(CoopFightName("Muddy Duel", true, 2) == "Muddy Doubles");

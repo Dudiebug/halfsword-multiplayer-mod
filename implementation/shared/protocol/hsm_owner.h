@@ -7,6 +7,7 @@
 #pragma once
 #include "combat/hsm_claim.h"
 #include "hsm_protocol.h"
+#include "sync/hsm_handoff.h"
 #include "sync/hsm_pose_codec.h"
 #include <array>
 #include <cmath>
@@ -88,44 +89,74 @@ inline float ToFloat(uint16_t h) {
 }
 }  // namespace half
 
-inline std::vector<uint8_t> Encode(const VitalsMsg& m) {
-    Writer w; w.header(MsgType::Vitals);
-    auto h = [&w](float f) { w.u16(half::FromFloat(f)); };
-    w.u8(m.entity); w.u8(m.epoch); w.u8(m.flags); h(m.health); h(m.consciousness); h(m.stamina); h(m.bleeding);
-    for (float ph : m.partHealth) h(ph);
-    w.u32(m.severed); w.u32(m.dislocated);
+// Rev 60 pose trailers inherit the entity and lease epoch. A three-byte mask says which
+// of the 19 halves and two injury masks differ from their fixed defaults. This never
+// depends on an earlier Vitals update. Standalone messages retain the full body.
+constexpr uint16_t kHalfHundred = 0x5640;
+constexpr uint32_t kTrailerTag = 0xA00000;
+constexpr size_t kTrailerMaxBytes = kVitalsMsgBytes - 6 + 3;
+inline void PutVitalsBody(Writer& w, const VitalsMsg& m, bool compact) {
+    const size_t start = w.buf.size();
+    if (compact) w.buf.resize(start + 3);
+    uint32_t mask = kTrailerTag, bit = 1;
+    auto h = [&](float f, uint16_t fallback = 0) {
+        const uint16_t v = half::FromFloat(f);
+        if (!compact || v != fallback) { mask |= bit; w.u16(v); }
+        bit <<= 1;
+    };
+    w.u8(m.flags);
+    h(m.health, kHalfHundred); h(m.consciousness, kHalfHundred); h(m.stamina, kHalfHundred); h(m.bleeding);
+    for (float ph : m.partHealth) h(ph, kHalfHundred);
+    if (!compact || m.severed) { mask |= 1u << 19; w.u32(m.severed); }
+    if (!compact || m.dislocated) { mask |= 1u << 20; w.u32(m.dislocated); }
     w.u8(m.state); h(m.weaponSkill); h(m.noise); h(m.light); h(m.moveDislocation); h(m.exhaustion);
-    h(m.neckHealth); h(m.backHealth); h(m.noiseAgo);
-    return w.buf;
+    h(m.neckHealth, kHalfHundred); h(m.backHealth, kHalfHundred); h(m.noiseAgo);
+    if (compact) for (unsigned i = 0; i < 3; ++i) w.buf[start + i] = uint8_t(mask >> (8 * i));
+}
+inline std::vector<uint8_t> Encode(const VitalsMsg& m) {
+    Writer w; w.buf.reserve(kVitalsMsgBytes);
+    w.header(MsgType::Vitals); w.u8(m.entity); w.u8(m.epoch);
+    PutVitalsBody(w, m, false);
+    return std::move(w.buf);
+}
+inline bool GetVitalsBody(Reader& r, VitalsMsg& m, uint32_t mask) {
+    bool finite = true;
+    uint32_t bit = 1;
+    auto h = [&](float fallback = 0.f) {
+        const float f = mask & bit ? half::ToFloat(r.u16()) : fallback;
+        bit <<= 1;
+        finite = finite && std::isfinite(f);
+        return f;
+    };
+    m.flags = r.u8(); m.health = h(100); m.consciousness = h(100); m.stamina = h(100); m.bleeding = h();
+    for (float& ph : m.partHealth) ph = h(100);
+    m.severed = mask & (1u << 19) ? r.u32() : 0;
+    m.dislocated = mask & (1u << 20) ? r.u32() : 0;
+    m.state = r.u8(); m.weaponSkill = h(); m.noise = h(); m.light = h(); m.moveDislocation = h(); m.exhaustion = h();
+    m.neckHealth = h(100); m.backHealth = h(100); m.noiseAgo = h();
+    return r.done() && finite && m.entity >= 1 && m.entity <= kMaxWillies && (m.flags & ~kVitalsFlagsMask) == 0;
 }
 inline bool Decode(const uint8_t* d, size_t n, VitalsMsg& m) {
     Reader r(d, n); MsgType t; if (!r.header(t) || t != MsgType::Vitals) return false;
-    bool finite = true;
-    auto h = [&r, &finite]() { const float f = half::ToFloat(r.u16()); finite = finite && std::isfinite(f); return f; };
-    m.entity = r.u8(); m.epoch = r.u8(); m.flags = r.u8(); m.health = h(); m.consciousness = h(); m.stamina = h(); m.bleeding = h();
-    for (float& ph : m.partHealth) ph = h();
-    m.severed = r.u32(); m.dislocated = r.u32();
-    m.state = r.u8(); m.weaponSkill = h(); m.noise = h(); m.light = h(); m.moveDislocation = h(); m.exhaustion = h();
-    m.neckHealth = h(); m.backHealth = h(); m.noiseAgo = h();
-    return r.done() && finite && m.entity >= 1 && m.entity <= kMaxWillies && (m.flags & ~kVitalsFlagsMask) == 0;
+    m.entity = r.u8(); m.epoch = r.u8();
+    return GetVitalsBody(r, m, 0x1FFFFF);
 }
 
-// Rev 56: a Pose may carry its fighter's Vitals message (whole, header included) after the pose payload, so the
-// owner's Vitals ride in the pose's datagram instead of a packet of their own. The trailer must decode as a Vitals of the
-// same entity and epoch, or the whole message is refused.
 inline std::vector<uint8_t> Encode(const PoseMsg& m, const VitalsMsg* vitals = nullptr) {
-    Writer w; w.buf.reserve(kPoseMsgHeaderBytes + m.pose.size() + 64); w.header(MsgType::Pose);
+    if (vitals && (vitals->entity != m.entity || vitals->epoch != m.epoch)) return {};
+    Writer w; w.buf.reserve(kPoseMsgHeaderBytes + m.pose.size() + (vitals ? kTrailerMaxBytes : 0)); w.header(MsgType::Pose);
     w.u8(m.entity); w.u8(m.epoch); w.f32(m.rootX); w.f32(m.rootY); w.f32(m.rootZ); w.f32(m.yawDeg);
     w.u16(uint16_t(m.pose.size()));                 // kPoseFrameMaxBytes fits (static_assert below)
     w.buf.insert(w.buf.end(), m.pose.begin(), m.pose.end());
-    if (vitals) { const std::vector<uint8_t> v = Encode(*vitals); w.buf.insert(w.buf.end(), v.begin(), v.end()); }
+    if (vitals) PutVitalsBody(w, *vitals, true);
     return std::move(w.buf);
 }
 inline size_t PosePayloadLen(const uint8_t* d) { return size_t(d[kPoseMsgHeaderBytes - 2]) | (size_t(d[kPoseMsgHeaderBytes - 1]) << 8); }
 // Cheap transport admission only: validates framing, identity range and finite root/yaw, without decoding the
 // skeleton or copying payload bytes. The session MUST call DecodePoseFrame before applying or relaying a pose.
 // m receives the envelope fields only; its owning payload is cleared, including when a previous packet used it.
-inline bool DecodePoseEnvelope(const uint8_t* d, size_t n, PoseMsg& m) {
+inline bool DecodePoseEnvelope(const uint8_t* d, size_t n, PoseMsg& m, VitalsMsg* trailer = nullptr) {
+    if (trailer) trailer->entity = 0;   // zero means absent on a successful decode
     m.pose.clear();
     if (!d || n > kMaxPacket) return false;
     Reader r(d, n); MsgType t; if (!r.header(t) || t != MsgType::Pose) return false;
@@ -136,15 +167,19 @@ inline bool DecodePoseEnvelope(const uint8_t* d, size_t n, PoseMsg& m) {
     if (std::fabs(m.yawDeg) > 720.f) return false;
     if (len == 0 || len > sync::kPoseFrameMaxBytes || n < kPoseMsgHeaderBytes + len) return false;
     if (n == kPoseMsgHeaderBytes + len) return true;   // payload = the rest
-    VitalsMsg v;   // rev 56: the rest is this fighter's Vitals
-    return Decode(d + kPoseMsgHeaderBytes + len, n - kPoseMsgHeaderBytes - len, v) && v.entity == m.entity && v.epoch == m.epoch;
+    VitalsMsg scratch;
+    VitalsMsg& v = trailer ? *trailer : scratch;
+    Reader body(d + kPoseMsgHeaderBytes + len, n - kPoseMsgHeaderBytes - len);
+    uint32_t mask = body.u16();
+    mask |= uint32_t(body.u8()) << 16;
+    if ((mask & 0xE00000u) != kTrailerTag) return false;
+    v.entity = m.entity; v.epoch = m.epoch;
+    return GetVitalsBody(body, v, mask);
 }
 // The Vitals a pose message carries (rev 56); false when it carries none or is not a valid pose message.
 inline bool PoseVitals(const uint8_t* d, size_t n, VitalsMsg& v) {
     PoseMsg m;
-    if (!DecodePoseEnvelope(d, n, m)) return false;
-    const size_t end = kPoseMsgHeaderBytes + PosePayloadLen(d);
-    return n > end && Decode(d + end, n - end, v);
+    return DecodePoseEnvelope(d, n, m, &v) && v.entity != 0;
 }
 
 // Rev 57: a pose frame carries each weapon's identity (class, object id, blade) only on a change and every half second
@@ -157,6 +192,28 @@ public:
         Entry& e = e_[entity];
         if (!e.used || e.epoch != epoch) { e = Entry{}; e.used = true; e.epoch = epoch; }
         return &e.cache;
+    }
+    // Only for an admitted envelope relayed by the host. A second grant or a return
+    // can also beat the table. Never replace a newer pending weapon with a delayed one.
+    void Prime(const uint8_t* d, const PoseMsg& m, sync::PoseFrame& scratch) {
+        if (!sync::LeaseEntity(m.entity)) return;
+        Entry& p = e_[m.entity];
+        const bool same = p.used && p.epoch == m.epoch;
+        if (p.used && !same && !sync::EpochNewer(m.epoch, p.epoch)) return;
+        auto cache = same ? p.cache : sync::PoseIdentityCache{};
+        if (!sync::DecodePose(d + kPoseMsgHeaderBytes, PosePayloadLen(d), scratch, &cache)) return;
+        // A quiet pose can arrive first. Merge delayed explicit updates per
+        // hand, but never roll the pending lease back to an older clock.
+        if (same && double(scratch.tsMs) + sync::kPlayRestartBackMs < p.cache.latestMs) return;
+        p = {true, m.epoch, cache};
+    }
+    // Only an installed lease may take the early identity seen through the host.
+    void TakePending(uint8_t entity, uint8_t epoch, PoseIdentityBook& pending) {
+        if (entity == 0 || entity > kMaxWillies) return;
+        Entry& p = pending.e_[entity];
+        if (!p.used || sync::EpochNewer(p.epoch, epoch)) return;
+        if (p.epoch == epoch) e_[entity] = p;
+        p = {};
     }
     void Forget(uint8_t entity) { if (entity >= 1 && entity <= kMaxWillies) e_[entity] = Entry{}; }
     void Clear() { for (Entry& e : e_) e = Entry{}; }

@@ -2,6 +2,7 @@
 // names. Translates between protocol types (hsm_protocol.h) and the running game. Game thread only.
 #pragma once
 #include "match/hsm_class.h"
+#include "match/hsm_input_mode.h"
 #include "hsm_drivelean.h"
 #include "hsm_protocol.h"
 #include "match/hsm_scenarios.h"
@@ -222,7 +223,7 @@ public:
 
     // Match support (Phase 3)
     bool IsWillie(ue::UObject* o);
-    bool WillieClassKnown() const { return willieClass_ != nullptr; }   // until then IsWillie answers false for everything
+    const ue::UClass* KnownWillieClass() const { return willieClass_; }   // until then IsWillie answers false for everything
     bool FreeModeActive();
     void PrepareFreeModeFight(int foes = -1);
     // Game Mode 2 (the Tavern errands: Alley drunk escort, Cellar barrel) cannot finish in a session (audit item 40):
@@ -355,10 +356,11 @@ public:
     // Fists and feet: weapon actors a fighter spawns as part of its own body ("Weapon R/L" with an empty hand, "Foot R/L
     // Weapon"), never dropped, picked up or synced as props.
     bool IsBodyWeapon(ue::UObject* actor);
-    std::vector<ue::UObject*> AllWillies();                // live Willie_BP_C instances in the loaded level
+    static constexpr const char* kCellarScriptClass = "Map_Arena_Cellar_C";
+    static constexpr const char* kCellarBarrelClass = "BP_Barrel_Destructable_Constraits_C";
+    std::vector<ue::UObject*> AllWillies(std::vector<ue::UObject*>* cellar = nullptr);   // optional Cellar script and barrels from the same scan
     std::vector<ue::UObject*> WeaponActors();              // live weapon actors (IsWeapon), sheathed, held and dropped
-    // Destroys every weapon lying loose: an empty "Parent Actors" (held and sheathed weapons list their fighter,
-    // Willie_BP.cpp:8559, 9198, 9835).
+    // A loose weapon has neither a holder nor a live sheath constraint on a fighter.
     // "Last Parent" is not asked: ModularWeaponBP clears it itself 300 uu from the holder (:1152-1157) and on a re-grab
     // (:1021-1023). levelStart says whether a weapon is one the level placed and still lies at its spot (kept); the
     // rule is session/hsm_ground_clear.h. Counts what was destroyed and what stayed.
@@ -443,11 +445,9 @@ public:
     bool ExportPassportOf(ue::UObject* willie, std::vector<uint8_t>& out);
     // Per tick: UI_DED / UI_DeathDoor / UI_WinScreen / UI_WIN never construct while on. ownerMatch (owner sync) also
     // suppresses UI_Lose / UI_GiveUp / UI_NextFIght, the single-player lose flow that pauses the game.
-    // swallowPause (a session match): the game's pause screen never constructs either, whoever makes it (the
-    // settings screens' Back does), so no pause, no input-mode change; the mod's panel is the pause menu there.
-    void SuppressStockScreens(bool on, bool ownerMatch = false, bool swallowPause = false);
-    // How many pause screens were swallowed since the last call (the settings screen's Back: the panel shows again).
-    uint32_t TakePauseSwallowed() { const uint32_t n = pauseSwallowed_; pauseSwallowed_ = 0; return n; }
+    // Check the mod panel when a stock pause screen constructs. If the HUD is gone, Esc needs the stock menu.
+    void SuppressStockScreens(bool on, bool ownerMatch = false, bool (*pausePanelReady)() = nullptr);
+    PauseSettingsVisit& SettingsVisit() { return settingsVisit_; }
 
     // Input (resolved from Willie_BP_C event functions)
     bool BindInputs(ue::UObject* willie);
@@ -498,8 +498,8 @@ public:
     int CareerGameMode();                                     // GI "Current Game Mode enum", -1 unreadable
     int CareerCombatMode();                                   // GI "Current Combat Mode", -1 unreadable
     bool SkipTimeStep();                                      // GI "Skip Time Event" at no price: the time of day one step on
-    // Crash family E1 (exe+0x4A872B7, KNOWN_ISSUES): the vertex-paint plugin's task queue as " | paint queue: <map> N, ...,
-    // id counter C" for the census line; "" when the queue is not there. Read only. The first call logs the queue's members.
+    // Crash family E1 (exe+0x4A872B7). Read the queue's task ID, observed decreases and map sizes for the census.
+    // Returns an empty string if the queue is missing. The first successful call logs the queue's members.
     std::string PaintQueueCensus();
     static int ArrayNum(ue::UObject* obj, const char* field);   // the length of an object's array, -1 unreadable
     int CareerArrayNum(const char* field);                    // the length of a GI array (e.g. "Available Combatants"), -1 unreadable
@@ -567,6 +567,12 @@ private:
     ue::UObject* world_ = nullptr;
     ue::UObject* statics_ = nullptr;               // GameplayStatics CDO
     ue::UClass* willieClass_ = nullptr;
+    struct FighterClass {
+        util::ObjectIdent id;
+        int kind = 0;   // 0 other, 1 Willie_BP_C, 2 zombie, 3 Cellar script or barrel
+        bool seen = false;
+    };
+    std::unordered_map<const ue::UClass*, FighterClass> fighterClasses_;
     bool destroyAware_ = false;
     int wornQuiverBatches_ = 0;                        // WornQuiverBatch: how many are alive
     bool wornQuiversRead_ = false;                     // wornQuivers_ was filled for the current batch
@@ -584,7 +590,7 @@ private:
     ue::UObject* photoComp_ = nullptr;             // the photo mode component whose pause switches SetPhotoUnpaused turned off
     int32_t photoCompIndex_ = -1;
     bool photoPauseWas_ = true, photoGalleryPauseWas_ = true;   // what those switches were
-    uint32_t pauseSwallowed_ = 0;                  // pause screens SuppressStockScreens kept from constructing (TakePauseSwallowed)
+    PauseSettingsVisit settingsVisit_;
     uint32_t hubSwallowed_ = 0;                    // Tavern hub menus kept from constructing (SwallowTavernHub)
     uint32_t surfaceFades_ = 0;                    // UI_FadeToSurface constructions (TakeSurfaceFades)
     uint32_t deathScreens_ = 0;                    // UI_DED constructions (TakeDeathScreens)

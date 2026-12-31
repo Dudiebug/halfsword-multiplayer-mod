@@ -39,7 +39,7 @@ static void TestRoomWire() {
     { CryptRoomMsg root = Room(1, 0, 0); auto e = Encode(root); CHECK(Decode(e.data(), e.size(), y) && y.parentSeq == 0 && y.startEntrance == kNoEntrance); }
     CHECK(BudgetClassOf(MsgType::CryptRoom) == BudgetClass::Control && BudgetClassOf(MsgType::CryptDoor) == BudgetClass::Control
           && BudgetClassOf(MsgType::CryptRoomsBuilt) == BudgetClass::Control);
-    CHECK(kProtocolRevision == 58 && kLastDecodedMsgType == 80 && kLastReservedMsgType == 80);
+    CHECK(kProtocolRevision == 60 && kLastDecodedMsgType == 80 && kLastReservedMsgType == 80);
     CHECK(uint8_t(MsgType::CryptRoom) == 73 && uint8_t(MsgType::CryptDoor) == 74 && uint8_t(MsgType::CryptRoomsBuilt) == 75);
 }
 
@@ -102,6 +102,31 @@ static void TestReady() {
     CHECK(t.Decide(3, 5, 1000 + kReadyTimeoutMs) == Hold::TimedOut);
     CHECK(t.Decide(3, 5, 1000 + kReadyTimeoutMs + 5) == Hold::Spawn);   // timed out once, then it is let through
     t.Forget(3); CHECK(!t.IsReady(3) && t.Reported(3) == 0);
+    // A late joiner has its own full window even after the run's original deadline.
+    const uint32_t late = 1000 + kReadyTimeoutMs + 100;
+    t.OnJoin(4, late);
+    CHECK(t.Decide(4, 5, late) == Hold::Wait);
+    t.Report(4, 4);
+    CHECK(t.Decide(4, 5, late + kReadyTimeoutMs - 1) == Hold::Wait);
+    CHECK(t.Decide(4, 5, late + kReadyTimeoutMs) == Hold::TimedOut);
+    CHECK(t.Decide(4, 5, late + kReadyTimeoutMs + 1) == Hold::Spawn);
+    CHECK(t.IsReady(2) && t.Reported(2) == 5);
+
+    // A reconnect or a new occupant gets neither the old report nor the latch.
+    const uint32_t again = UINT32_MAX - 200;
+    t.OnJoin(2, again);
+    CHECK(!t.IsReady(2) && t.Reported(2) == 0);
+    CHECK(t.Decide(2, 5, again + 500) == Hold::Wait);
+    t.Report(2, 5);
+    CHECK(t.Decide(2, 5, again + 501) == Hold::Spawn);
+    t.OnJoin(4, again);
+    CHECK(t.Decide(4, 5, again + kReadyTimeoutMs - 1) == Hold::Wait);
+    CHECK(t.Decide(4, 5, again + kReadyTimeoutMs) == Hold::TimedOut);
+
+    // Loading the next shared level directly starts a fresh run for everyone.
+    t.Arm(99);
+    CHECK(!t.IsReady(2) && t.Reported(2) == 0 && !t.IsReady(4));
+    CHECK(t.Decide(2, 5, 100) == Hold::Wait);
     t.Disarm(); CHECK(!t.Armed() && t.Decide(9, 5, 0) == Hold::Spawn);
 }
 

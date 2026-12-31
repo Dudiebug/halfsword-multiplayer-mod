@@ -47,6 +47,20 @@ int main() {
     CHECK(MeshSenderOk(MsgType::SeverClaim, 2, F(3, me), me) && MeshSenderOk(MsgType::SeverClaim, 2, F(3, 7), me));
     CHECK(!MeshSenderOk(MsgType::SeverClaim, 2, F(3, 3), me));
 
+    // Slot 4 holds the host's fighter. A third player's blow must reach the same owner by either route.
+    Holders held;
+    held.slot[1] = 4;
+    const ClaimRoute route = RouteClaim(2, 3, 1, {0, 2, 4}, held);
+    CHECK(route.accept && route.replaySlot == 4);
+    CHECK(MeshSenderOk(MsgType::HitClaim, 2, F(3, 1), me, held));
+    CHECK(MeshSenderOk(MsgType::StuckBlade, 2, F(3, 1), me, held));
+    CHECK(!MeshSenderOk(MsgType::HitFx, 2, F(3, 1), me, held));
+    CHECK(ClientOwnsVictim(me, 1, held) && ClientOwnsVictim(me, me, held));
+    CHECK(!ClientOwnsVictim(0, 1, held) && !ClientOwnsVictim(3, 1, held));
+    CHECK(!ClientOwnsVictim(1, 1, held) && !ClientOwnsVictim(me, kMaxFighters + 1, held));
+    held.slot[1] = kNoSlot;
+    CHECK(!ClientOwnsVictim(me, 1, held));
+
     // ---- direct targets
     const std::vector<uint8_t> peers = {kHostSlot, 1, 3, 4, kMaxFighters};
     auto t = MeshDirectSlots(MsgType::HitClaim, 4, peers);                 // victim entity 4 = slot 3

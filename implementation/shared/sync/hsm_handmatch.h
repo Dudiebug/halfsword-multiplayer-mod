@@ -49,6 +49,12 @@ constexpr double kAttachFarRadiusUu = 600.0;   // PickAttachFar: a copy drifted 
 constexpr double kAmbiguousMarginUu = 30.0;    // PickGuarded: two copies of the class this close in distance are not told apart (see there)
 constexpr double kStandInSettleMs = 1500.0;    // a new stand-in's own loadout weapons arrive within this (logs 3-9: 0.85-1.2 s)
 
+// Consecutive pickups can have the same class with no empty pose between them. Only two known
+// object ids prove a swap. Learning a weapon's id late leaves its original pickup point intact.
+inline bool HandWeaponChanged(uint32_t oldClass, uint64_t oldId, uint32_t cls, uint64_t id) {
+    return oldClass != cls || (oldId && id && id != oldId);
+}
+
 struct HandFacts {
     bool havePose = false;
     uint32_t poseClass = kHandEmpty;        // the owner's newest pose, this hand
@@ -237,6 +243,13 @@ inline IdAttach DecideIdAttach(uint64_t id, bool idValid, bool actorFound, bool 
     if (!idValid || !actorFound) return IdAttach::NoActor;
     if (!classMatches) return IdAttach::WrongClass;
     return free ? IdAttach::Take : IdAttach::NotFree;
+}
+
+// The next pickup's pose can beat the previous weapon's release grant. In that same pose episode,
+// require the owner's HOLD and the exact free copy. A class pick could take the dropped weapon back.
+// The same weapon needs another accepted hand sample after the release as well as the renewed HOLD.
+inline bool MayTakeAfterDrop(uint64_t dropped, uint64_t shown, bool ownerHolds, IdAttach named, bool newSample = false) {
+    return dropped && shown && (dropped != shown || newSample) && ownerHolds && named == IdAttach::Take;
 }
 
 // A hand that already holds a weapon of the pose's class, but not the one the pose names, swaps to the named one once it is

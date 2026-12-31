@@ -421,6 +421,31 @@ void TestIdAttach() {
     CHECK(DecideIdAttach(id, true, true, false, false) == IdAttach::WrongClass);         // class before held
 }
 
+// B's pose arrives just before A's release, while A is still in the stand-in's hand. The release
+// records B's since-time. Refreshes of B never advance it, even after the normal pickup grace.
+void TestPickupBeforeRelease() {
+    constexpr uint64_t a = 0x10102, b = 0x10104;
+    for (uint32_t cls : {kSword, kShield}) {
+        HandMatch hand;
+        const HandFacts pose = Shows(cls, 1000);
+        CHECK(hand.Step(Holds(pose, kSword, true), 1000) == kNone);
+        CHECK(hand.Step(pose, 1000 + kAttachGraceMs - 1) == kNone);
+        CHECK(hand.Step(pose, 1000 + kAttachGraceMs) == kAttach);
+        CHECK(!MayTakeAfterDrop(a, b, false, IdAttach::Take));
+        CHECK(!HandWeaponChanged(cls, b, cls, b));
+        CHECK(hand.Step(pose, 6000) == kAttach);
+        CHECK(MayTakeAfterDrop(a, b, true, DecideIdAttach(b, true, true, true, true)));
+    }
+    CHECK(!MayTakeAfterDrop(a, a, true, IdAttach::Take));
+    CHECK(MayTakeAfterDrop(a, a, true, IdAttach::Take, true));
+    CHECK(!MayTakeAfterDrop(a, a, false, IdAttach::Take, true));
+    CHECK(!MayTakeAfterDrop(a, a, true, IdAttach::NotFree, true));
+    CHECK(!MayTakeAfterDrop(a, 0, true, IdAttach::Take));
+    CHECK(!MayTakeAfterDrop(0, b, true, IdAttach::Take));
+    for (IdAttach unavailable : {IdAttach::NoId, IdAttach::NoActor, IdAttach::WrongClass, IdAttach::NotFree})
+        CHECK(!MayTakeAfterDrop(a, b, true, unavailable));
+}
+
 // feat/weapon-prop-id: two copies of a class lie together, the class pick took the wrong one; once the pose's id names the
 // other and it is free here, the hand swaps to it. It never swaps to a held weapon, mid class change, or to itself.
 void TestSwapToNamed() {
@@ -437,6 +462,12 @@ void TestSwapToNamed() {
 }
 
 int main() {
+    CHECK(HandWeaponChanged(kSword, 41, kSword, 42));
+    CHECK(HandWeaponChanged(kSword, 41, kShield, 41));
+    CHECK(HandWeaponChanged(kSword, 0, kHandEmpty, 0));
+    CHECK(!HandWeaponChanged(kSword, 41, kSword, 41));
+    CHECK(!HandWeaponChanged(kSword, 0, kSword, 41));
+    CHECK(!HandWeaponChanged(kSword, 41, kSword, 0));
     TestPickFar();
     TestPickGuarded();
     CHECK(SpawnAfterRefusal(PickWhy::AmbiguousFar, kRefusedSpawnMs));
@@ -450,6 +481,7 @@ int main() {
         CHECK(t.index == -1 && t.why == PickWhy::AmbiguousNear && t.nearest == 1);
     }
     TestIdAttach();
+    TestPickupBeforeRelease();
     TestSwapToNamed();
     TestAttach();
     TestSettle();

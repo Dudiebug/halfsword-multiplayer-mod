@@ -20,6 +20,10 @@ struct NetStatus {           // SteamNetConnectionRealTimeStatus_t
     int32_t state, ping; float qualityLocal, qualityRemote, outPackets, outBytes, inPackets, inBytes;
     int32_t sendRate, pendingUnreliable, pendingReliable, unackedReliable; int64_t queueTime; uint32_t reserved[16];
 };
+// CSteamID is byte-packed in the SDK. The owner starts at byte 12.
+struct TicketValidation { uint8_t user[8]; int32_t response; uint8_t owner[8]; };   // 143
+struct TicketIssued { uint32_t handle; int32_t result; };                           // 163
+static_assert(sizeof(TicketValidation) == 20 && sizeof(TicketIssued) == 8);
 struct LobbyCreated { int32_t result; uint64_t lobby; };                                       // 513 (call result)
 struct LobbyMatchList { uint32_t count; };                                                    // 510 (call result)
 struct LobbyEnter { uint64_t lobby; uint32_t permissions; bool locked; uint32_t response; };  // 504

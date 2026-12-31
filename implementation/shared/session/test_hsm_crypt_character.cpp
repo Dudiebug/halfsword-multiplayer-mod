@@ -40,6 +40,17 @@ static void TestOnce() {
     CHECK(o.saved() == 5);
     CHECK(o.Take(6));             // the next run saves again
     CHECK(!o.Take(6));
+
+    o.SetHost(101, 42);
+    CHECK(o.Take(1));
+    o.SetHost(101, 42);           // reconnect to the same run
+    CHECK(!o.Take(1));
+    o.SetHost(202, 42);           // another host with the same session counter
+    CHECK(o.Take(1));
+    CHECK(!o.Take(1));
+    o.SetHost(202, 43);           // the same host restarted the game
+    CHECK(o.Take(1));
+    CHECK(!o.Take(1));
 }
 
 int main() {

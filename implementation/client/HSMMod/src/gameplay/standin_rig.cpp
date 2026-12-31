@@ -679,7 +679,8 @@ void FighterRig::RearmChain(const Weapon& wp) {
     }
 }
 
-bool FighterRig::Read(uint32_t tsMs, uint16_t stepUs, sync::PoseFrame* frame, sync::FighterNow* now) {
+bool FighterRig::Read(uint32_t tsMs, uint16_t stepUs, sync::PoseFrame* frame, sync::FighterNow* now,
+                      const std::array<bool, sync::kPoseBones>& velocities) {
     if (!StillValid()) return false;
     sendsFrames_ = frame != nullptr;   // the player's own live fighter (CheckHandLoss)
     {
@@ -707,7 +708,7 @@ bool FighterRig::Read(uint32_t tsMs, uint16_t stepUs, sync::PoseFrame* frame, sy
         if (frame) {
             sync::BoneSample& b = frame->bones[i];
             b = sync::BoneSample{pos, rot, V3{}, V3{}};
-            if (body) {   // spine_01 has no body: its velocities stay zero
+            if (body && velocities[i]) {
                 linVelAt_.put(0, t.translation).put(1, bones_[i]);
                 if (linVelAt_.invoke(mesh_)) b.vel = ToV3(linVelAt_.take<FVector>(2));
                 angVel_.put(0, bones_[i]);
@@ -1207,7 +1208,14 @@ void FighterRig::ApplyGrip(const sync::GripState& g) {
     UObject* const weaponR = FieldAt(weaponOffset_[0]);
     UObject* const weaponL = FieldAt(weaponOffset_[1]);
     const bool wantOff = g.offhand && weaponR && (!weaponL || weaponL == weaponR);
-    if (ApplySeat(g, weaponR) && offJoint_) {
+    const bool reseated = ApplySeat(g, weaponR);
+    // A draw or re-seat may already have replaced the left constraint.
+    if (offJoint_ && FieldAt(gripOffset_[1]) != offJoint_) {
+        if (!RestoreTwoHandPose()) return;
+        offJoint_ = nullptr;
+        offTryMs_ = -1e18;
+    }
+    if (reseated && offJoint_) {
         // The off hand's attach point follows the alt / mordhau flags (Willie_BP.cpp:1831): made again at once.
         Call br(willie_, "Break L Constraint");
         br.set<bool>("Slide", false);

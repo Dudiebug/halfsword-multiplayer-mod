@@ -247,16 +247,17 @@ void HitProbe::Census(uint8_t entity, UObject* willie, UObject* mesh) {
     note("total", summary, "");
 }
 
-// The game's simulated armour colliders (Willie_BP.cpp Set_Up_Proxy_Collisions, NewFunction_0): the Willie keeps them in
-// 'Armor Collision Meshes'. Each blocks weapons and bodies, and is placed once, from a bone at the moment the
-// armour was set up. A line when a piece appears or its verdict or place (25 cm steps) changes.
+// On 0.6.1.5 the armour trace runs on a separate skeleton at Z = -10000000 (Willie_BP.cpp:3002,5819,6208).
+// Its plates must be measured against that skeleton. The live mesh still anchors raw contacts and the census.
 void HitProbe::ArmorAudit(uint8_t entity, UObject* willie, UObject* mesh) {
     constexpr int kArmorLines = 96;   // per fighter per level
     if (!on_ || !willie || !mesh) return;
     const FObjArray* pieces = Field<FObjArray>(willie, "Armor Collision Meshes");
     if (!pieces || !pieces->data || pieces->num <= 0 || pieces->num > 64) return;
+    // ReadBones uses Call, which rejects stale objects. ObjectIn can clear the game field.
+    UObject* const* proxy = Field<UObject*>(willie, "Proxy Skeleton");
     BodyBones bones;
-    if (!ReadBones(mesh, bones)) return;
+    if (!proxy || !*proxy || !ReadBones(*proxy, bones)) return;
     Seen& seen = armor_[entity];
     char who[16];
     if (entity) std::snprintf(who, sizeof who, "e%u", entity); else std::snprintf(who, sizeof who, "mine");
@@ -268,9 +269,7 @@ void HitProbe::ArmorAudit(uint8_t entity, UObject* willie, UObject* mesh) {
         Call parentCall(comp, "GetAttachParent");
         UObject* parent = parentCall.invoke() ? parentCall.get<UObject*>("ReturnValue") : nullptr;
         combat::ArmorPlace place;
-        // The piece's pivot is not where its geometry is: the game drops the component origin to the character root and
-        // models the collision in character space (Set_Up_Proxy_Collisions: spine_04 less 115 cm for the cuirass). The
-        // world bounds' centre is where the geometry is.
+        // The pivot is at the proxy root. The centre of the world bounds locates the plate.
         struct Bounds { FVector origin, extent; double radius; };
         const Bounds* bounds = Field<Bounds>(comp, "Bounds");
         FVector at{};
@@ -313,7 +312,7 @@ void HitProbe::ArmorAudit(uint8_t entity, UObject* willie, UObject* mesh) {
             continue;
         }
         ++seen.lines;
-        HSM_LOG("%s", combat::ArmorLine(who, key, parent ? ObjectName(parent) : std::string(), assetName, verdict, place).c_str());
+        HSM_LOG("%s (damage proxy)", combat::ArmorLine(who, key, parent ? ObjectName(parent) : std::string(), assetName, verdict, place).c_str());
     }
 }
 
